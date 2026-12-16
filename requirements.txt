@@ -1,0 +1,6 @@
+# Requisitos de ConversorQVD (Python >= 3.10)
+# Versiones exactas del portable: ver compilar_portable.py
+numpy>=1.24,<3
+pyarrow>=14.0.0
+duckdb>=1.0.0
+PyQt5>=5.15,<6

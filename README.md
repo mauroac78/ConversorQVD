@@ -1,0 +1,124 @@
+# ConversorQVD
+
+**Versión 0.2.1** · [Cambios](CHANGELOG.md)
+
+Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
+
+Está pensado para procesar archivos QVD grandes (de varios GB) con memoria acotada, respetando los tipos de datos reales almacenados en el archivo binario, verificando la integridad de la salida e informando recomendaciones sobre los campos.
+
+---
+
+## Características principales
+
+- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), marcar columnas `<COL>_LIMPIO` por archivo, alternar salida Parquet o CSV (con separador, comillas y compresión), seguir el progreso en tiempo real y consultar la tabla de campos (con menú `? Ayuda`).
+- **Salida dual Parquet o CSV en streaming:**
+  - **Parquet (`--format parquet`):** compresión `zstd`, `snappy`, `gzip` o sin compresión, respetando `int32`, `float64`, `date32`, `timestamp[us]` y `string`.
+  - **CSV (`--format csv`):** permite elegir delimitador (`;`, `,`, `TAB`, `|` o personalizado), encierra texto entre comillas dobles RFC-4180 para que los saltos de línea embebidos **no rompan filas**, y soporta compresión directa a `.zip` (compatible con archivos > 4 GB vía Zip64), `.csv.gz` o `.csv.zst`.
+- **Tipos fieles a los datos reales (sin pérdida silenciosa):** inspecciona las tablas de símbolos binarias además del XML para evitar pérdidas cuando el XML dice `FIX` pero los datos son texto o mixtos.
+- **Limpieza opcional y optimizada de HTML (`--clean-html`):** permite elegir columnas globales (`DETALLE`), por archivo (`NOTAS:DETALLE`) o autodetectar (`auto`) para agregar `<COL>_LIMPIO` sin HTML ni entidades, preservando saltos de párrafo (`\n` / `\n\n`) y acelerando textos repetidos con caché por símbolo.
+- **Verificación automática contra QVD y resumen de campos:** valida encabezados, filas y valores contra los bytes crudos del QVD, y muestra la tabla completa de columnas, nulos y recomendaciones.
+
+---
+
+## Estructura de la carpeta `ConversorQVD`
+
+```text
+ConversorQVD/
+├── Portable/
+│   └── ConversorQVD/
+│       ├── ConversorQVD.exe   # App gráfica portable de Windows (sin instalación)
+│       └── _internal/         # Librerías empaquetadas (copiar junto al .exe)
+├── assets/
+│   └── conversor_qvd.ico      # Ícono de la aplicación
+├── conversor_qvd.py           # Motor principal (CLI, API y modo interactivo)
+├── conversor_qvd_gui.py       # Interfaz gráfica moderna (PyQt5)
+├── convertir_qvd.bat          # Lanzador CLI para Windows (doble clic, arrastrar/soltar o consola)
+├── lanzar_gui.bat             # Abre la interfaz gráfica (.exe portable o Python)
+├── compilar_portable.py       # Genera la versión portable
+├── requirements.txt           # Dependencias de Python
+├── CHANGELOG.md               # Cambios por versión
+└── README.md                  # Esta guía
+```
+
+---
+
+## Formas de ejecución
+
+### 0. App de escritorio portable (`ConversorQVD.exe`, sin instalación)
+El portable no está incluido en el repositorio: se genera con `compilar_portable.py` (ver [Cómo regenerar el portable](#cómo-regenerar-el-portable)).
+
+Copiá la carpeta `Portable\ConversorQVD\` completa a cualquier computadora con Windows 64 bits y hacé doble clic en `ConversorQVD.exe` (o ejecutá `lanzar_gui.bat`).
+
+### 1. Doble clic en CLI (`convertir_qvd.bat`, modo interactivo)
+Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta de salida, formato (`parquet` o `csv`, con separador y compresión si es CSV) y columnas HTML a limpiar (`Enter`, `auto`, `p` por archivo, o `ARCHIVO:CAMPO`).
+
+### 2. Por línea de comandos (PowerShell o CMD)
+
+```powershell
+# Convertir un archivo QVD a Parquet (por defecto)
+.\ConversorQVD\convertir_qvd.bat EVENTO.qvd
+
+# Convertir una carpeta limpiando HTML solo en NOTAS.DETALLE
+.\ConversorQVD\convertir_qvd.bat . --clean-html NOTAS:DETALLE
+
+# Exportar a CSV separado por punto y coma, comprimido en ZIP, protegiendo saltos de línea con comillas
+.\ConversorQVD\convertir_qvd.bat NOTAS.qvd --format csv --csv-sep ";" --csv-compression zip --clean-html DETALLE
+
+# Solo inspeccionar estructura sin escribir archivo de salida
+.\ConversorQVD\convertir_qvd.bat EVENTO.qvd --inspect-only
+```
+
+### Opciones CLI principales
+
+| Flag | Descripción | Default |
+|---|---|---|
+| `inputs` | Carpeta(s), archivo `.qvd` o lista de `.qvd` (si se omite, pide por consola). | Interactivo |
+| `-o`, `--output-dir` | Carpeta destino para los archivos generados. | Misma carpeta de cada `.qvd` |
+| `--format` | Formato de salida: `parquet` o `csv`. | `parquet` |
+| `--compression` | Compresión Parquet: `zstd`, `snappy`, `gzip`, `none`. | `zstd` |
+| `--csv-sep` | Separador CSV: un símbolo o `TAB`. No admite letras, números, espacios, comillas ni `.` `+` `-` `:`. | `;` |
+| `--csv-compression` | Compresión CSV: `none` (`.csv`), `zip` (`.zip`), `gzip` (`.csv.gz`), `zstd` (`.csv.zst`). | `none` |
+| `--csv-quoting` | Comillas CSV: `needed` (texto/saltos de línea) o `all_valid` (todos los valores). | `needed` |
+| `--clean-html` | Genera `<COL>_LIMPIO` sin HTML: `auto`, `COL` o `ARCHIVO:COL`. | Desactivado |
+| `-r`, `--recursive` | Buscar `.qvd` recursivamente en subcarpetas. | Desactivado |
+| `--skip-existing` | Omitir si la salida ya existe. | Desactivado |
+| `--inspect-only` | Solo inspecciona sin escribir salida. | Desactivado |
+| `--skip-verify` | Omitir verificación QVD vs archivo de salida. | Desactivado |
+| `--skip-profile` | Omitir resumen/perfilado de campos. | Desactivado |
+| `--version` | Muestra la versión. | |
+| `--save-report` | Guardar `<nombre>.report.json` junto a cada salida. | Desactivado |
+
+**Nombres repetidos:** si varios `.qvd` con el mismo nombre van a la misma carpeta de salida, se agrega la carpeta de origen (`EVENTO__2024.parquet`, `EVENTO__2025.parquet`) para que no se reemplacen entre sí.
+
+**Opciones recordadas:** al cerrar, la interfaz gráfica guarda la carpeta de salida, el formato con sus opciones y el tamaño de la ventana en `%APPDATA%\ConversorQVD`. Para volver a los valores iniciales, borrá esa carpeta.
+
+**Salidas existentes:** la interfaz gráfica pregunta si reemplazar u omitir. La línea de comandos las reemplaza, salvo que se use `--skip-existing`. Si se cancela una conversión, la salida anterior queda intacta.
+
+---
+
+## Cómo instalar desde código fuente en otra computadora
+
+Si querés correr los `.py` sin usar `Portable\ConversorQVD\`:
+
+```bat
+cd /d "C:\ruta\a\ConversorQVD"
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+*(Para entornos offline o detrás de proxy corporativo podés descargar los `.whl` con `pip download -r requirements.txt -d wheels --only-binary=:all:` e instalar con `--no-index --find-links=wheels`.)*
+
+---
+
+## Cómo regenerar el portable
+
+Desde la carpeta `ConversorQVD`, con CPython 3.11 de 64 bits (no Anaconda, para que el paquete quede liviano):
+
+```bat
+py -3.11 compilar_portable.py --prueba C:\ruta\EJEMPLO.qvd
+```
+
+El resultado queda en `%TEMP%\cqvd_build\dist\ConversorQVD`. Para publicarlo, cerrá ConversorQVD y reemplazá con él el contenido de `Portable\ConversorQVD`.
+
+Para cambiar el número de versión, editá `__version__` en `conversor_qvd.py` antes de compilar, y actualizá `CHANGELOG.md` y este archivo.

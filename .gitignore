@@ -1,0 +1,20 @@
+# Datos: nunca se versionan
+*.qvd
+*.parquet
+*.csv
+*.csv.gz
+*.csv.zst
+*.zip
+*.report.json
+*.tmp
+
+# Portable: se genera con compilar_portable.py
+/Portable/
+
+# Copias locales anteriores al repositorio
+/respaldo_*/
+
+# Python y entorno
+__pycache__/
+.venv/
+*.stackdump
