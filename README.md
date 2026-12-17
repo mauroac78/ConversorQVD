@@ -122,3 +122,9 @@ py -3.11 compilar_portable.py --prueba C:\ruta\EJEMPLO.qvd
 El resultado queda en `%TEMP%\cqvd_build\dist\ConversorQVD`. Para publicarlo, cerrá ConversorQVD y reemplazá con él el contenido de `Portable\ConversorQVD`.
 
 Para cambiar el número de versión, editá `__version__` en `conversor_qvd.py` antes de compilar, y actualizá `CHANGELOG.md` y este archivo.
+
+---
+
+## Licencia
+
+ConversorQVD se distribuye bajo la [GNU General Public License v3.0](LICENSE). El portable incluye bibliotecas de terceros, como PyQt5 (GPL v3), PyArrow, DuckDB y NumPy, que conservan sus propias licencias.
