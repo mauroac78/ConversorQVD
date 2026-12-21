@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,12 @@ def main() -> int:
         check=True,
     )
     exe = base / "dist" / "ConversorQVD" / "ConversorQVD.exe"
+    # La guía de uso acompaña siempre al .exe: sin ella no se entrega el portable.
+    guia = RAIZ / "Guia_de_uso_ConversorQVD.html"
+    if not guia.is_file():
+        print(f"Falta {guia.name} en {RAIZ}: el portable tiene que llevar la guía de uso.", file=sys.stderr)
+        return 1
+    shutil.copy2(guia, exe.parent / guia.name)
     if args.prueba:
         subprocess.run([exe, "--smoke-test", args.prueba.resolve()], check=True, timeout=120)
         print("Prueba integrada: OK")

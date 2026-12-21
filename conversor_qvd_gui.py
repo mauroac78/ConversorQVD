@@ -78,6 +78,16 @@ def _resource_path(rel_path: str) -> Path:
     return base / rel_path
 
 
+GUIDE_NAME = "Guia_de_uso_ConversorQVD.html"
+
+
+def _guide_path() -> Optional[Path]:
+    """Guía de uso junto al .exe (portable) o junto al código; None si no está."""
+    base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+    guide = base / GUIDE_NAME
+    return guide if guide.is_file() else None
+
+
 def _format_hms(seconds: float) -> str:
     """Formatea segundos como HH:MM:SS."""
     total_s = max(0, int(round(seconds)))
@@ -405,12 +415,19 @@ class HelpDialog(QDialog):
 
             <h3 style="color:#14211B; margin-bottom:4px;">Portabilidad</h3>
             <p style="margin-top:4px;">Copiando la carpeta completa donde está <code>ConversorQVD.exe</code>
-            (junto con su subcarpeta <code>_internal</code>) podés ejecutarla en cualquier PC Windows 64 bits
-            sin instalar Python ni dependencias.</p>
+            (junto con su subcarpeta <code>_internal</code> y la guía de uso) podés ejecutarla en cualquier PC
+            Windows 64 bits sin instalar Python ni dependencias.</p>
             """.replace("%VERSION%", cqvd.__version__)
         )
 
         btn_row = QHBoxLayout()
+        guide = _guide_path()
+        if guide is not None:
+            self.btn_guide = QPushButton("Abrir guía completa")
+            self.btn_guide.setObjectName("GhostBtn")
+            self.btn_guide.setToolTip(f"Abre {GUIDE_NAME} en el navegador: paso a paso, con capturas.")
+            self.btn_guide.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(guide))))
+            btn_row.addWidget(self.btn_guide)
         btn_row.addStretch(1)
         btn_close = QPushButton("Cerrar")
         btn_close.setObjectName("PrimaryBtn")

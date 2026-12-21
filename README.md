@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 0.3.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 0.3.1** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -8,7 +8,7 @@ Está pensado para procesar archivos QVD grandes (de varios GB) con memoria acot
 
 ## Guía de uso
 
-[`Guia_de_uso_ConversorQVD.html`](Guia_de_uso_ConversorQVD.html) explica paso a paso, con capturas, cómo usar la aplicación de escritorio. Está pensada para personas sin conocimientos técnicos: incluye preguntas frecuentes, atajos de teclado y el historial de versiones. Es un único archivo, con las imágenes incluidas, que se abre con doble clic en cualquier navegador.
+[`Guia_de_uso_ConversorQVD.html`](Guia_de_uso_ConversorQVD.html) explica paso a paso, con capturas, cómo usar la aplicación de escritorio. Está pensada para personas sin conocimientos técnicos: incluye preguntas frecuentes, atajos de teclado y el historial de versiones. Es un único archivo, con las imágenes incluidas, que se abre con doble clic en cualquier navegador. Viaja siempre junto a `ConversorQVD.exe`, en la carpeta del portable y en el ZIP de cada versión, y se abre también desde la ayuda de la aplicación (**F1** → **Abrir guía completa**).
 
 Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el archivo descargado: la página del repositorio muestra el código HTML, no la guía.
 
@@ -33,6 +33,7 @@ ConversorQVD/
 ├── Portable/
 │   └── ConversorQVD/
 │       ├── ConversorQVD.exe   # App gráfica portable de Windows (sin instalación)
+│       ├── Guia_de_uso_ConversorQVD.html  # Guía de uso (va siempre junto al .exe)
 │       └── _internal/         # Librerías empaquetadas (copiar junto al .exe)
 ├── assets/
 │   └── conversor_qvd.ico      # Ícono de la aplicación

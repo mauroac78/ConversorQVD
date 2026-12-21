@@ -1,5 +1,10 @@
 # Cambios de ConversorQVD
 
+## 0.3.1 (21/12/2026)
+
+- **Guía de uso junto al programa:** `Guia_de_uso_ConversorQVD.html` viaja siempre al lado de `ConversorQVD.exe`. `compilar_portable.py` la copia en cada compilación y se detiene si falta.
+- **Ayuda (F1):** botón **Abrir guía completa**, visible cuando la guía está junto al programa.
+
 ## 0.3.0 (21/12/2026)
 
 - **Revisión del separador CSV:** al elegir CSV, la aplicación revisa en segundo plano si el separador aparece dentro de los textos de los archivos marcados. Muestra en qué columnas y en cuántos textos distintos, sugiere el primer separador que no aparece (o el que menos aparece, si ninguno está libre) con un botón para usarlo, y avisa si hay textos con saltos de línea. La revisión se puede detener y lee solo los valores distintos del QVD.
