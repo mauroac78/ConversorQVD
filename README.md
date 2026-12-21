@@ -1,10 +1,16 @@
 # ConversorQVD
 
-**Versión 0.3.0** · [Cambios](CHANGELOG.md)
+**Versión 0.3.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
 Está pensado para procesar archivos QVD grandes (de varios GB) con memoria acotada, respetando los tipos de datos reales almacenados en el archivo binario, verificando la integridad de la salida e informando recomendaciones sobre los campos.
+
+## Guía de uso
+
+[`Guia_de_uso_ConversorQVD.html`](Guia_de_uso_ConversorQVD.html) explica paso a paso, con capturas, cómo usar la aplicación de escritorio. Está pensada para personas sin conocimientos técnicos: incluye preguntas frecuentes, atajos de teclado y el historial de versiones. Es un único archivo, con las imágenes incluidas, que se abre con doble clic en cualquier navegador.
+
+Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el archivo descargado: la página del repositorio muestra el código HTML, no la guía.
 
 ---
 
@@ -37,6 +43,7 @@ ConversorQVD/
 ├── compilar_portable.py       # Genera la versión portable
 ├── requirements.txt           # Dependencias de Python
 ├── CHANGELOG.md               # Cambios por versión
+├── Guia_de_uso_ConversorQVD.html  # Guía paso a paso con capturas, para personas no técnicas
 └── README.md                  # Esta guía
 ```
 
