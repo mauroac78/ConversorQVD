@@ -16,6 +16,7 @@ import mmap
 import multiprocessing
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -40,6 +41,7 @@ from PyQt5.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QProgressDialog,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -64,6 +66,7 @@ _APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
+import actualizacion  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
 
 
@@ -413,6 +416,14 @@ class HelpDialog(QDialog):
             <b>Supr</b> quitar el archivo seleccionado · <b>Ctrl+Enter</b> convertir ·
             <b>Mayús+Esc</b> cancelar el proceso · <b>F1</b> ayuda</p>
 
+            <h3 style="color:#14211B; margin-bottom:4px;">Actualizaciones</h3>
+            <p style="margin-top:4px;">El botón <b>Actualizar</b>, arriba a la derecha junto a <i>Ayuda</i>,
+            consulta en GitHub si hay una versión nueva.
+            Si la hay, muestra las novedades y pregunta antes de instalarla. Al aceptar, descarga la versión,
+            comprueba que el archivo sea el publicado, cierra la aplicación, la actualiza con su guía y la
+            vuelve a abrir. Si algo falla, vuelve a la versión anterior. La aplicación no se conecta a
+            internet salvo que aprietes ese botón.</p>
+
             <h3 style="color:#14211B; margin-bottom:4px;">Portabilidad</h3>
             <p style="margin-top:4px;">Copiando la carpeta completa donde está <code>ConversorQVD.exe</code>
             (junto con su subcarpeta <code>_internal</code> y la guía de uso) podés ejecutarla en cualquier PC
@@ -424,7 +435,6 @@ class HelpDialog(QDialog):
         guide = _guide_path()
         if guide is not None:
             self.btn_guide = QPushButton("Abrir guía completa")
-            self.btn_guide.setObjectName("GhostBtn")
             self.btn_guide.setToolTip(f"Abre {GUIDE_NAME} en el navegador: paso a paso, con capturas.")
             self.btn_guide.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(guide))))
             btn_row.addWidget(self.btn_guide)
@@ -436,6 +446,7 @@ class HelpDialog(QDialog):
 
         lay.addWidget(browser, 1)
         lay.addLayout(btn_row)
+
 
 
 MODERN_QSS = """
@@ -1003,6 +1014,51 @@ class DelimiterScanWorker(QThread):
         self.finished_scan.emit(errors)
 
 
+class UpdateCheckWorker(QThread):
+    """Consulta en GitHub la última versión publicada."""
+
+    finished_check = pyqtSignal(object, str)
+
+    def run(self) -> None:
+        try:
+            self.finished_check.emit(actualizacion.fetch_latest(), "")
+        except actualizacion.UpdateError as exc:
+            self.finished_check.emit(None, str(exc))
+        except Exception as exc:  # cualquier otro problema se informa, nunca cierra la aplicación
+            self.finished_check.emit(None, f"No se pudo consultar GitHub ({type(exc).__name__}: {exc}).")
+
+
+class UpdateDownloadWorker(QThread):
+    """Descarga el ZIP de la versión nueva, comprueba el SHA-256 y lo descomprime."""
+
+    progress = pyqtSignal(int, int)
+    finished_download = pyqtSignal(str, str)  # carpeta lista ('' si no), error ('' si no hubo)
+
+    def __init__(self, info: "actualizacion.ReleaseInfo") -> None:
+        super().__init__()
+        self.info = info
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        work = actualizacion.WORK_DIR
+        try:
+            shutil.rmtree(work, ignore_errors=True)
+            zip_path = work / self.info.asset_name
+            ok = actualizacion.download_asset(
+                self.info, zip_path, progress=lambda done, total: self.progress.emit(done, total),
+                cancel_event=self.cancel_event,
+            )
+            if not ok:
+                self.finished_download.emit("", "")
+                return
+            folder = actualizacion.prepare_update(zip_path, work)
+            self.finished_download.emit(str(folder), "")
+        except actualizacion.UpdateError as exc:
+            self.finished_download.emit("", str(exc))
+        except Exception as exc:
+            self.finished_download.emit("", f"Falló la descarga ({type(exc).__name__}: {exc}).")
+
+
 def _sep_label(sep: str) -> str:
     return "TAB" if sep == "\t" else f"«{sep}»"
 
@@ -1105,6 +1161,7 @@ class MainWindow(QMainWindow):
         self._worker: Optional[BatchWorker] = None
         self._detect_worker: Optional[AutoDetectWorker] = None
         self._scan_worker: Optional[DelimiterScanWorker] = None
+        self._orphan_workers: list[QThread] = []
         # Revisión de separadores por archivo (clave con ruta, tamaño y fecha); None si no se pudo leer.
         self._delim_scans: dict[str, Optional[cqvd.DelimiterScan]] = {}
         self._delim_progress: Optional[tuple[int, int, str, float]] = None
@@ -1168,10 +1225,17 @@ class MainWindow(QMainWindow):
         self.btn_help.setObjectName("HelpBtn")
         self.btn_help.clicked.connect(self._show_help)
 
+        self.btn_update = QPushButton("↻  Actualizar")
+        self.btn_update.setObjectName("HelpBtn")
+        self.btn_update.setToolTip("Consulta en GitHub si hay una versión nueva. Antes de instalarla, pregunta.")
+        self.btn_update.setAccessibleName("Buscar actualizaciones")
+        self.btn_update.clicked.connect(lambda: self.check_for_updates(self))
+
         hdr_lay.addWidget(lbl_title)
         hdr_lay.addWidget(lbl_version)
         hdr_lay.addStretch(1)
         hdr_lay.addWidget(self.lbl_header_badge)
+        hdr_lay.addWidget(self.btn_update)
         hdr_lay.addWidget(self.btn_help)
         root.addWidget(header_card)
 
@@ -1671,7 +1735,6 @@ class MainWindow(QMainWindow):
         self.lbl_sep_check.setTextFormat(Qt.PlainText)
         self.lbl_sep_check.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.btn_use_sep = QPushButton("")
-        self.btn_use_sep.setObjectName("GhostBtn")
         self.btn_use_sep.clicked.connect(self._apply_suggested_sep)
         self.btn_scan_ctl = QPushButton("Detener revisión")
         self.btn_scan_ctl.setObjectName("GhostBtn")
@@ -1871,6 +1934,137 @@ class MainWindow(QMainWindow):
     def _show_help(self) -> None:
         dlg = HelpDialog(self)
         dlg.exec_()
+
+    # ------------------------------------------------------------------
+    # Actualización desde GitHub (solo cuando la persona la pide)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _can_self_update() -> bool:
+        """Solo el .exe portable se reemplaza solo; desde el código fuente se ofrece la página."""
+        return bool(getattr(sys, "frozen", False))
+
+    @staticmethod
+    def _app_dir() -> Path:
+        return Path(sys.executable).resolve().parent
+
+    def _run_with_progress(self, owner: QWidget, worker: QThread, label: str, done_signal) -> Optional[tuple]:
+        """Corre `worker` con un diálogo de espera; devuelve lo que emite `done_signal` o None si se canceló."""
+        dlg = QProgressDialog(label, "Cancelar", 0, 0, owner)
+        dlg.setWindowTitle("Actualización")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        result: list = []
+        loop = QEventLoop()
+        done_signal.connect(lambda *args: (result.append(args), loop.quit()))
+        dlg.canceled.connect(loop.quit)
+        if hasattr(worker, "progress"):
+            def on_progress(done: int, total: int) -> None:
+                if total > 0:
+                    dlg.setMaximum(1000)
+                    dlg.setValue(int(done * 1000 / total))
+                    dlg.setLabelText(f"{label}\n{cqvd._format_size(done)} de {cqvd._format_size(total)}")
+            worker.progress.connect(on_progress)
+        worker.start()
+        dlg.show()
+        loop.exec_()
+        cancelled = not result
+        dlg.close()
+        if cancelled and not hasattr(worker, "cancel_event"):
+            # La consulta no se puede interrumpir: se deja terminar sola, sin trabar la ventana.
+            self._orphan_workers.append(worker)
+            worker.finished.connect(lambda w=worker: self._orphan_workers.remove(w))
+            return None
+        if cancelled:
+            worker.cancel_event.set()
+        worker.wait()
+        return None if cancelled else result[0]
+
+    def _ask_update(self, owner: QWidget, info: "actualizacion.ReleaseInfo", can_install: bool) -> str:
+        """Pregunta qué hacer con la versión nueva: 'install', 'page' o 'later'."""
+        notes = [
+            line.strip().lstrip("-").strip().replace("**", "").replace("`", "")
+            for line in info.notes.splitlines()
+            if line.strip().startswith("- ")
+        ]
+        box = QMessageBox(owner)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("Actualización disponible")
+        box.setText(f"Hay una versión nueva: {info.version}. Tenés la {cqvd.__version__}.")
+        detail = "\n".join(f"• {n}" for n in notes[:6])
+        if can_install:
+            size = cqvd._format_size(info.size)
+            question = (
+                f"¿Querés actualizar ahora? Se descargan unos {size}. Después, la aplicación se cierra, "
+                "se actualiza (con la guía de uso incluida) y vuelve a abrirse."
+            )
+        else:
+            question = "Esta copia no se puede actualizar sola. ¿Querés abrir la página de descarga?"
+        box.setInformativeText((detail + "\n\n" if detail else "") + question)
+        btn_install = box.addButton("Actualizar ahora", QMessageBox.AcceptRole) if can_install else None
+        btn_page = box.addButton("Ver en GitHub" if can_install else "Abrir página de descarga", QMessageBox.HelpRole)
+        btn_later = box.addButton("Ahora no", QMessageBox.RejectRole)
+        box.setDefaultButton(btn_install or btn_page)
+        box.setEscapeButton(btn_later)
+        box.exec_()
+        clicked = box.clickedButton()
+        if btn_install is not None and clicked is btn_install:
+            return "install"
+        return "page" if clicked is btn_page else "later"
+
+    def check_for_updates(self, owner: Optional[QWidget] = None) -> None:
+        """Consulta GitHub; si hay versión nueva, pregunta y, si la persona acepta, la instala."""
+        owner = owner or self
+        if self._is_busy():
+            QMessageBox.information(owner, "Actualizar", "Esperá a que termine el proceso en curso.")
+            return
+        worker = UpdateCheckWorker()
+        checked = self._run_with_progress(owner, worker, "Consultando en GitHub la última versión…", worker.finished_check)
+        if checked is None:
+            return
+        info, error = checked
+        if info is None:
+            QMessageBox.warning(owner, "Actualizar", error)
+            return
+        if not actualizacion.is_newer(info.version, cqvd.__version__):
+            QMessageBox.information(
+                owner, "Actualizar", f"Tenés la última versión ({cqvd.__version__})."
+            )
+            return
+        can_install = self._can_self_update()
+        if can_install:
+            try:
+                actualizacion.check_writable(self._app_dir())
+            except actualizacion.UpdateError as exc:
+                self._append_log(f"[AVISO] {exc}")
+                can_install = False
+        choice = self._ask_update(owner, info, can_install)
+        if choice == "page":
+            QDesktopServices.openUrl(QUrl(info.page_url))
+        if choice != "install":
+            return
+        worker = UpdateDownloadWorker(info)
+        downloaded = self._run_with_progress(
+            owner, worker, f"Descargando ConversorQVD {info.version}…", worker.finished_download
+        )
+        if downloaded is None:
+            shutil.rmtree(actualizacion.WORK_DIR, ignore_errors=True)
+            return
+        folder, error = downloaded
+        if error or not folder:
+            QMessageBox.warning(owner, "Actualización", error or "Se canceló la descarga.")
+            return
+        try:
+            actualizacion.launch_updater(self._app_dir(), Path(folder), info.version, os.getpid())
+        except OSError as exc:
+            QMessageBox.warning(owner, "Actualización", f"No se pudo iniciar la actualización ({exc}).")
+            return
+        if isinstance(owner, QDialog) and owner is not self:
+            owner.accept()
+        self.close()
+        QApplication.quit()
 
     def _on_format_changed(self) -> None:
         fmt = self.cmb_format.currentData() or "parquet"
@@ -2503,6 +2697,7 @@ class MainWindow(QMainWindow):
             self.txt_csv_sep_custom,
             self.cmb_csv_compression,
             self.cmb_csv_quoting,
+            self.btn_update,
             self.btn_use_sep,
             self.btn_scan_ctl,
             self.chk_recursive,
@@ -3212,6 +3407,19 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
     return 0
 
 
+def _show_update_result(win: QWidget, result: dict) -> None:
+    """Al volver a abrirse después de actualizar, cuenta cómo salió."""
+    if result.get("status") == "ok":
+        QMessageBox.information(win, "Actualización", f"ConversorQVD se actualizó a la versión {cqvd.__version__}.")
+    else:
+        QMessageBox.warning(
+            win,
+            "Actualización",
+            f"No se pudo actualizar a la versión {result.get('version', '')}: {result.get('detail', '')}\n\n"
+            f"Seguís con la versión {cqvd.__version__}. Detalle en {result.get('log', '')}.",
+        )
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     multiprocessing.freeze_support()
     _ensure_safe_std_streams()
@@ -3235,6 +3443,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     if remaining:
         win._add_input_paths(remaining)
     win.show()
+    update = actualizacion.read_result()
+    if update is not None:
+        QTimer.singleShot(400, lambda: _show_update_result(win, update))
     return app.exec_()
 
 

@@ -1,5 +1,11 @@
 # Cambios de ConversorQVD
 
+## 0.4.0 (21/12/2026)
+
+- **Actualizar:** botón en la barra superior, junto a **Ayuda**, que consulta el último release de GitHub. Si hay una versión nueva, muestra sus novedades y pregunta antes de instalarla. Descarga el ZIP, comprueba el SHA-256 que informa GitHub, cierra la aplicación, reemplaza la carpeta del programa (guía incluida) guardando antes una copia, y la vuelve a abrir. Si algo falla, restaura la versión anterior y lo avisa al reabrirse. La aplicación no se conecta a internet salvo que se apriete el botón.
+- **Botones:** **Abrir guía completa** (en la ayuda) y **Usar …** (bajo las opciones CSV) ahora se ven como botones.
+- **Motor:** módulo `actualizacion.py`.
+
 ## 0.3.1 (21/12/2026)
 
 - **Guía de uso junto al programa:** `Guia_de_uso_ConversorQVD.html` viaja siempre al lado de `ConversorQVD.exe`. `compilar_portable.py` la copia en cada compilación y se detiene si falta.

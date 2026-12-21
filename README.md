@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 0.3.1** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 0.4.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -16,7 +16,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 
 ## Características principales
 
-- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), marcar columnas `<COL>_LIMPIO` por archivo, alternar salida Parquet o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú `? Ayuda`).
+- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), marcar columnas `<COL>_LIMPIO` por archivo, alternar salida Parquet o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú `? Ayuda`). El botón **Actualizar**, junto a **Ayuda**, consulta los releases de GitHub y, si la persona acepta, descarga la versión nueva, comprueba su SHA-256 y reemplaza la carpeta del programa, con copia de seguridad.
 - **Salida dual Parquet o CSV en streaming:**
   - **Parquet (`--format parquet`):** compresión `zstd`, `snappy`, `gzip` o sin compresión, respetando `int32`, `float64`, `date32`, `timestamp[us]` y `string`.
   - **CSV (`--format csv`):** permite elegir delimitador (`;`, `,`, `TAB`, `|` o personalizado), encierra texto entre comillas dobles RFC-4180 para que los saltos de línea o separadores dentro de un texto **no rompan filas ni columnas**, agrega la marca UTF-8 (BOM) para que Excel muestre bien tildes y eñes al abrirlo con doble clic, y soporta compresión directa a `.zip` (compatible con archivos > 4 GB vía Zip64), `.csv.gz` o `.csv.zst`.
@@ -39,6 +39,7 @@ ConversorQVD/
 │   └── conversor_qvd.ico      # Ícono de la aplicación
 ├── conversor_qvd.py           # Motor principal (CLI, API y modo interactivo)
 ├── conversor_qvd_gui.py       # Interfaz gráfica moderna (PyQt5)
+├── actualizacion.py           # Búsqueda e instalación de versiones nuevas desde GitHub
 ├── convertir_qvd.bat          # Lanzador CLI para Windows (doble clic, arrastrar/soltar o consola)
 ├── lanzar_gui.bat             # Abre la interfaz gráfica (.exe portable o Python)
 ├── compilar_portable.py       # Genera la versión portable
