@@ -1,0 +1,271 @@
+"""Genera las capturas numeradas de la guía de uso. Uso: python capturas.py RAIZ_PROYECTO QVD_ORIGINAL CARPETA_TRABAJO"""
+import shutil
+import sys
+import time
+from pathlib import Path
+
+R, ORIGEN, W = (Path(a) for a in sys.argv[1:4])
+sys.argv = ["x"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ayudantes as t  # noqa: E402  (crea la QApplication)
+from PyQt5.QtCore import QPoint, QRect, Qt, QTimer  # noqa: E402
+from PyQt5.QtGui import QColor, QFont, QPainter, QPen  # noqa: E402
+
+gui = t.gui
+SALIDA_VISIBLE = r"D:\Datos\QVD\Salida"
+OUT = W / "img"
+OUT.mkdir(parents=True, exist_ok=True)
+DATOS = W / "datos"
+if DATOS.exists():
+    shutil.rmtree(DATOS)
+DATOS.mkdir()
+for vieja in W.glob("out*"):
+    shutil.rmtree(vieja)  # salidas de una corrida anterior: se verían como "Omitido"
+
+tip = DATOS / "PRODUCTOS.qvd"
+shutil.copy(ORIGEN, tip)
+coment = DATOS / "COMENTARIOS.qvd"
+t.con_html(tip, coment)
+grande = DATOS / "HISTORICO.qvd"
+t.agrandar(tip, grande, 30000)
+notas = DATOS / "NOTAS.qvd"
+t.con_separadores(tip, notas)  # textos con punto y coma, comillas y saltos de línea
+
+
+def pausa(n: int = 20) -> None:
+    for _ in range(n):
+        t.app.processEvents()
+        time.sleep(0.01)
+
+
+def caja(w, obj) -> QRect:
+    """Rectángulo, en coordenadas de la ventana, del elemento a señalar."""
+    if isinstance(obj, QRect):
+        return obj
+    widget, r = obj if isinstance(obj, tuple) else (obj, None)
+    if r is None:
+        r = widget.rect()
+        if isinstance(widget, gui.QLabel) and widget.text():
+            ancho = widget.fontMetrics().horizontalAdvance(widget.text()) + 6
+            r = QRect(0, 0, min(r.width(), ancho), r.height())
+    return QRect(widget.mapTo(w, r.topLeft()), r.size())
+
+
+def union(w, *objs) -> QRect:
+    r = caja(w, objs[0])
+    for o in objs[1:]:
+        r = r.united(caja(w, o))
+    return r
+
+
+def celda(tabla, fila, col) -> tuple:
+    return tabla.viewport(), tabla.visualRect(tabla.model().index(fila, col))
+
+
+def encabezado(tabla, col) -> tuple:
+    h = tabla.horizontalHeader()
+    return h.viewport(), QRect(h.sectionViewportPosition(col), 0, h.sectionSize(col), h.height())
+
+
+def guardar(w, nombre, marcas, recorte=None) -> None:
+    """Recuadra cada elemento y le pone un número afuera, en la esquina superior izquierda."""
+    pausa()
+    pix = w.grab()
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    fuente = QFont("Segoe UI", 9)
+    fuente.setBold(True)
+    p.setFont(fuente)
+    naranja = QColor("#C2410C")
+    cajas = [caja(w, m) for m in marcas]
+    for r in cajas:
+        p.setPen(QPen(naranja, 2.5))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(r.adjusted(-3, -3, 3, 3), 5, 5)
+    for n, r in enumerate(cajas, 1):
+        x = max(12, r.left() - 10)
+        y = max(12, r.top() - 10)
+        p.setPen(QPen(QColor("white"), 2))
+        p.setBrush(naranja)
+        p.drawEllipse(QPoint(x, y), 11, 11)
+        p.setPen(QColor("white"))
+        p.drawText(QRect(x - 11, y - 11, 22, 22), Qt.AlignCenter, str(n))
+    p.end()
+    if recorte is not None:
+        pix = pix.copy(recorte.intersected(pix.rect()))
+    pix.save(str(OUT / f"{nombre}.png"))
+    print("captura", nombre, pix.width(), "x", pix.height())
+
+
+def franja(w, desde, margen=16) -> QRect:
+    """Desde el borde superior de `desde` hasta el final de la ventana."""
+    return QRect(0, caja(w, desde).top() - margen, w.width(), w.height())
+
+
+def ocultar_rutas(w) -> None:
+    """Muestra una carpeta de ejemplo en lugar de la ruta real de trabajo."""
+    real = w.txt_out_dir.text()
+    w.txt_out_dir.blockSignals(True)
+    w.txt_out_dir.setText(SALIDA_VISIBLE)
+    w.txt_out_dir.blockSignals(False)
+    nota = w.lbl_note.text()
+    if real and real in nota:
+        w.lbl_note.setText(nota.replace(real, SALIDA_VISIBLE))
+    return real
+
+
+def restaurar(w, real) -> None:
+    w.txt_out_dir.blockSignals(True)
+    w.txt_out_dir.setText(real)
+    w.txt_out_dir.blockSignals(False)
+
+
+# 1 · Ventana vacía
+w = t.ventana(W / "out1")
+w.resize(1260, 840)
+real = ocultar_rutas(w)
+guardar(w, "01_inicio", [
+    union(w, w.btn_add_files, w.btn_add_folder), w.tbl_files, w.txt_out_dir, w.cmb_format,
+    w.btn_convert, w.btn_update, w.btn_help,
+])
+w.close()
+
+# 2 · Archivos cargados
+w = t.ventana(W / "out2", tip, coment)
+w.resize(1260, 840)
+w.tbl_files.selectRow(1)
+real = ocultar_rutas(w)
+guardar(w, "02_archivos", [
+    celda(w.tbl_files, 0, 0), w.chk_recursive, w.btn_remove_file,
+    encabezado(w.tbl_files, 2), w.lbl_fields_title, w.lbl_stage,
+])
+
+# 3 · Limpieza de HTML
+w._run_autodetect()
+t.esperar(lambda: w._detect_worker is None)
+fila = next(r for r in range(w.tbl_fields.rowCount()) if w.tbl_fields.item(r, 1).text() == "DESCRIPCION")
+guardar(w, "03_html", [
+    w.btn_autodetect, celda(w.tbl_fields, fila, 0), celda(w.tbl_fields, fila, 4),
+    celda(w.tbl_files, 1, 4),
+], recorte=QRect(0, 96, 1260, 400))
+
+# 4 · Opciones de CSV, con la revisión del separador
+w._add_input_paths([str(notas)])
+t.a_csv(w)
+w.cmb_csv_compression.setCurrentIndex(w.cmb_csv_compression.findData("zip"))
+t.revisado(w)
+guardar(w, "04_opciones", [
+    w.txt_out_dir, w.btn_out_clear, w.cmb_format, w.cmb_csv_sep,
+    w.cmb_csv_compression, w.cmb_csv_quoting, union(w, w.lbl_sep_check, w.btn_use_sep),
+    w.chk_skip_existing, w.chk_verify,
+], recorte=franja(w, w.txt_out_dir, 22))
+
+# 11 · Pregunta al convertir con un separador que aparece en los datos
+w._ask_delimiter_conflict = gui.MainWindow._ask_delimiter_conflict.__get__(w)
+
+
+def capturar_separador() -> None:
+    caja = t.app.activeModalWidget()
+    caja.grab().save(str(OUT / "11_separador.png"))
+    print("captura 11_separador", caja.width(), "x", caja.height())
+    caja.reject()
+
+
+QTimer.singleShot(800, capturar_separador)
+assert w._confirm_delimiter(";") is None
+w.cmb_format.setCurrentIndex(0)
+restaurar(w, real)
+w.close()
+
+# 5 · Proceso en curso
+w = t.ventana(W / "out5", grande)
+w.resize(1260, 840)
+w.start_batch(inspect_only=False)
+t.esperar(lambda: w._current_rows_done > 9_000_000, 120)
+real = ocultar_rutas(w)
+guardar(w, "05_progreso", [
+    w.lbl_stage, w.progress_bar, w.lbl_metrics, w.btn_cancel,
+], recorte=franja(w, w.txt_out_dir, 22))
+restaurar(w, real)
+w._worker.request_cancel()
+t.esperar(lambda: w._worker is None, 120)
+w.close()
+
+# 6 · Resultados de un lote
+incompleto = DATOS / "INCOMPLETO.qvd"
+shutil.copy(tip, incompleto)
+w = t.ventana(W / "out6", tip, coment, incompleto)
+w.resize(1260, 840)
+incompleto.write_bytes(tip.read_bytes()[:-500])
+w.items[1].clean_cols = {"DESCRIPCION"}
+t.convertir(w)
+real = ocultar_rutas(w)
+tarjetas = union(w, w.kpi_rows.parentWidget(), w.kpi_clean.parentWidget())
+guardar(w, "06_resumen", [
+    w.lbl_header_badge, w.cmb_result_file, tarjetas, w.tbl_batch,
+    w.lbl_stage, w.btn_back, w.btn_new_batch,
+])
+
+# 7 · Tabla de campos
+w.tbl_batch.selectRow(1)
+w.res_subtabs.setCurrentIndex(1)
+w.tbl_results.clearSelection()
+guardar(w, "07_campos", [
+    w.kpi_size.parentWidget(), w.kpi_verify.parentWidget(), w.kpi_clean.parentWidget(), w.txt_res_filter,
+    encabezado(w.tbl_results, 3), encabezado(w.tbl_results, 5), encabezado(w.tbl_results, 6),
+    w.btn_open_folder, w.btn_export_csv,
+], recorte=QRect(0, 96, 1260, 400))
+
+# 8 · Un archivo con error
+w.cmb_result_file.setCurrentIndex(2)
+barra = w.res_subtabs.tabBar()
+guardar(w, "08_error", [
+    w.lbl_result_msg, (barra, barra.tabRect(2)),
+], recorte=QRect(0, 96, 1260, 230))
+
+# 9 · Pregunta antes de reemplazar
+restaurar(w, real)
+w.btn_back.click()
+
+
+def capturar_dialogo() -> None:
+    caja = t.app.activeModalWidget()
+    caja.grab().save(str(OUT / "09_reemplazar.png"))
+    print("captura 09_reemplazar", caja.width(), "x", caja.height())
+    caja.reject()
+
+
+QTimer.singleShot(800, capturar_dialogo)
+w.start_batch(inspect_only=False)
+if w._worker is not None:
+    t.esperar(lambda: w._worker is None)
+w.close()
+
+# 12 · Pregunta de actualización (con una versión ficticia)
+w = t.ventana(W / "out12")
+info = gui.actualizacion.ReleaseInfo(
+    version="0.5.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    asset_url="", size=95_000_000, sha256="",
+)
+
+
+def capturar_actualizar() -> None:
+    caja = t.app.activeModalWidget()
+    caja.grab().save(str(OUT / "12_actualizar.png"))
+    print("captura 12_actualizar", caja.width(), "x", caja.height())
+    caja.reject()
+
+
+QTimer.singleShot(800, capturar_actualizar)
+w._ask_update(w, info, True)
+w.close()
+
+# 10 · Ayuda
+w = t.ventana(W / "out10")
+ayuda = gui.HelpDialog(w)
+ayuda.show()
+pausa(30)
+ayuda.grab().save(str(OUT / "10_ayuda.png"))
+print("captura 10_ayuda", ayuda.width(), "x", ayuda.height())
+ayuda.close()
+w.close()

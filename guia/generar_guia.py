@@ -1,0 +1,551 @@
+"""Arma la guía de uso en un solo HTML con las capturas incrustadas. Uso: python generar_guia.py CARPETA_IMG DESTINO.html"""
+import base64
+import re
+import sys
+from pathlib import Path
+
+IMG, DESTINO = Path(sys.argv[1]), Path(sys.argv[2])
+
+
+def img(nombre: str, alt: str, ancho: str = "") -> str:
+    datos = base64.b64encode((IMG / f"{nombre}.png").read_bytes()).decode()
+    estilo = f' style="max-width:{ancho}"' if ancho else ""
+    return (
+        f'<figure><img src="data:image/png;base64,{datos}" alt="{alt}"{estilo} '
+        f'title="Hacé clic para ampliar"><figcaption>{alt}</figcaption></figure>'
+    )
+
+
+def leyenda(*items: str) -> str:
+    filas = "".join(f'<li><span class="n">{i}</span><div>{t}</div></li>' for i, t in enumerate(items, 1))
+    return f'<ol class="leyenda">{filas}</ol>'
+
+
+CUERPO = f"""
+<section id="que-es">
+  <h2>¿Qué es ConversorQVD?</h2>
+  <p>Los archivos <b>.qvd</b> guardan tablas de datos de <b>QlikView</b>. Para abrirlos hace falta QlikView, y
+  ningún otro programa los lee: ni Excel, ni Power BI, ni la mayoría de las herramientas de análisis.</p>
+  <p><b>ConversorQVD transforma esos archivos en formatos que sí se pueden abrir en cualquier lado</b>, sin
+  instalar QlikView y sin saber programar. Elegís los archivos, tocás un botón y obtenés una copia de los datos en
+  el formato que necesites.</p>
+  <div class="tarjetas">
+    <div><b>1. Elegís</b><span>los archivos .qvd que querés convertir.</span></div>
+    <div><b>2. Convertís</b><span>a Parquet o a CSV, con un clic.</span></div>
+    <div><b>3. Revisás</b><span>que los datos hayan quedado iguales al original.</span></div>
+  </div>
+  <div class="nota ok"><b>Tus archivos originales nunca se modifican.</b> La aplicación solo los lee y guarda
+  el resultado en un archivo nuevo.</div>
+
+  <h3>¿Qué puede hacer?</h3>
+  <ul>
+    <li><b>Convertir muchos archivos a la vez</b>, incluso de varios gigabytes, sin trabar la computadora.</li>
+    <li><b>Comprobar el resultado:</b> compara la copia con el original y avisa si encuentra alguna diferencia.</li>
+    <li><b>Limpiar textos con código HTML</b>, como notas o comentarios con <code>&lt;p&gt;</code> o
+    <code>&lt;br&gt;</code>, para que se lean como texto común.</li>
+    <li><b>Describir cada columna:</b> qué tipo de dato tiene, cuántos valores vacíos hay y cuál sería el tipo
+    más adecuado.</li>
+  </ul>
+</section>
+
+<section id="abrir">
+  <h2>Antes de empezar</h2>
+  <h3>Cómo abrir la aplicación</h3>
+  <p>ConversorQVD no se instala. Viene en una carpeta llamada <code>ConversorQVD</code> que contiene el programa
+  <b>ConversorQVD.exe</b>, una subcarpeta <b>_internal</b> y esta guía. Si no la tenés, descargá el archivo
+  <code>ConversorQVD-…-portable-win64.zip</code> de la última versión en
+  <a href="https://github.com/mauroac78/ConversorQVD/releases/latest">la página de descargas</a> y descomprimilo.</p>
+  <ol>
+    <li>Copiá la carpeta <code>ConversorQVD</code> <b>completa</b>, con la guía incluida, a tu computadora, por ejemplo al Escritorio o a
+    Documentos.</li>
+    <li>Abrí la carpeta y hacé doble clic en <b>ConversorQVD.exe</b>.</li>
+  </ol>
+  <div class="nota aviso"><b>No separes el programa de la carpeta <code>_internal</code>.</b> Si copiás solo el
+  <code>.exe</code>, no va a abrir. Para tener un acceso rápido, hacé clic derecho sobre el <code>.exe</code> y
+  elegí <i>Mostrar más opciones → Enviar a → Escritorio (crear acceso directo)</i>.</div>
+  <p>La primera vez, Windows puede mostrar un aviso porque el programa no tiene firma digital. Si te pasa,
+  consultá con el área de sistemas antes de abrirlo.</p>
+  <p class="requisitos">Requisitos: Windows de 64 bits. No hace falta instalar nada más.</p>
+
+  <h3>La pantalla principal</h3>
+  <p>La ventana tiene dos pestañas: <b>1. Archivos y Campos</b>, donde preparás la conversión, y
+  <b>2. Resultados y Tabla de Campos</b>, donde revisás cómo salió. Al abrirla se ve así:</p>
+  {img("01_inicio", "La pantalla principal, todavía sin archivos.")}
+  {leyenda(
+      "<b>+ Archivos…</b> y <b>+ Carpeta…</b> sirven para elegir qué convertir.",
+      "<b>Lista de archivos.</b> También podés arrastrar archivos o carpetas desde el Explorador de Windows y "
+      "soltarlos acá.",
+      "<b>Carpeta de salida:</b> dónde se van a guardar los archivos convertidos.",
+      "<b>Formato de salida:</b> Parquet o CSV.",
+      "<b>Convertir:</b> empieza el proceso. Se activa cuando hay al menos un archivo en la lista.",
+      "<b>Actualizar:</b> consulta si hay una versión nueva y, si aceptás, la instala. Mirá "
+      "<a href='#actualizar'>Actualizar la aplicación</a>.",
+      "<b>Ayuda:</b> un resumen de cómo se usa, siempre a mano.",
+  )}
+</section>
+
+<section id="paso1">
+  <h2><span class="paso">Paso 1</span> Agregar los archivos</h2>
+  <p>Usá <b>+ Archivos…</b> para elegir uno o varios <code>.qvd</code>, o <b>+ Carpeta…</b> para agregar todos
+  los que haya en una carpeta. También podés arrastrarlos desde el Explorador.</p>
+  {img("02_archivos", "Dos archivos cargados. A la derecha se ven las columnas del archivo seleccionado.")}
+  {leyenda(
+      "<b>Incluir:</b> destildá un archivo para dejarlo en la lista sin convertirlo.",
+      "<b>Subcarpetas:</b> si la tildás antes de usar <i>+ Carpeta…</i>, también se buscan archivos dentro de las "
+      "carpetas que estén adentro.",
+      "<b>Quitar</b> saca de la lista el archivo seleccionado, y <b>Limpiar</b> vacía la lista. Ninguno de los "
+      "dos borra archivos de tu computadora.",
+      "Para cada archivo se muestran sus <b>filas</b> (registros) y su <b>tamaño</b>.",
+      "Al hacer clic en un archivo, a la derecha aparecen sus <b>columnas</b> (también llamadas campos).",
+      "Abajo se resume lo que se va a convertir: cantidad de archivos, filas totales y tamaño.",
+  )}
+  <div class="nota">Si un archivo está dañado o incompleto, la aplicación lo avisa apenas lo agregás.</div>
+</section>
+
+<section id="paso2">
+  <h2><span class="paso">Paso 2</span> Limpiar textos con HTML <span class="opcional">opcional</span></h2>
+  <p>Algunas columnas de texto, como notas o comentarios cargados desde una página web, traen etiquetas HTML
+  mezcladas con el texto. Por ejemplo, <code>&lt;p&gt;Se recibió la nota&lt;/p&gt;&lt;br&gt;</code> en lugar de
+  <i>Se recibió la nota</i>. Este paso es solo para esos casos; si tus datos no tienen HTML, salteálo.</p>
+  {img("03_html", "Autodetectar HTML marcó la columna DESCRIPCION, que tenía etiquetas.")}
+  {leyenda(
+      "<b>Autodetectar HTML</b> revisa todos los archivos de la lista y marca solas las columnas que tienen "
+      "etiquetas HTML.",
+      "<b>Limpiar:</b> también podés marcar o desmarcar columnas a mano. Las que no son de texto aparecen "
+      "grisadas, porque no se pueden limpiar. <b>Ninguno</b> desmarca todas.",
+      "<b>Se genera:</b> muestra el nombre de la columna nueva, con el texto limpio.",
+      "La columna <b>HTML</b> de la lista indica cuántas columnas se van a limpiar en cada archivo.",
+  )}
+  <div class="nota ok">La columna original <b>no se toca</b>: se agrega otra al lado, con el mismo nombre más
+  <b>_LIMPIO</b> (en el ejemplo, <code>DESCRIPCION_LIMPIO</code>). El texto limpio conserva los párrafos.</div>
+  <p>La autodetección revisa una muestra de los valores, así que conviene mirar qué marcó antes de convertir.</p>
+</section>
+
+<section id="paso3">
+  <h2><span class="paso">Paso 3</span> Elegir dónde y cómo guardar</h2>
+  {img("04_opciones", "Opciones de salida, con el formato CSV elegido.")}
+  {leyenda(
+      "<b>Carpeta de salida:</b> escribila o usá <b>Elegir…</b> para buscarla.",
+      "<b>Misma carpeta</b> borra la carpeta elegida: así, cada archivo convertido se guarda junto a su <code>.qvd</code>.",
+      "<b>Formato de salida:</b> Parquet o CSV. Mirá la tabla de abajo para decidir.",
+      "<b>Separador</b> (solo CSV): el carácter que separa las columnas. <b>Punto y coma</b> es el que usa Excel "
+      "en español.",
+      "<b>Compresión</b> (solo CSV): <b>ZIP</b> guarda el CSV dentro de un <code>.zip</code>, que ocupa mucho "
+      "menos. <i>Sin comprimir</i> deja un <code>.csv</code> común.",
+      "<b>Comillas</b> (solo CSV): dejá <b>Texto y saltos (recomendado)</b>. Los textos van entre comillas, así que si "
+      "uno contiene el separador (por ejemplo, un <code>;</code>), comillas o varios renglones, no se corre de "
+      "columna ni se parte en varias filas.",
+      "<b>Revisión del separador</b> (solo CSV): la aplicación busca el separador elegido dentro de los textos "
+      "de los archivos marcados. Si no aparece, muestra una tilde verde. Si aparece, dice en qué columnas y "
+      "ofrece otro con el botón <b>Usar</b>. En archivos grandes tarda un poco (en uno de 10 GB, cerca de un "
+      "minuto y medio), pero podés seguir eligiendo opciones mientras tanto.",
+      "<b>Omitir si la salida ya existe:</b> si ya hay un archivo convertido con el mismo nombre, lo deja como "
+      "está y no lo vuelve a generar.",
+      "<b>Verificar integridad contra QVD:</b> compara el resultado con el original. Dejala siempre tildada.",
+  )}
+  <h3>¿Parquet o CSV?</h3>
+  <table class="comparar">
+    <thead><tr><th></th><th>Parquet</th><th>CSV</th></tr></thead>
+    <tbody>
+      <tr><th>Conviene para</th><td>Power BI, Python, R y otras herramientas de análisis</td>
+          <td>Excel (se abre con doble clic, con tildes y eñes bien), o sistemas que piden un archivo de texto</td></tr>
+      <tr><th>Tamaño</th><td>Más chico: suele ocupar bastante menos que el QVD</td>
+          <td>Más grande, salvo que lo comprimas en ZIP</td></tr>
+      <tr><th>Fechas y números</th><td>Se conservan como fechas y números</td>
+          <td>Todo queda como texto; el programa que lo abre los interpreta</td></tr>
+      <tr><th>Archivos grandes</th><td>Sin problema</td>
+          <td>Excel muestra como máximo 1.048.576 filas por hoja</td></tr>
+    </tbody>
+  </table>
+  <p><b>Si no estás seguro, elegí Parquet.</b> Elegí CSV cuando lo vayas a abrir en Excel o cuando te lo pidan
+  así.</p>
+  <h3>Otras opciones</h3>
+  <ul>
+    <li><b>Compresión</b> (solo Parquet): dejá <code>zstd</code>, que comprime bien y es rápida.</li>
+    <li><b>Perfilar tipos y nulos:</b> calcula la descripción de cada columna que se ve en Resultados. Si la
+    destildás, la conversión de archivos muy grandes termina antes, pero esa descripción queda incompleta.</li>
+    <li><b>Guardar reporte JSON:</b> deja junto a cada archivo convertido un informe técnico. Solo hace falta si
+    alguien de sistemas te lo pide.</li>
+  </ul>
+  <div class="nota">La aplicación <b>recuerda</b> la carpeta, el formato y sus opciones para la próxima vez que la
+  abras. Las casillas no se recuerdan: la verificación siempre arranca tildada.</div>
+</section>
+
+<section id="paso4">
+  <h2><span class="paso">Paso 4</span> Convertir</h2>
+  <p>Tocá <b>Convertir a Parquet</b> (o <b>Convertir a CSV</b>). Mientras trabaja, la ventana sigue respondiendo y
+  muestra el avance:</p>
+  {img("05_progreso", "Un archivo grande a mitad de camino.")}
+  {leyenda(
+      "Qué archivo se está procesando y en qué etapa está.",
+      "<b>Barra de progreso</b> de todo el lote.",
+      "Tiempo transcurrido, cuánto falta aproximadamente y velocidad.",
+      "<b>Cancelar</b> detiene el proceso. Lo que se estaba generando se descarta: nunca queda un archivo a medias, "
+      "y si había una versión anterior, sigue intacta.",
+  )}
+  <p>Mientras se convierte, las opciones quedan bloqueadas, para que nada cambie a mitad de camino.</p>
+  <h3>Si el separador aparece en los datos</h3>
+  <p>Si elegiste CSV y el separador aparece dentro de algún texto, antes de empezar aparece esta pregunta:</p>
+  {img("11_separador", "Pregunta antes de convertir con un separador que aparece en los datos.", "520px")}
+  <ul>
+    <li><b>Usar</b> (con el separador sugerido): cambia el separador y convierte.</li>
+    <li><b>Convertir igual:</b> mantiene el separador elegido. Excel y Power BI lo leen bien igual, gracias a las comillas.</li>
+    <li><b>Cancelar:</b> no hace nada y vuelve a la pantalla anterior.</li>
+  </ul>
+  <h3>Si el archivo ya existe</h3>
+  <p>Si en la carpeta de salida ya hay archivos con el mismo nombre, antes de empezar aparece esta pregunta:</p>
+  {img("09_reemplazar", "Pregunta antes de reemplazar archivos existentes.", "320px")}
+  <ul>
+    <li><b>Omitir existentes:</b> convierte solo los que no existen. Es la opción segura.</li>
+    <li><b>Reemplazar:</b> genera todo de nuevo y pisa los archivos anteriores.</li>
+    <li><b>Cancelar:</b> no hace nada y vuelve a la pantalla anterior.</li>
+  </ul>
+  <div class="nota">¿Dos archivos con el mismo nombre que vienen de carpetas distintas? No se pisan entre sí: al
+  nombre del resultado se le agrega el de la carpeta de origen, por ejemplo <code>VENTAS__2024.parquet</code>.</div>
+  <h3>Solo inspeccionar</h3>
+  <p>El botón <b>Solo inspeccionar</b> analiza los archivos y muestra la descripción de sus columnas, pero
+  <b>no guarda nada</b>. Sirve para conocer un archivo antes de convertirlo.</p>
+</section>
+
+<section id="paso5">
+  <h2><span class="paso">Paso 5</span> Revisar los resultados</h2>
+  <p>Al terminar, la aplicación pasa sola a la pestaña <b>2. Resultados y Tabla de Campos</b>.</p>
+  {img("06_resumen", "Resultado de un lote de tres archivos: dos salieron bien y uno tenía un problema.")}
+  {leyenda(
+      "<b>Estado general</b> del último proceso. Abajo, en esta guía, se explica qué significa cada uno.",
+      "<b>Archivo procesado:</b> elegí de qué archivo querés ver el detalle.",
+      "<b>Indicadores</b> del archivo elegido: filas, tamaño, verificación, tiempo y columnas limpiadas.",
+      "<b>Resumen del lote:</b> una fila por archivo, con su estado. Aparece cuando convertís más de uno. Un clic "
+      "en una fila muestra ese archivo; doble clic abre sus columnas.",
+      "<b>Resumen</b> del proceso, y abajo, la carpeta donde quedó guardado.",
+      "<b>Volver a configuración:</b> regresa a la primera pestaña, con los mismos archivos, por ejemplo para "
+      "convertirlos a otro formato.",
+      "<b>Nuevo lote:</b> vacía la lista para empezar con otros archivos. Conserva la carpeta y el formato elegidos.",
+  )}
+
+  <h3>El detalle de cada columna</h3>
+  <p>En la pestaña <b>Tabla de campos</b> está la descripción de cada columna del archivo elegido:</p>
+  {img("07_campos", "Indicadores y tabla de campos de un archivo convertido.")}
+  {leyenda(
+      "<b>Tamaño salida:</b> cuánto ocupa el archivo nuevo y cuánto se redujo respecto del original.",
+      "<b>Verificación:</b> <i>Correcta</i> significa que la copia coincide con el original. Debajo dice cuántas "
+      "filas se compararon.",
+      "<b>Campos _LIMPIO:</b> cuántas columnas de texto se limpiaron de HTML.",
+      "<b>Filtro:</b> escribí parte de un nombre o de un tipo para encontrar columnas rápido.",
+      "<b>Tipo salida:</b> cómo quedó guardada cada columna en el archivo nuevo.",
+      "<b>Tipo sugerido:</b> el tipo que mejor le quedaría según sus datos. Es solo una recomendación; no cambia "
+      "el archivo.",
+      "<b>Detalle:</b> información útil, como el rango de valores, el largo de los textos o los valores posibles.",
+      "<b>Abrir carpeta destino:</b> abre en el Explorador la carpeta donde quedó el archivo.",
+      "<b>Exportar tabla CSV…:</b> guarda esta tabla de columnas en un archivo, por ejemplo para documentar los datos.",
+  )}
+  <p>Las etiquetas grises al lado de cada tipo ayudan a reconocerlo de un vistazo. Si pasás el mouse por encima,
+  aparece una explicación:</p>
+  <table class="etiquetas">
+    <tr><td><span class="chip">123</span></td><td>Números: enteros o con decimales.</td></tr>
+    <tr><td><span class="chip">ABC</span></td><td>Texto.</td></tr>
+    <tr><td><span class="chip">FECHA</span></td><td>Fechas, con o sin hora.</td></tr>
+    <tr><td><span class="chip">S/N</span></td><td>Sí o no: columnas con solo dos valores posibles, como 0 y 1.</td></tr>
+  </table>
+
+  <h3>Si algo salió mal</h3>
+  <p>Cuando un archivo tiene un problema, al elegirlo aparece un mensaje que explica qué pasó y qué hacer:</p>
+  {img("08_error", "Mensaje para un archivo dañado.")}
+  {leyenda(
+      "Explicación del problema, en palabras simples.",
+      "<b>Registro de ejecución:</b> el detalle técnico. Si pedís ayuda a sistemas, mandales lo que dice ahí.",
+  )}
+  <p>Un archivo con error no frena a los demás: el resto del lote se convierte igual.</p>
+</section>
+
+<section id="estados">
+  <h2>Qué significa cada estado</h2>
+  <p>Arriba a la derecha de la ventana siempre se ve en qué estado está la aplicación:</p>
+  <table class="estados">
+    <tr><td><span class="est">Preparado</span></td><td>Lista para empezar. Abajo se indica cuántos archivos se van a
+      convertir.</td></tr>
+    <tr><td><span class="est">Procesando</span></td><td>Convirtiendo, inspeccionando o buscando HTML.</td></tr>
+    <tr><td><span class="est">Verificando</span></td><td>Comparando el resultado con el original.</td></tr>
+    <tr><td><span class="est ok">Completado</span></td><td>Todo terminó bien.</td></tr>
+    <tr><td><span class="est aviso">Con avisos</span></td><td>Se convirtió, pero algo no se pudo hacer, por ejemplo
+      limpiar una columna que no era de texto. Elegí el archivo en Resultados para ver el aviso.</td></tr>
+    <tr><td><span class="est error">Con errores</span></td><td>Al menos un archivo no se pudo convertir, o quedó con
+      diferencias. Revisá el Resumen del lote.</td></tr>
+    <tr><td><span class="est">Cancelado</span></td><td>Lo detuviste antes de terminar. No quedó ningún archivo a
+      medias.</td></tr>
+  </table>
+  <p>En el <b>Resumen del lote</b>, cada archivo puede aparecer como <i>Convertido</i>, <i>Convertido con avisos</i>,
+  <i>Inspeccionado</i>, <i>Omitido</i> (ya existía y no se tocó), <i>Con diferencias</i> (no coincide con el
+  original: no uses ese archivo sin revisarlo), <i>Sin acceso</i>, <i>Error</i> o <i>Cancelado</i>.</p>
+</section>
+
+<section id="preguntas">
+  <h2>Preguntas frecuentes</h2>
+  <details open><summary>¿Cómo sé que los datos quedaron iguales?</summary>
+    <p>Mirá el indicador <b>Verificación</b>: si dice <i>Correcta</i>, el archivo nuevo tiene la misma cantidad de
+    filas y de columnas que el original, y los valores comparados coinciden. En archivos de hasta 5.000 filas se
+    comparan todas; en los más grandes, unas 1.000 filas del principio, del medio y del final.</p>
+  </details>
+  <details><summary>El aviso dice que ningún separador está libre</summary>
+    <p>Pasa cuando los textos tienen de todo: punto y coma, comas, barras y otros signos. No es un error. Los textos
+    van entre comillas, así que <b>Excel y Power BI</b> leen bien el archivo con cualquier separador.</p>
+    <p>Si el CSV va a otro sistema, usá el separador que sugiere la aplicación: es el que aparece en menos textos.
+    Si además hay textos con saltos de línea, ese sistema tiene que respetar las comillas; si no, conviene
+    <b>Parquet</b>.</p>
+  </details>
+  <details><summary>¿Puedo borrar el archivo .qvd después de convertirlo?</summary>
+    <p>La aplicación no lo necesita más, pero te recomendamos conservarlo como respaldo, al menos hasta comprobar
+    que el archivo nuevo te sirve.</p>
+  </details>
+  <details><summary>La conversión tarda mucho</summary>
+    <p>Los archivos de varios gigabytes pueden tardar varios minutos. La ventana muestra cuánto falta. Para
+    acelerarla, destildá <b>Perfilar tipos y nulos</b>. Guardar el resultado en tu disco local, en lugar de una
+    carpeta de red, también ayuda.</p>
+  </details>
+  <details><summary>Dice que el archivo está dañado o incompleto</summary>
+    <p>Suele pasar cuando la copia del archivo se cortó, o cuando QlikView todavía lo estaba generando. Volvé a
+    copiarlo, o pedí que lo generen de nuevo, y probá otra vez.</p>
+  </details>
+  <details><summary>Dice que no se puede guardar o que no tiene acceso</summary>
+    <p>Puede que el archivo de salida esté abierto en otro programa, como Excel, o que no tengas permiso para
+    escribir en esa carpeta. Cerralo, o elegí otra carpeta de salida.</p>
+  </details>
+  <details><summary>Cerré la ventana mientras convertía</summary>
+    <p>La aplicación pregunta antes de cerrar si hay un proceso en curso. Si confirmás, cancela todo y no deja
+    archivos a medias.</p>
+  </details>
+</section>
+
+<section id="actualizar">
+  <h2>Actualizar la aplicación</h2>
+  <p>Arriba a la derecha, junto a <b>? Ayuda</b>, el botón <b>↻ Actualizar</b> consulta si hay una versión nueva. La aplicación
+  solo se conecta a internet cuando lo apretás.</p>
+  {img("12_actualizar", "Pregunta antes de instalar una versión nueva.", "520px")}
+  <ul>
+    <li><b>Actualizar ahora:</b> descarga la versión nueva (unos 90 MB), comprueba que sea la publicada, cierra la
+    aplicación, la actualiza con su guía y la vuelve a abrir. Al volver, te avisa cómo salió.</li>
+    <li><b>Ver en GitHub:</b> abre la página de la versión, con todas las novedades.</li>
+    <li><b>Ahora no:</b> no cambia nada.</li>
+  </ul>
+  <p>Antes de reemplazar los archivos, la aplicación guarda una copia. Si algo falla, vuelve a la versión anterior.
+  Tus opciones (carpeta de salida, formato, separador) se conservan.</p>
+  <div class="nota">Si la carpeta del programa no se puede modificar (por ejemplo, en una unidad compartida de solo
+  lectura), la aplicación ofrece abrir la página de descarga. Copiá la carpeta a Documentos para que pueda
+  actualizarse sola.</div>
+</section>
+
+<section id="atajos">
+  <h2>Atajos de teclado</h2>
+  <table class="atajos">
+    <tr><td><kbd>Ctrl</kbd> + <kbd>O</kbd></td><td>Agregar archivos</td></tr>
+    <tr><td><kbd>Ctrl</kbd> + <kbd>Mayús</kbd> + <kbd>O</kbd></td><td>Agregar una carpeta</td></tr>
+    <tr><td><kbd>Supr</kbd></td><td>Quitar de la lista el archivo seleccionado</td></tr>
+    <tr><td><kbd>Ctrl</kbd> + <kbd>Enter</kbd></td><td>Convertir</td></tr>
+    <tr><td><kbd>Mayús</kbd> + <kbd>Esc</kbd></td><td>Cancelar el proceso en curso</td></tr>
+    <tr><td><kbd>F1</kbd></td><td>Abrir la ayuda</td></tr>
+  </table>
+  <p>El botón <b>? Ayuda</b>, arriba a la derecha, abre un resumen de esta guía dentro de la aplicación. Su botón <b>Abrir guía completa</b> abre esta guía en el navegador.</p>
+  {img("10_ayuda", "La ayuda incluida en la aplicación.", "560px")}
+</section>
+
+<section id="versiones">
+  <h2>Historial de versiones</h2>
+  <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
+  incluye todas las mejoras de las anteriores.</p>
+  <div class="linea">
+    <article><header><span class="ver">0.4.0</span><time>21 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Actualizar:</b> un botón junto a <b>? Ayuda</b> consulta si hay una versión nueva y, si aceptás, la
+        instala sola.</li>
+        <li>Los botones de la ayuda y el de <b>Usar</b> separador se ven como botones.</li>
+      </ul></article>
+    <article><header><span class="ver">0.3.1</span><time>21 de diciembre de 2026</time></header>
+      <ul>
+        <li>Esta guía viaja siempre junto al programa y se abre desde la ayuda: <b>? Ayuda</b> o <b>F1</b>, y
+        después <b>Abrir guía completa</b>.</li>
+      </ul></article>
+    <article><header><span class="ver">0.3.0</span><time>21 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Revisión del separador:</b> al elegir CSV, avisa si el separador aparece dentro de los textos y
+        sugiere otro. También avisa si hay textos con saltos de línea.</li>
+        <li>Antes de convertir, pregunta si el separador elegido aparece en los datos.</li>
+      </ul></article>
+    <article><header><span class="ver">0.2.2</span><time>21 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>CSV listo para Excel:</b> se abre con doble clic y las tildes y eñes se ven bien.</li>
+        <li>Las dos listas de la primera pestaña quedan alineadas en cualquier pantalla.</li>
+      </ul></article>
+    <article><header><span class="ver">0.2.1</span><time>16 de diciembre de 2026</time></header>
+      <ul>
+        <li>Las dos listas de la primera pestaña quedan alineadas, a la misma altura.</li>
+        <li>La lista de archivos indica cuántos hay y cuántos se van a convertir.</li>
+      </ul></article>
+    <article><header><span class="ver">0.2.0</span><time>16 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Resultados más claros:</b> el tipo sugerido y el detalle van en columnas separadas, cada tipo tiene
+        su etiqueta (123, ABC, FECHA, S/N) y los indicadores dicen cuánto se redujo el tamaño y cuántas
+        diferencias hubo.</li>
+        <li><b>Resumen del lote:</b> al convertir varios archivos, se ve el resultado de cada uno en una tabla.</li>
+        <li><b>Botones según la pestaña:</b> en Resultados aparecen <i>Volver a configuración</i> y
+        <i>Nuevo lote</i>; la barra de progreso se muestra solo mientras se convierte.</li>
+        <li><b>Recuerda tus opciones:</b> carpeta de salida, formato y tamaño de la ventana.</li>
+        <li><b>Estados con los mismos nombres</b> en toda la aplicación.</li>
+        <li>Aspecto más prolijo: esquinas redondeadas y botones más fáciles de distinguir.</li>
+        <li>El botón <i>Autodetectar HTML</i> explica qué hace al pasar el mouse.</li>
+      </ul></article>
+    <article><header><span class="ver">0.1.0</span><time>16 de diciembre de 2026</time></header>
+      <p>Primera versión numerada.</p>
+      <ul>
+        <li><b>Nuevo aspecto</b> en verde, con números en formato argentino (1.081 en vez de 1,081).</li>
+        <li><b>Más segura:</b> pregunta antes de reemplazar archivos, no confunde archivos con el mismo nombre y,
+        si cancelás, conserva la versión anterior.</li>
+        <li><b>Más rápida</b> al describir archivos grandes.</li>
+        <li><b>Errores explicados con claridad:</b> detecta archivos dañados apenas se agregan y dice qué hacer.</li>
+        <li><b>Limpieza de HTML más confiable:</b> solo se ofrece en columnas de texto y avisa si algo no se limpió.</li>
+        <li><b>CSV:</b> rechaza separadores que generarían un archivo ilegible.</li>
+        <li><b>Accesible:</b> se puede usar con el teclado, y los controles tienen nombres para lectores de pantalla.</li>
+      </ul></article>
+  </div>
+</section>
+"""
+
+INDICE = [
+    ("que-es", "¿Qué es?"), ("abrir", "Antes de empezar"), ("paso1", "1 · Agregar archivos"),
+    ("paso2", "2 · Limpiar HTML"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
+    ("paso5", "5 · Revisar resultados"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
+    ("actualizar", "Actualizar"), ("atajos", "Atajos de teclado"), ("versiones", "Historial de versiones"),
+]
+
+CSS = """
+:root { --verde:#1F6B45; --verde-osc:#175236; --fondo:#F3F5F4; --texto:#1D2A24; --suave:#5B6A63;
+        --borde:#D5DDD8; --naranja:#C2410C; }
+* { box-sizing:border-box; }
+html { scroll-behavior:smooth; scroll-padding-top:16px; }
+body { margin:0; font-family:"Segoe UI", system-ui, sans-serif; font-size:16px; line-height:1.6;
+       color:var(--texto); background:var(--fondo); }
+header.portada { background:var(--verde-osc); color:#fff; padding:40px 24px 36px; }
+header.portada .marco { max-width:1180px; margin:0 auto; }
+header.portada h1 { margin:0; font-size:2.1rem; letter-spacing:-.01em; }
+header.portada p { margin:.4rem 0 0; opacity:.9; font-size:1.1rem; }
+header.portada .version { display:inline-block; margin-top:14px; padding:3px 10px; border-radius:999px;
+       background:rgba(255,255,255,.16); font-size:.85rem; }
+.contenedor { max-width:1180px; margin:0 auto; padding:28px 24px 64px; display:grid;
+       grid-template-columns:230px minmax(0,1fr); gap:36px; align-items:start; }
+nav { position:sticky; top:16px; font-size:.92rem; }
+nav b { display:block; color:var(--suave); font-size:.78rem; text-transform:uppercase; letter-spacing:.06em;
+       margin:0 0 8px 10px; }
+nav a { display:block; padding:6px 10px; border-radius:6px; color:var(--texto); text-decoration:none; }
+nav a:hover { background:#E2E9E5; }
+nav a.activo { background:#DCEBE2; color:var(--verde-osc); font-weight:600; }
+main section { background:#fff; border:1px solid var(--borde); border-radius:10px; padding:28px 32px;
+       margin-bottom:24px; }
+h2 { margin:0 0 14px; font-size:1.5rem; color:var(--verde-osc); line-height:1.3; }
+h3 { margin:28px 0 8px; font-size:1.15rem; }
+p, ul, ol { margin:0 0 14px; }
+li { margin-bottom:5px; }
+code { font-family:Consolas, monospace; font-size:.9em; background:#EEF2F0; padding:1px 5px; border-radius:4px; }
+.paso { display:inline-block; background:var(--verde); color:#fff; font-size:.8rem; font-weight:600;
+       padding:2px 10px; border-radius:999px; vertical-align:middle; margin-right:6px; position:relative; top:-2px; }
+.opcional { font-size:.8rem; font-weight:500; color:var(--suave); border:1px solid var(--borde);
+       padding:1px 8px; border-radius:999px; vertical-align:middle; position:relative; top:-2px; }
+.tarjetas { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin:20px 0; }
+.tarjetas div { background:#F1F7F3; border:1px solid #CFE3D6; border-radius:8px; padding:14px 16px; }
+.tarjetas b { display:block; color:var(--verde-osc); font-size:1.05rem; }
+.tarjetas span { color:var(--suave); font-size:.95rem; }
+.nota { border-left:4px solid #8AA59A; background:#F4F7F5; padding:12px 16px; border-radius:0 6px 6px 0;
+       margin:16px 0; }
+.nota.ok { border-color:var(--verde); background:#EEF6F1; }
+.nota.aviso { border-color:#B45309; background:#FFF7ED; }
+.requisitos { color:var(--suave); font-size:.92rem; }
+figure { margin:18px 0 10px; }
+figure img { display:block; width:100%; height:auto; border:1px solid var(--borde); border-radius:6px;
+       box-shadow:0 2px 10px rgba(20,33,27,.07); cursor:zoom-in; }
+figcaption { color:var(--suave); font-size:.88rem; margin-top:6px; }
+ol.leyenda { list-style:none; padding:0; margin:12px 0 18px; display:grid; gap:8px; }
+ol.leyenda li { display:flex; gap:12px; align-items:flex-start; margin:0; }
+ol.leyenda .n { flex:none; width:24px; height:24px; border-radius:50%; background:var(--naranja); color:#fff;
+       font-size:.8rem; font-weight:700; display:flex; align-items:center; justify-content:center; margin-top:2px; }
+table { border-collapse:collapse; width:100%; margin:10px 0 16px; font-size:.95rem; }
+th, td { text-align:left; vertical-align:top; padding:9px 12px; border-bottom:1px solid var(--borde); }
+table.comparar thead th { background:#EEF3F0; }
+table.comparar tbody th { width:170px; color:var(--suave); font-weight:600; }
+table.etiquetas td:first-child, table.estados td:first-child { width:150px; }
+.chip { display:inline-block; min-width:52px; text-align:center; background:#DFE6E2; color:#3A4741;
+       font-size:.78rem; font-weight:600; padding:2px 8px; border-radius:4px; }
+.est { display:inline-block; padding:2px 10px; border-radius:999px; background:#E7ECE9; font-weight:600;
+       font-size:.88rem; }
+.est.ok { background:#DCEFE3; color:#175236; } .est.aviso { background:#FDEBD3; color:#8A4B00; }
+.est.error { background:#FADBD8; color:#A32018; }
+details { border:1px solid var(--borde); border-radius:8px; padding:0 16px; margin-bottom:10px; }
+details[open] { padding-bottom:4px; }
+summary { cursor:pointer; padding:12px 0; font-weight:600; }
+kbd { font-family:inherit; font-size:.85rem; background:#F4F6F5; border:1px solid #C9D2CD;
+       border-bottom-width:2px; border-radius:4px; padding:1px 7px; }
+table.atajos td:first-child { width:260px; white-space:nowrap; }
+.linea { border-left:3px solid #CFE3D6; margin-left:8px; padding-left:24px; }
+.linea article { position:relative; margin-bottom:24px; }
+.linea article::before { content:""; position:absolute; left:-32px; top:7px; width:13px; height:13px;
+       border-radius:50%; background:var(--verde); border:3px solid #fff; box-shadow:0 0 0 1px var(--verde); }
+.linea header { display:flex; align-items:baseline; gap:12px; margin-bottom:6px; }
+.ver { font-size:1.15rem; font-weight:700; color:var(--verde-osc); }
+time { color:var(--suave); font-size:.9rem; }
+.visor { position:fixed; inset:0; background:rgba(15,25,20,.85); display:none; align-items:center;
+       justify-content:center; padding:24px; cursor:zoom-out; z-index:10; }
+.visor.abierto { display:flex; }
+.visor img { max-width:100%; max-height:100%; border-radius:6px; background:#fff; }
+footer { text-align:center; color:var(--suave); font-size:.85rem; padding:0 24px 40px; }
+@media (max-width:860px) {
+  .contenedor { grid-template-columns:1fr; } nav { position:static; }
+  .tarjetas { grid-template-columns:1fr; } main section { padding:22px 18px; }
+}
+@media print {
+  nav, .visor { display:none !important; } .contenedor { display:block; padding:0; }
+  body { background:#fff; } main section { break-inside:avoid-page; border:none; padding:0 0 12px; }
+  details { border:none; padding:0; } details > *:not(summary) { display:block; }
+  figure img { box-shadow:none; }
+}
+"""
+
+JS = """
+const visor = document.querySelector('.visor'), grande = visor.querySelector('img');
+document.querySelectorAll('figure img').forEach(i => i.addEventListener('click', () => {
+  grande.src = i.src; grande.alt = i.alt; visor.classList.add('abierto');
+}));
+visor.addEventListener('click', () => visor.classList.remove('abierto'));
+document.addEventListener('keydown', e => { if (e.key === 'Escape') visor.classList.remove('abierto'); });
+const enlaces = [...document.querySelectorAll('nav a')];
+const marcar = new IntersectionObserver(es => es.forEach(e => {
+  if (e.isIntersecting) enlaces.forEach(a => a.classList.toggle('activo', a.hash === '#' + e.target.id));
+}), { rootMargin: '-20% 0px -70% 0px' });
+document.querySelectorAll('main section').forEach(s => marcar.observe(s));
+window.addEventListener('beforeprint', () => document.querySelectorAll('details').forEach(d => d.open = true));
+"""
+
+indice = "".join(f'<a href="#{i}">{t}</a>' for i, t in INDICE)
+html = f"""<!DOCTYPE html>
+<html lang="es-AR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Guía de uso de ConversorQVD</title>
+<style>{CSS}</style>
+</head>
+<body>
+<header class="portada"><div class="marco">
+  <h1>Guía de uso de ConversorQVD</h1>
+  <p>Cómo convertir archivos de QlikView a Parquet o CSV, paso a paso.</p>
+  <span class="version">Versión 0.4.0</span>
+</div></header>
+<div class="contenedor">
+  <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
+  <main>{CUERPO}</main>
+</div>
+<footer>Guía de uso de ConversorQVD 0.4.0 · Las capturas usan archivos de ejemplo.</footer>
+<div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
+<script>{JS}</script>
+</body>
+</html>
+"""
+assert not re.search(r"\{[a-z_]+\}", html.replace("{ ", "")), "quedó un marcador sin completar"
+DESTINO.write_text(html, encoding="utf-8")
+print(DESTINO, round(DESTINO.stat().st_size / 1024), "KB")

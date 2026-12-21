@@ -10,6 +10,8 @@ Está pensado para procesar archivos QVD grandes (de varios GB) con memoria acot
 
 [`Guia_de_uso_ConversorQVD.html`](Guia_de_uso_ConversorQVD.html) explica paso a paso, con capturas, cómo usar la aplicación de escritorio. Está pensada para personas sin conocimientos técnicos: incluye preguntas frecuentes, atajos de teclado y el historial de versiones. Es un único archivo, con las imágenes incluidas, que se abre con doble clic en cualquier navegador. Viaja siempre junto a `ConversorQVD.exe`, en la carpeta del portable y en el ZIP de cada versión, y se abre también desde la ayuda de la aplicación (**F1** → **Abrir guía completa**).
 
+Para regenerarla después de cambiar la interfaz, ejecutá `python guia/regenerar_guia.py`: crea un QVD con datos inventados (`PRODUCTOS.qvd`), recorre la aplicación sacando las capturas y arma el HTML. Revisá las capturas antes de publicarla.
+
 Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el archivo descargado: la página del repositorio muestra el código HTML, no la guía.
 
 ---
@@ -43,6 +45,7 @@ ConversorQVD/
 ├── convertir_qvd.bat          # Lanzador CLI para Windows (doble clic, arrastrar/soltar o consola)
 ├── lanzar_gui.bat             # Abre la interfaz gráfica (.exe portable o Python)
 ├── compilar_portable.py       # Genera la versión portable
+├── guia/                      # Scripts que regeneran la guía de uso con datos de ejemplo
 ├── requirements.txt           # Dependencias de Python
 ├── CHANGELOG.md               # Cambios por versión
 ├── Guia_de_uso_ConversorQVD.html  # Guía paso a paso con capturas, para personas no técnicas
