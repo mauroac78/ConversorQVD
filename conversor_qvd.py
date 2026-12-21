@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 import argparse
 import csv
@@ -52,6 +52,9 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -63,6 +66,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
+
+try:
+    # zlib-ng comprime deflate unas 2,5 veces más rápido que zlib, con el mismo formato y casi el mismo tamaño.
+    from zlib_ng import zlib_ng as _zlib_fast
+except Exception:  # noqa: BLE001 - sin zlib-ng se usa el zlib estándar, más lento pero igual de correcto
+    _zlib_fast = None
 
 # QlikView mide fechas/horas como días transcurridos desde 1899-12-30 (época OLE/Excel).
 # Arrow/Parquet usan la época Unix (1970-01-01): la diferencia exacta es 25.569 días.
@@ -76,6 +85,47 @@ VALID_COMPRESSIONS = ("zstd", "snappy", "gzip", "none")
 VALID_CSV_COMPRESSIONS = ("none", "zip", "gzip", "zstd")
 VALID_CSV_QUOTING = ("needed", "all_valid")
 UTF8_BOM = b"\xef\xbb\xbf"
+
+
+# ============================================================================
+# 0. Aprovechamiento de los núcleos de la PC
+# ============================================================================
+
+# La limpieza HTML se reparte en procesos solo desde esta cantidad de textos nuevos por lote:
+# por debajo, el costo de enviarlos a otro proceso supera la ganancia.
+PARALLEL_CLEAN_MIN_TEXTS = 2000
+MAX_CLEAN_PROCESSES = 8
+
+
+@dataclass(frozen=True)
+class ParallelPlan:
+    """Cuántos núcleos usa una conversión: hilos para comprimir el ZIP y procesos para limpiar HTML."""
+
+    cpus: int
+    workers: int
+    zip_threads: int
+    clean_processes: int
+
+    def describe(self) -> str:
+        limpieza = (
+            f"limpieza HTML en {self.clean_processes} procesos"
+            if self.clean_processes
+            else "limpieza HTML en 1 núcleo"
+        )
+        hilos = "1 hilo" if self.zip_threads == 1 else f"{self.zip_threads} hilos"
+        return f"{self.workers} de {self.cpus} núcleos lógicos: compresión ZIP en {hilos}, {limpieza}"
+
+
+def plan_parallelism(workers: Optional[int] = None) -> ParallelPlan:
+    """Reparte los núcleos disponibles. `workers` limita cuántos usar (None o 0: todos).
+
+    Con 1 a 3 núcleos la limpieza HTML queda en el proceso principal, como en versiones anteriores:
+    en esas PC, los procesos extra competirían con la compresión y no ganarían tiempo.
+    """
+    cpus = max(1, os.cpu_count() or 1)
+    usar = cpus if not workers or workers <= 0 else max(1, min(int(workers), cpus))
+    procesos = min(MAX_CLEAN_PROCESSES, usar // 2) if usar >= 4 else 0
+    return ParallelPlan(cpus=cpus, workers=usar, zip_threads=usar, clean_processes=procesos)
 
 
 class ConversionCancelledError(Exception):
@@ -975,6 +1025,46 @@ def clean_html_text(text: Optional[str]) -> Optional[str]:
     return s.strip(" \t")
 
 
+def _clean_html_batch(values: list[Optional[str]]) -> list[Optional[str]]:
+    """Limpia una lista de textos. Corre en los procesos auxiliares: tiene que estar al nivel del módulo."""
+    return [clean_html_text(v) for v in values]
+
+
+class HtmlCleanPool:
+    """Limpia lotes de textos HTML repartiéndolos en varios procesos.
+
+    Los procesos se crean recién cuando un lote tiene muchos textos nuevos. Si no se pueden crear o fallan,
+    la limpieza sigue en el proceso principal, con el mismo resultado: `fallback_reason` explica por qué.
+    """
+
+    def __init__(self, processes: int) -> None:
+        self.processes = max(0, int(processes))
+        self.used = False
+        self.fallback_reason: Optional[str] = None
+        self._pool: Optional[ProcessPoolExecutor] = None
+
+    def clean(self, values: list[Optional[str]]) -> list[Optional[str]]:
+        if self.processes < 2 or self.fallback_reason is not None or len(values) < PARALLEL_CLEAN_MIN_TEXTS:
+            return _clean_html_batch(values)
+        step = -(-len(values) // (self.processes * 2))
+        parts = [values[i : i + step] for i in range(0, len(values), step)]
+        try:
+            if self._pool is None:
+                self._pool = ProcessPoolExecutor(self.processes)
+            out = [v for part in self._pool.map(_clean_html_batch, parts) for v in part]
+            self.used = True
+            return out
+        except Exception as exc:  # noqa: BLE001 - p. ej. BrokenProcessPool o permisos para crear procesos
+            self.fallback_reason = f"{type(exc).__name__}: {exc}".strip(": ")
+            self.close()
+            return _clean_html_batch(values)
+
+    def close(self) -> None:
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+
 def clean_html_arrow_array(arr: pa.Array) -> pa.Array:
     """Genera el pa.Array limpio correspondiente a un lote pa.string()."""
     return pa.array([clean_html_text(v) for v in arr.to_pylist()], type=pa.string())
@@ -985,8 +1075,12 @@ def clean_html_chunk_from_indices(
     idx: np.ndarray,
     cache: Optional[dict[int, str]] = None,
     max_cache_size: int = 100_000,
+    cleaner: Optional[HtmlCleanPool] = None,
 ) -> pa.Array:
-    """Limpia un lote HTML deduplicando índices de símbolo repetidos y reutilizando caché."""
+    """Limpia un lote HTML deduplicando índices de símbolo repetidos y reutilizando caché.
+
+    Con `cleaner`, los textos nuevos del lote se limpian en varios procesos; el resultado es el mismo.
+    """
     n_rows = int(idx.shape[0])
     if n_rows == 0:
         return pa.array([], type=pa.string())
@@ -1025,8 +1119,8 @@ def clean_html_chunk_from_indices(
 
     if uncached_k:
         raw_vals = pc.take(arr, pa.array(uncached_pos, type=pa.int64())).to_pylist()
-        for k, raw_v in zip(uncached_k, raw_vals):
-            cleaned = clean_html_text(raw_v)
+        cleaned_vals = cleaner.clean(raw_vals) if cleaner is not None else _clean_html_batch(raw_vals)
+        for k, cleaned in zip(uncached_k, cleaned_vals):
             uniq_cleaned[k] = cleaned
             if (
                 cache is not None
@@ -1584,6 +1678,145 @@ def resolve_output_path(
     raise ValueError(f"Formato de salida no soportado: {output_format}")
 
 
+_ZIP_BLOCK_BYTES = 1 << 20
+_DEFLATE_WINDOW = 32768
+
+
+def _deflate_block(data: bytes, previous: bytes, level: int, use_fast: bool) -> tuple[bytes, Optional[int]]:
+    """Comprime un bloque como deflate crudo. `previous` (los últimos 32 KB del bloque anterior) se usa
+    como diccionario para que la compresión sea casi igual a la de un único flujo."""
+    mod: Any = _zlib_fast if use_fast else zlib
+    if previous:
+        z = mod.compressobj(level, mod.DEFLATED, -15, zdict=previous)
+    else:
+        z = mod.compressobj(level, mod.DEFLATED, -15)
+    # Z_SYNC_FLUSH cierra el bloque en un límite de byte: los bloques se pueden concatenar.
+    comp = z.compress(data) + z.flush(mod.Z_SYNC_FLUSH)
+    return comp, (_zlib_fast.crc32(data) if use_fast else None)
+
+
+class ParallelZipStream:
+    """Escribe un ZIP (ZIP64) con un único archivo, comprimiendo bloques de 1 MiB en varios hilos.
+
+    Es la técnica de pigz: cada bloque se comprime por separado y se concatenan en orden. El resultado es
+    un deflate estándar que abren Windows, Excel, 7-Zip y Python. Con 1 hilo funciona igual, sin paralelismo.
+    Se usa como archivo de salida: write(), flush() y close().
+    """
+
+    def __init__(self, path: Path, inner_name: str, threads: int = 1, level: int = 6) -> None:
+        self._name = inner_name.encode("utf-8")
+        self._level = level
+        self._fast = _zlib_fast is not None
+        self._threads = max(1, int(threads))
+        self._pool = ThreadPoolExecutor(self._threads, thread_name_prefix="zip")
+        self._pending: deque[tuple[Future, bytes]] = deque()
+        self._max_pending = self._threads * 3
+        self._buf = bytearray()
+        self._previous = b""
+        self._crc = 0
+        self._usize = 0
+        self._csize = 0
+        self._closed = False
+        lt = time.localtime()
+        self._dos_date = ((max(lt.tm_year, 1980) - 1980) << 9) | (lt.tm_mon << 5) | lt.tm_mday
+        self._dos_time = (lt.tm_hour << 11) | (lt.tm_min << 5) | (lt.tm_sec // 2)
+        self._fp = open(path, "wb")
+        try:
+            # Encabezado local con tamaños en ZIP64; CRC y tamaños reales se completan al cerrar.
+            extra = struct.pack("<HHQQ", 1, 16, 0, 0)
+            self._fp.write(
+                struct.pack(
+                    "<IHHHHHIIIHH", 0x04034B50, 45, 0x800, 8, self._dos_time, self._dos_date,
+                    0, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra),
+                )
+                + self._name
+                + extra
+            )
+        except BaseException:
+            self._abort()
+            raise
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def writable(self) -> bool:
+        return True
+
+    def flush(self) -> None:
+        pass
+
+    def write(self, data: Any) -> int:
+        self._buf += data
+        while len(self._buf) >= _ZIP_BLOCK_BYTES:
+            self._submit(bytes(self._buf[:_ZIP_BLOCK_BYTES]))
+            del self._buf[:_ZIP_BLOCK_BYTES]
+        return len(data)
+
+    def _submit(self, block: bytes) -> None:
+        fut = self._pool.submit(_deflate_block, block, self._previous, self._level, self._fast)
+        self._pending.append((fut, block))
+        self._previous = block[-_DEFLATE_WINDOW:]
+        self._drain(self._max_pending)
+
+    def _drain(self, keep: int) -> None:
+        while len(self._pending) > keep:
+            fut, block = self._pending.popleft()
+            comp, crc = fut.result()
+            self._fp.write(comp)
+            self._csize += len(comp)
+            if crc is None:
+                self._crc = zlib.crc32(block, self._crc)
+            elif self._usize:
+                self._crc = _zlib_fast.crc32_combine(self._crc, crc, len(block))
+            else:
+                self._crc = crc
+            self._usize += len(block)
+
+    def _abort(self) -> None:
+        self._closed = True
+        for fut, _block in self._pending:
+            fut.cancel()
+        self._pending.clear()
+        self._pool.shutdown(wait=True)
+        if not self._fp.closed:
+            self._fp.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            if self._buf:
+                self._submit(bytes(self._buf))
+                self._buf = bytearray()
+            self._drain(0)
+            # Bloque final vacío con la marca de último bloque del flujo deflate.
+            self._fp.write(b"\x03\x00")
+            self._csize += 2
+            data_end = self._fp.tell()
+            self._fp.seek(14)
+            self._fp.write(struct.pack("<I", self._crc))
+            self._fp.seek(30 + len(self._name) + 4)
+            self._fp.write(struct.pack("<QQ", self._usize, self._csize))
+            self._fp.seek(data_end)
+            extra = struct.pack("<HHQQQ", 1, 24, self._usize, self._csize, 0)
+            central = (
+                struct.pack(
+                    "<IHHHHHHIIIHHHHHII", 0x02014B50, 45, 45, 0x800, 8, self._dos_time, self._dos_date,
+                    self._crc, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra), 0, 0, 0, 0, 0xFFFFFFFF,
+                )
+                + self._name
+                + extra
+            )
+            self._fp.write(central)
+            central_end = self._fp.tell()
+            self._fp.write(struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 1, 1, len(central), data_end))
+            self._fp.write(struct.pack("<IIQI", 0x07064B50, 0, central_end, 1))
+            self._fp.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(central), 0xFFFFFFFF, 0))
+        finally:
+            self._abort()
+
+
 class _CsvWriterBundle:
     """Administra en streaming el CSVWriter de PyArrow junto a su stream comprimido o ZIP."""
 
@@ -1595,6 +1828,7 @@ class _CsvWriterBundle:
         csv_sep: str,
         csv_compression: str,
         csv_quoting: str,
+        zip_threads: int = 1,
     ) -> None:
         delim = normalize_csv_delimiter(csv_sep)
         comp = csv_compression.lower()
@@ -1614,11 +1848,8 @@ class _CsvWriterBundle:
             elif comp in ("gzip", "zstd"):
                 self._stream = pa.CompressedOutputStream(str(tmp_path), comp)
             elif comp == "zip":
-                # allowZip64 + force_zip64 permiten archivos CSV > 4 GB dentro del ZIP.
-                self._zf = zipfile.ZipFile(
-                    tmp_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
-                )
-                self._stream = self._zf.open(inner_csv_name, "w", force_zip64=True)
+                # ZIP64 admite CSV de más de 4 GB; los bloques se comprimen en `zip_threads` hilos.
+                self._stream = ParallelZipStream(tmp_path, inner_csv_name, threads=zip_threads)
             else:
                 raise ValueError(f"Compresión CSV no soportada: {csv_compression}")
             # Marca UTF-8 (BOM): sin ella, Excel abre el CSV con doble clic y muestra mal tildes y eñes.
@@ -1659,6 +1890,7 @@ def _write_range_with_split(
     clean_html_set: set[str] | frozenset[str] = frozenset(),
     clean_caches: Optional[dict[str, dict[int, str]]] = None,
     null_counts: Optional[dict[str, int]] = None,
+    cleaner: Optional[HtmlCleanPool] = None,
 ) -> None:
     """Escribe un subrango al writer (Parquet o CSV); si un lote excede 2 GiB, lo parte en dos."""
     sub_view = rec_view[start:end]
@@ -1672,7 +1904,7 @@ def _write_range_with_split(
             col_names.append(col.header.name)
             if col.header.name in clean_html_set:
                 col_cache = clean_caches.get(col.header.name) if clean_caches is not None else None
-                clean_arr = clean_html_chunk_from_indices(arr, idx, cache=col_cache)
+                clean_arr = clean_html_chunk_from_indices(arr, idx, cache=col_cache, cleaner=cleaner)
                 arrays.append(clean_arr)
                 col_names.append(f"{col.header.name}_LIMPIO")
         batch = pa.RecordBatch.from_arrays(arrays, schema=schema)
@@ -1686,10 +1918,10 @@ def _write_range_with_split(
             raise
         mid = (start + end) // 2
         _write_range_with_split(
-            writer, schema, rec_view, cols, start, mid, clean_html_set, clean_caches, null_counts
+            writer, schema, rec_view, cols, start, mid, clean_html_set, clean_caches, null_counts, cleaner
         )
         _write_range_with_split(
-            writer, schema, rec_view, cols, mid, end, clean_html_set, clean_caches, null_counts
+            writer, schema, rec_view, cols, mid, end, clean_html_set, clean_caches, null_counts, cleaner
         )
 
 
@@ -2761,8 +2993,11 @@ def process_qvd_file(
     csv_compression: str = "none",
     csv_quoting: str = "needed",
     output_stem: Optional[str] = None,
+    workers: Optional[int] = None,
 ) -> dict[str, Any]:
     """Orquesta el flujo completo de un archivo QVD: cabecera, conversión (Parquet o CSV), verificación e informe.
+
+    `workers` limita cuántos núcleos usar (None: todos los de la PC; 1: un solo núcleo).
 
     Si `inspect_only=True`, analiza únicamente cabeceras y símbolos sin escribir archivo de salida.
     Al escribir, usa un archivo temporal `.tmp` y lo renombra con `os.replace` recién después de
@@ -2816,6 +3051,8 @@ def process_qvd_file(
     cols: list[PreparedColumn] = []
     active_clean_cols: list[str] = []
     clean_caches: dict[str, dict[int, str]] = {}
+    cleaner: Optional[HtmlCleanPool] = None
+    plan = plan_parallelism(workers)
     null_counts: dict[str, int] = {}
     verification: Optional[dict[str, Any]] = None
     profiles: list[ColumnProfile] = []
@@ -2915,6 +3152,18 @@ def process_qvd_file(
                     f"Símbolos listos en {format_number(prep_secs, 2)}s | Escribiendo {output_path.name} "
                     f"({fmt_desc}, lote={format_number(chunk_rows)} filas{clean_msg})..."
                 )
+                uses_zip = fmt == "csv" and csv_compression.lower() == "zip"
+                if active_clean_cols and plan.clean_processes:
+                    cleaner = HtmlCleanPool(plan.clean_processes)
+                if uses_zip or active_clean_cols:
+                    print(f"Recursos: {plan.describe()}.")
+                report["parallel"] = {
+                    "cpus": plan.cpus,
+                    "workers": plan.workers,
+                    "zip_threads": plan.zip_threads if uses_zip else 0,
+                    "clean_processes": plan.clean_processes if cleaner is not None else 0,
+                    "zlib_ng": _zlib_fast is not None,
+                }
 
                 t_write = time.perf_counter()
                 if tmp_output_path.exists():
@@ -2932,6 +3181,7 @@ def process_qvd_file(
                         csv_sep=csv_sep,
                         csv_compression=csv_compression,
                         csv_quoting=csv_quoting,
+                        zip_threads=plan.zip_threads,
                     )
 
                 try:
@@ -2968,6 +3218,7 @@ def process_qvd_file(
                                     clean_html_set=clean_set,
                                     clean_caches=clean_caches,
                                     null_counts=null_counts if fmt == "csv" else None,
+                                    cleaner=cleaner,
                                 )
                                 frac = end / header.no_of_records
                                 _emit(
@@ -2986,6 +3237,14 @@ def process_qvd_file(
                     raise
                 writer.close()
                 clean_caches.clear()
+                if cleaner is not None:
+                    cleaner.close()
+                    if cleaner.fallback_reason:
+                        print(
+                            "[AVISO] No se pudo limpiar el HTML en varios procesos; se terminó en un solo núcleo "
+                            f"({cleaner.fallback_reason})."
+                        )
+                        report["parallel"]["clean_fallback"] = cleaner.fallback_reason
                 write_secs = time.perf_counter() - t_write
                 out_size = tmp_output_path.stat().st_size
                 print(
@@ -3046,6 +3305,8 @@ def process_qvd_file(
                     _print_profiles_table(profiles, inspect_mode=False)
                     report["profiles"] = [asdict(p) for p in profiles]
             finally:
+                if cleaner is not None:
+                    cleaner.close()
                 # Siempre liberar memoryviews/arrays PyArrow antes de cerrar el mmap en Windows.
                 clean_caches.clear()
                 release_prepared_columns(cols)
@@ -3246,6 +3507,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help=(
+            "Cantidad máxima de núcleos a usar (0: todos los de la PC; 1: un solo núcleo). "
+            "Acelera la compresión ZIP y la limpieza HTML."
+        ),
+    )
+    parser.add_argument(
         "--save-report",
         action="store_true",
         help="Guardar un archivo <nombre>.report.json junto a cada salida.",
@@ -3376,6 +3646,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 csv_compression=csv_compression,
                 csv_quoting=csv_quoting,
                 output_stem=output_stem,
+                workers=args.workers,
             )
             results.append(res)
             if res["status"] not in ("OK", "SKIPPED"):
@@ -3418,4 +3689,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     raise SystemExit(main())

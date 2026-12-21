@@ -24,6 +24,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
   - **CSV (`--format csv`):** permite elegir delimitador (`;`, `,`, `TAB`, `|` o personalizado), encierra texto entre comillas dobles RFC-4180 para que los saltos de línea o separadores dentro de un texto **no rompan filas ni columnas**, agrega la marca UTF-8 (BOM) para que Excel muestre bien tildes y eñes al abrirlo con doble clic, y soporta compresión directa a `.zip` (compatible con archivos > 4 GB vía Zip64), `.csv.gz` o `.csv.zst`.
 - **Tipos fieles a los datos reales (sin pérdida silenciosa):** inspecciona las tablas de símbolos binarias además del XML para evitar pérdidas cuando el XML dice `FIX` pero los datos son texto o mixtos.
 - **Limpieza opcional y optimizada de HTML (`--clean-html`):** permite elegir columnas globales (`DETALLE`), por archivo (`NOTAS:DETALLE`) o autodetectar (`auto`) para agregar `<COL>_LIMPIO` sin HTML ni entidades, preservando saltos de párrafo (`\n` / `\n\n`) y acelerando textos repetidos con caché por símbolo.
+- **Usa los núcleos de cada PC:** comprime el ZIP en varios hilos (con zlib-ng) y limpia el HTML en varios procesos desde 4 núcleos lógicos. En una PC con un solo núcleo funciona igual, aunque tarda más. `--workers` limita cuántos usar.
 - **Verificación automática contra QVD y resumen de campos:** valida encabezados, filas y valores contra los bytes crudos del QVD, y muestra la tabla completa de columnas, nulos y recomendaciones.
 
 ---
@@ -92,6 +93,7 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 | `--csv-compression` | Compresión CSV: `none` (`.csv`), `zip` (`.zip`), `gzip` (`.csv.gz`), `zstd` (`.csv.zst`). | `none` |
 | `--csv-quoting` | Comillas CSV: `needed` (texto/saltos de línea) o `all_valid` (todos los valores). | `needed` |
 | `--clean-html` | Genera `<COL>_LIMPIO` sin HTML: `auto`, `COL` o `ARCHIVO:COL`. | Desactivado |
+| `--workers` | Núcleos a usar: `0` todos, `1` uno solo, `N` como máximo N. | `0` (todos) |
 | `-r`, `--recursive` | Buscar `.qvd` recursivamente en subcarpetas. | Desactivado |
 | `--skip-existing` | Omitir si la salida ya existe. | Desactivado |
 | `--inspect-only` | Solo inspecciona sin escribir salida. | Desactivado |

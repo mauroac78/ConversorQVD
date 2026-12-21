@@ -298,8 +298,9 @@ CUERPO = f"""
     que el archivo nuevo te sirve.</p>
   </details>
   <details><summary>La conversión tarda mucho</summary>
-    <p>Los archivos de varios gigabytes pueden tardar varios minutos. La ventana muestra cuánto falta. Para
-    acelerarla, destildá <b>Perfilar tipos y nulos</b>. Guardar el resultado en tu disco local, en lugar de una
+    <p>Los archivos de varios gigabytes pueden tardar varios minutos. La ventana muestra cuánto falta. La
+    aplicación usa todos los núcleos de la PC, así que en una computadora con más núcleos termina antes; en una
+    con pocos funciona igual, aunque tarda más. Para acelerarla, destildá <b>Perfilar tipos y nulos</b>. Guardar el resultado en tu disco local, en lugar de una
     carpeta de red, también ayuda.</p>
   </details>
   <details><summary>Dice que el archivo está dañado o incompleto</summary>
@@ -353,6 +354,12 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">0.5.0</span><time>21 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Mucho más rápida</b> con CSV en ZIP y HTML limpio: usa todos los núcleos de la PC. Un archivo de
+        10 GB pasó de casi 18 minutos a unos 6 y medio, con el mismo resultado.</li>
+        <li>En una PC con pocos núcleos funciona como antes.</li>
+      </ul></article>
     <article><header><span class="ver">0.4.0</span><time>21 de diciembre de 2026</time></header>
       <ul>
         <li><b>Actualizar:</b> un botón junto a <b>? Ayuda</b> consulta si hay una versión nueva y, si aceptás, la
@@ -534,13 +541,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet o CSV, paso a paso.</p>
-  <span class="version">Versión 0.4.0</span>
+  <span class="version">Versión 0.5.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 0.4.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 0.5.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

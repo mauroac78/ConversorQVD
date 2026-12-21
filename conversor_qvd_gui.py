@@ -416,6 +416,10 @@ class HelpDialog(QDialog):
             <b>Supr</b> quitar el archivo seleccionado · <b>Ctrl+Enter</b> convertir ·
             <b>Mayús+Esc</b> cancelar el proceso · <b>F1</b> ayuda</p>
 
+            <h3 style="color:#14211B; margin-bottom:4px;">Rendimiento</h3>
+            <p style="margin-top:4px;">La conversión usa todos los núcleos de la PC: comprime el ZIP en varios
+            hilos y limpia el HTML en varios procesos. En una PC con pocos núcleos funciona igual, aunque tarda
+            más. El registro de ejecución indica cuántos usó.</p>
             <h3 style="color:#14211B; margin-bottom:4px;">Actualizaciones</h3>
             <p style="margin-top:4px;">El botón <b>Actualizar</b>, arriba a la derecha junto a <i>Ayuda</i>,
             consulta en GitHub si hay una versión nueva.

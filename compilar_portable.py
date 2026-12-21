@@ -18,7 +18,7 @@ import tempfile
 import venv
 from pathlib import Path
 
-PAQUETES = ["pyinstaller==6.22.3", "PyQt5==5.15.11", "pyarrow==26.0.1", "duckdb==2.0.1", "numpy==2.4.6"]
+PAQUETES = ["pyinstaller==6.22.3", "PyQt5==5.15.11", "pyarrow==26.0.1", "duckdb==2.0.1", "numpy==2.4.6", "zlib-ng==1.1.0"]
 RAIZ = Path(__file__).resolve().parent
 
 INFO_VERSION = """VSVersionInfo(

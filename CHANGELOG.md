@@ -1,5 +1,14 @@
 # Cambios de ConversorQVD
 
+## 0.5.0 (21/12/2026)
+
+- **Conversión más rápida en PC con varios núcleos:** el programa usa los núcleos que tenga cada PC. Un CSV en ZIP con HTML limpio de 10 GB (9,9 millones de filas) pasó de 17:53 a 6,4 minutos en una PC de 4 núcleos (8 lógicos), con el CSV idéntico byte a byte.
+- **ZIP en paralelo:** el CSV se comprime en bloques de 1 MiB, en tantos hilos como núcleos lógicos, con zlib-ng (2,5 veces más rápido que zlib en un solo núcleo). El ZIP es estándar y pesa alrededor de un 2 % más.
+- **Limpieza HTML en varios procesos:** desde 4 núcleos lógicos, los textos nuevos de cada lote se limpian en la mitad de los núcleos (hasta 8 procesos). Con menos núcleos, o en archivos chicos, se limpia en el proceso principal como antes.
+- **Siempre funciona en un solo núcleo:** si zlib-ng no está disponible se usa zlib; si no se pueden crear procesos, la limpieza sigue en un núcleo y el registro lo avisa.
+- **CLI:** opción `--workers N` para limitar los núcleos (`1`: un solo núcleo; `0`, por defecto: todos). El reporte JSON incluye los recursos usados.
+- **Motor:** `ParallelZipStream`, `HtmlCleanPool` y `plan_parallelism`. Nueva dependencia opcional: `zlib-ng`.
+
 ## 0.4.0 (21/12/2026)
 
 - **Actualizar:** botón en la barra superior, junto a **Ayuda**, que consulta el último release de GitHub. Si hay una versión nueva, muestra sus novedades y pregunta antes de instalarla. Descarga el ZIP, comprueba el SHA-256 que informa GitHub, cierra la aplicación, reemplaza la carpeta del programa (guía incluida) guardando antes una copia, y la vuelve a abrir. Si algo falla, restaura la versión anterior y lo avisa al reabrirse. La aplicación no se conecta a internet salvo que se apriete el botón.

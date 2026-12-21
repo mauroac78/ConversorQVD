@@ -4,3 +4,5 @@ numpy>=1.24,<3
 pyarrow>=14.0.0
 duckdb>=1.0.0
 PyQt5>=5.15,<6
+# Opcional: comprime los CSV en ZIP unas 2,5 veces más rápido (sin él se usa zlib).
+zlib-ng>=0.5
