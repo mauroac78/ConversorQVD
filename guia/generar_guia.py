@@ -359,6 +359,7 @@ CUERPO = f"""
         <li><b>Mucho más rápida</b> con CSV en ZIP y HTML limpio: usa todos los núcleos de la PC. Un archivo de
         10 GB pasó de casi 18 minutos a unos 6 y medio, con el mismo resultado.</li>
         <li>En una PC con pocos núcleos funciona como antes.</li>
+        <li>Las tarjetas del resumen de resultados tienen un ícono y los textos centrados.</li>
       </ul></article>
     <article><header><span class="ver">0.4.0</span><time>21 de diciembre de 2026</time></header>
       <ul>

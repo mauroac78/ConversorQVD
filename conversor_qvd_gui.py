@@ -26,8 +26,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from PyQt5.QtCore import QEventLoop, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt5.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPalette
+from PyQt5.QtCore import QEventLoop, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+)
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -331,6 +342,90 @@ class FlexTable(QTableWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.fit_flex_column()
+
+
+class KpiIcon(QWidget):
+    """Ícono verde de una tarjeta del resumen, dibujado con QPainter para verse nítido en cualquier escala."""
+
+    KINDS = ("filas", "tamano", "verificacion", "tiempo", "limpio")
+    GREEN = QColor("#1F6B45")
+    BACKGROUND = QColor("#E3EFE8")
+
+    def __init__(self, kind: str, size: int = 30) -> None:
+        super().__init__()
+        if kind not in self.KINDS:
+            raise ValueError(f"Ícono desconocido: {kind}")
+        self.kind = kind
+        self.setFixedSize(size, size)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        s = self.width() / 30.0  # el dibujo está pensado en una grilla de 30 x 30
+        p.scale(s, s)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self.BACKGROUND)
+        p.drawEllipse(QRectF(0, 0, 30, 30))
+        pen = QPen(self.GREEN, 1.7)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        getattr(self, f"_draw_{self.kind}")(p)
+        p.end()
+
+    @staticmethod
+    def _draw_filas(p: QPainter) -> None:
+        p.drawRoundedRect(QRectF(8, 9, 14, 12), 2, 2)
+        for y in (13, 17):
+            p.drawLine(QPointF(8, y), QPointF(22, y))
+        p.drawLine(QPointF(13, 9), QPointF(13, 21))
+
+    @staticmethod
+    def _draw_tamano(p: QPainter) -> None:
+        doc = QPainterPath(QPointF(10, 7.5))
+        for x, y in ((17, 7.5), (21, 11.5), (21, 22.5), (10, 22.5)):
+            doc.lineTo(x, y)
+        doc.closeSubpath()
+        p.drawPath(doc)
+        fold = QPainterPath(QPointF(17, 7.5))
+        fold.lineTo(17, 11.5)
+        fold.lineTo(21, 11.5)
+        p.drawPath(fold)
+        for y in (15.5, 19):
+            p.drawLine(QPointF(13, y), QPointF(18, y))
+
+    @staticmethod
+    def _draw_verificacion(p: QPainter) -> None:
+        shield = QPainterPath(QPointF(15, 7))
+        shield.lineTo(21.5, 9.5)
+        shield.lineTo(21.5, 14.5)
+        shield.quadTo(21.5, 20.5, 15, 23.5)
+        shield.quadTo(8.5, 20.5, 8.5, 14.5)
+        shield.lineTo(8.5, 9.5)
+        shield.closeSubpath()
+        p.drawPath(shield)
+        check = QPainterPath(QPointF(11.8, 15))
+        check.lineTo(14.2, 17.4)
+        check.lineTo(18.5, 12.6)
+        p.drawPath(check)
+
+    @staticmethod
+    def _draw_tiempo(p: QPainter) -> None:
+        p.drawEllipse(QPointF(15, 15), 7.5, 7.5)
+        p.drawLine(QPointF(15, 15), QPointF(15, 10.5))
+        p.drawLine(QPointF(15, 15), QPointF(18.5, 16.8))
+
+    @staticmethod
+    def _draw_limpio(p: QPainter) -> None:
+        p.setPen(Qt.NoPen)
+        p.setBrush(KpiIcon.GREEN)
+        for cx, cy, r in ((13.5, 16.5, 6.5), (20, 10, 3.2)):
+            star = QPainterPath(QPointF(cx, cy - r))
+            for x, y in ((cx + r, cy), (cx, cy + r), (cx - r, cy), (cx, cy - r)):
+                star.quadTo(cx, cy, x, y)  # puntas curvas hacia el centro: destello de cuatro puntas
+            p.drawPath(star)
 
 
 class ElidedLabel(QLabel):
@@ -1776,13 +1871,17 @@ class MainWindow(QMainWindow):
         lay.addWidget(opts_card)
         return w
 
-    def _build_kpi_card(self, title: str, initial_val: str = "—") -> tuple[QFrame, QLabel, QLabel]:
+    def _build_kpi_card(
+        self, title: str, icon: str, initial_val: str = "—"
+    ) -> tuple[QFrame, QLabel, QLabel]:
         card = QFrame()
         card.setProperty("class", "KpiCard")
         card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(12, 8, 12, 8)
+        c_lay.setContentsMargins(12, 10, 12, 8)
         c_lay.setSpacing(2)
+        ico = KpiIcon(icon)
+        ico.setObjectName(f"kpi_icon_{icon}")
         t_lbl = QLabel(title)
         t_lbl.setProperty("class", "KpiTitle")
         v_lbl = QLabel(initial_val)
@@ -1791,6 +1890,10 @@ class MainWindow(QMainWindow):
         s_lbl = QLabel("")
         s_lbl.setProperty("class", "KpiSub")
         s_lbl.setWordWrap(True)
+        for lbl in (t_lbl, v_lbl, s_lbl):
+            lbl.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        c_lay.addWidget(ico, 0, Qt.AlignHCenter)
+        c_lay.addSpacing(2)
         c_lay.addWidget(t_lbl)
         c_lay.addWidget(v_lbl)
         c_lay.addWidget(s_lbl)
@@ -1840,11 +1943,11 @@ class MainWindow(QMainWindow):
         # 5 tarjetas KPI con valor + subtexto (sin recortes)
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(10)
-        c1, self.kpi_rows, self.kpi_rows_sub = self._build_kpi_card("Filas totales")
-        c2, self.kpi_size, self.kpi_size_sub = self._build_kpi_card("Tamaño salida")
-        c3, self.kpi_verify, self.kpi_verify_sub = self._build_kpi_card("Verificación")
-        c4, self.kpi_time, self.kpi_time_sub = self._build_kpi_card("Tiempo")
-        c5, self.kpi_clean, self.kpi_clean_sub = self._build_kpi_card("Campos _LIMPIO")
+        c1, self.kpi_rows, self.kpi_rows_sub = self._build_kpi_card("Filas totales", "filas")
+        c2, self.kpi_size, self.kpi_size_sub = self._build_kpi_card("Tamaño salida", "tamano")
+        c3, self.kpi_verify, self.kpi_verify_sub = self._build_kpi_card("Verificación", "verificacion")
+        c4, self.kpi_time, self.kpi_time_sub = self._build_kpi_card("Tiempo", "tiempo")
+        c5, self.kpi_clean, self.kpi_clean_sub = self._build_kpi_card("Campos _LIMPIO", "limpio")
         for card in (c1, c2, c3, c4, c5):
             kpi_row.addWidget(card, 1)
         lay.addLayout(kpi_row)

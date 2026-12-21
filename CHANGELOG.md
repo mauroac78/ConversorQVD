@@ -7,6 +7,7 @@
 - **Limpieza HTML en varios procesos:** desde 4 núcleos lógicos, los textos nuevos de cada lote se limpian en la mitad de los núcleos (hasta 8 procesos). Con menos núcleos, o en archivos chicos, se limpia en el proceso principal como antes.
 - **Siempre funciona en un solo núcleo:** si zlib-ng no está disponible se usa zlib; si no se pueden crear procesos, la limpieza sigue en un núcleo y el registro lo avisa.
 - **CLI:** opción `--workers N` para limitar los núcleos (`1`: un solo núcleo; `0`, por defecto: todos). El reporte JSON incluye los recursos usados.
+- **Resumen de resultados:** las cinco tarjetas (filas, tamaño, verificación, tiempo y campos _LIMPIO) tienen un ícono verde y los textos centrados.
 - **Motor:** `ParallelZipStream`, `HtmlCleanPool` y `plan_parallelism`. Nueva dependencia opcional: `zlib-ng`.
 
 ## 0.4.0 (21/12/2026)
