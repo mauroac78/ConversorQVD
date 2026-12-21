@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 import argparse
 import csv
@@ -75,6 +75,7 @@ VALID_FORMATS = ("parquet", "csv")
 VALID_COMPRESSIONS = ("zstd", "snappy", "gzip", "none")
 VALID_CSV_COMPRESSIONS = ("none", "zip", "gzip", "zstd")
 VALID_CSV_QUOTING = ("needed", "all_valid")
+UTF8_BOM = b"\xef\xbb\xbf"
 
 
 class ConversionCancelledError(Exception):
@@ -1405,6 +1406,158 @@ def normalize_csv_delimiter(sep: str) -> str:
     return sep
 
 
+# Separadores que se pueden sugerir, en orden de preferencia. Todos pasan `normalize_csv_delimiter`.
+CSV_DELIMITER_CANDIDATES = ";,\t|~^#@$%*!?=/&_<>()[]{}`\\"
+# Los que se cuentan valor por valor; del resto solo se averigua si aparecen (mucho más rápido).
+CSV_DELIMITERS_COUNTED = ";,\t|"
+_SCAN_CHUNK_BYTES = 64 * 1024 * 1024
+
+
+@dataclass
+class DelimiterScan:
+    """Dónde aparece cada separador posible dentro de los textos de un QVD.
+
+    `hits[sep][columna]` cuenta valores distintos (de la tabla de símbolos), no filas: un mismo texto
+    repetido en muchas filas cuenta una vez. Solo es exacto para los separadores de `counted`; para el
+    resto vale 1 si el carácter aparece en esa columna. `header_hits` lista columnas cuyo nombre lleva el
+    separador y `newline_hits`, los valores con saltos de línea por columna.
+    """
+
+    path: Path
+    text_columns: int = 0
+    hits: dict[str, dict[str, int]] = field(default_factory=dict)
+    header_hits: dict[str, list[str]] = field(default_factory=dict)
+    newline_hits: dict[str, int] = field(default_factory=dict)
+    counted: str = CSV_DELIMITERS_COUNTED
+
+    def values_with(self, sep: str) -> int:
+        return sum(self.hits.get(sep, {}).values())
+
+    def is_clean(self, sep: str) -> bool:
+        return not self.hits.get(sep) and not self.header_hits.get(sep)
+
+
+def _count_symbols_with_byte(
+    mm: mmap.mmap, base: int, offsets: np.ndarray, prefix: np.ndarray | int, lo: int, hi: int, byte: int
+) -> int:
+    """Cuenta los símbolos [lo, hi) cuyo texto (sin tag ni parte numérica) contiene `byte`."""
+    start, end = int(offsets[lo]), int(offsets[hi])
+    data = np.frombuffer(mm, dtype=np.uint8, count=end - start, offset=base + start)
+    pos = np.flatnonzero(data == byte) + start
+    del data
+    if pos.size == 0:
+        return 0
+    idx = np.searchsorted(offsets, pos, side="right") - 1
+    pre = prefix if isinstance(prefix, int) else prefix[idx]
+    idx = idx[(pos - offsets[idx]) >= pre]
+    if idx.size == 0:
+        return 0
+    return int(np.count_nonzero(np.diff(idx))) + 1
+
+
+def scan_csv_delimiters(
+    qvd_path: Path,
+    candidates: str = CSV_DELIMITER_CANDIDATES,
+    cancel_event: Optional[threading.Event] = None,
+    progress: Optional[Callable[[float], None]] = None,
+) -> Optional[DelimiterScan]:
+    """Revisa en qué textos del QVD aparece cada separador posible y si hay saltos de línea.
+
+    Lee solo la tabla de símbolos (valores distintos), por bloques de 64 MB. Para cada bloque busca
+    primero si el carácter está (búsqueda rápida) y solo entonces cuenta los valores. Devuelve None si
+    se canceló.
+    """
+    qvd_path = Path(qvd_path)
+    hdr = parse_qvd_header(qvd_path)
+    scan = DelimiterScan(path=qvd_path)
+    checks = list(dict.fromkeys(candidates + "\n\r"))
+    exact = set(CSV_DELIMITERS_COUNTED + "\n\r")
+    for fh in hdr.fields:
+        for sep in candidates:
+            if sep in fh.name:
+                scan.header_hits.setdefault(sep, []).append(fh.name)
+    total = sum(fh.length for fh in hdr.fields) or 1
+    done = 0
+    with qvd_path.open("rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            for fh in hdr.fields:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                cols = [prepare_symbol_column(mm, hdr, fh)]
+                try:
+                    col = cols[0]
+                    if not pa.types.is_string(col.arrow_type):
+                        pass
+                    elif col.storage_kind == "fallback_list" and col.fallback_values is not None:
+                        scan.text_columns += 1
+                        textos = [v for v in col.fallback_values if isinstance(v, str)]
+                        for ch in checks:
+                            n = sum(1 for v in textos if ch in v) if ch in exact else int(any(ch in v for v in textos))
+                            if n:
+                                scan.hits.setdefault(ch, {})[fh.name] = n
+                    elif col.storage_kind == "large_binary_str" and col.str_offsets is not None:
+                        scan.text_columns += 1
+                        base = hdr.symbol_base_offset + fh.offset
+                        offsets = np.asarray(col.str_offsets, dtype=np.int64)
+                        if col.str_tags is None:
+                            prefix: np.ndarray | int = 1
+                        else:
+                            prefix = np.array([0, 0, 0, 0, 1, 5, 9], dtype=np.int64)[col.str_tags]
+                        nsym = len(offsets) - 1
+                        counts: dict[str, int] = {}
+                        lo = 0
+                        while lo < nsym:
+                            if cancel_event is not None and cancel_event.is_set():
+                                return None
+                            hi = int(np.searchsorted(offsets, offsets[lo] + _SCAN_CHUNK_BYTES, side="left"))
+                            hi = min(max(hi, lo + 1), nsym)
+                            a, b = base + int(offsets[lo]), base + int(offsets[hi])
+                            for ch in checks:
+                                if ch not in exact and ch in counts:
+                                    continue
+                                code = ord(ch)
+                                if mm.find(bytes((code,)), a, b) != -1:
+                                    if ch not in exact:
+                                        # El byte está en el bloque; confirmamos que cae en el texto y no en
+                                        # el tag o la parte numérica de un dual antes de marcarlo.
+                                        if col.str_tags is None or _count_symbols_with_byte(
+                                            mm, base, offsets, prefix, lo, hi, code
+                                        ):
+                                            counts[ch] = 1
+                                        continue
+                                    n = _count_symbols_with_byte(mm, base, offsets, prefix, lo, hi, code)
+                                    if n:
+                                        counts[ch] = counts.get(ch, 0) + n
+                            done += b - a
+                            if progress is not None:
+                                progress(min(done / total, 1.0))
+                            lo = hi
+                        for ch, n in counts.items():
+                            scan.hits.setdefault(ch, {})[fh.name] = n
+                finally:
+                    release_prepared_columns(cols)
+                    del cols
+                if not (pa.types.is_string(col.arrow_type) and col.storage_kind == "large_binary_str"):
+                    done += fh.length
+                    if progress is not None:
+                        progress(min(done / total, 1.0))
+        finally:
+            mm.close()
+    for ch in "\n\r":
+        for name, n in scan.hits.pop(ch, {}).items():
+            scan.newline_hits[name] = max(scan.newline_hits.get(name, 0), n)
+    return scan
+
+
+def suggest_csv_delimiter(scans: list[DelimiterScan], candidates: str = CSV_DELIMITER_CANDIDATES) -> Optional[str]:
+    """Primer separador de la lista que no aparece en ningún texto ni nombre de columna de `scans`."""
+    for sep in candidates:
+        if all(s.is_clean(sep) for s in scans):
+            return sep
+    return None
+
+
 def resolve_output_path(
     qvd_path: Path,
     out_base: Path,
@@ -1468,6 +1621,8 @@ class _CsvWriterBundle:
                 self._stream = self._zf.open(inner_csv_name, "w", force_zip64=True)
             else:
                 raise ValueError(f"Compresión CSV no soportada: {csv_compression}")
+            # Marca UTF-8 (BOM): sin ella, Excel abre el CSV con doble clic y muestra mal tildes y eñes.
+            self._stream.write(UTF8_BOM)
             self._writer = pacsv.CSVWriter(self._stream, schema, write_options=opts)
         except Exception:
             self.close()
@@ -1799,16 +1954,16 @@ def verify_csv_vs_qvd(
 
     try:
         if comp == "none":
-            text_stream = csv_path.open("r", encoding="utf-8", newline="")
+            text_stream = csv_path.open("r", encoding="utf-8-sig", newline="")
         elif comp == "gzip":
-            text_stream = gzip.open(csv_path, "rt", encoding="utf-8", newline="")
+            text_stream = gzip.open(csv_path, "rt", encoding="utf-8-sig", newline="")
         elif comp == "zip":
             zf = zipfile.ZipFile(csv_path, "r")
             raw_stream = zf.open(inner_csv_name, "r")
-            text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8", newline="")
+            text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8-sig", newline="")
         elif comp == "zstd":
             raw_stream = pa.CompressedInputStream(str(csv_path), "zstd")
-            text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8", newline="")
+            text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8-sig", newline="")
         else:
             raise ValueError(f"Compresión CSV no soportada para verificar: {csv_compression}")
 

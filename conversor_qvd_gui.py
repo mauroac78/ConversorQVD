@@ -387,7 +387,8 @@ class HelpDialog(QDialog):
                   Podés elegir el separador (<code>;</code>, <code>,</code>, <code>TAB</code>,
                   <code>|</code> u otro), compresión (ZIP compatible >4 GB, GZIP o ZSTD) y comillas
                   dobles automáticas (<i>En texto / saltos de línea</i>) para que los Enter dentro
-                  de una nota larga <b>no rompan las filas</b>.</li>
+                  de una nota larga <b>no rompan las filas</b>. Debajo de las opciones, la aplicación
+                  avisa si el separador elegido aparece dentro de los textos y sugiere otro.</li>
                 </ul>
               </li>
               <li><b>Ejecutar y revisar:</b> hacé clic en <i>Convertir</i> (o <i>Solo inspeccionar</i>
@@ -709,6 +710,19 @@ QLabel#ResultMsg {
     border-radius: 4px;
     padding: 7px 10px;
 }
+QLabel#lbl_sep_check {
+    background-color: #FFFFFF;
+    border: 1px solid #C3CBC7;
+    border-left: 4px solid #52605A;
+    border-radius: 4px;
+    padding: 5px 9px;
+}
+QLabel#lbl_sep_check[estado="ok"] {
+    border-left-color: #2F8A5B;
+}
+QLabel#lbl_sep_check[estado="aviso"] {
+    border-left-color: #B36B00;
+}
 QLabel#ResultMsg[estado="error"] {
     border-left-color: #A32018;
 }
@@ -930,6 +944,122 @@ class AutoDetectWorker(QThread):
         self.finished_detect.emit(detected_map, errors)
 
 
+class DelimiterScanWorker(QThread):
+    """Revisa en segundo plano qué separadores aparecen dentro de los textos de cada QVD.
+
+    No toca widgets: informa el avance y cada archivo revisado por señales. `current_key` indica qué
+    archivo está revisando, para que la ventana decida si vale la pena cancelarlo.
+    """
+
+    file_progress = pyqtSignal(int, int, str, float)
+    file_scanned = pyqtSignal(str, object)
+    finished_scan = pyqtSignal(list)
+
+    def __init__(self, targets: list[tuple[str, Path]]) -> None:
+        super().__init__()
+        self.targets = targets
+        self.cancel_event = threading.Event()
+        self.current_key: Optional[str] = None
+
+    def run(self) -> None:
+        errors: list[str] = []
+        total = len(self.targets)
+        for i, (key, path) in enumerate(self.targets, start=1):
+            if self.cancel_event.is_set():
+                break
+            self.current_key = key
+            self.file_progress.emit(i, total, path.name, 0.0)
+            try:
+                scan = cqvd.scan_csv_delimiters(
+                    path,
+                    cancel_event=self.cancel_event,
+                    progress=lambda frac, i=i, name=path.name: self.file_progress.emit(i, total, name, frac),
+                )
+            except Exception as exc:
+                errors.append(f"{path.name}: {cqvd.describe_error(exc)}")
+                self.file_scanned.emit(key, None)
+                continue
+            if scan is None:
+                break
+            self.file_scanned.emit(key, scan)
+        self.current_key = None
+        self.finished_scan.emit(errors)
+
+
+def _sep_label(sep: str) -> str:
+    return "TAB" if sep == "\t" else f"«{sep}»"
+
+
+def _places(per_file: list[tuple[str, dict[str, int]]], several_files: bool, limit: int = 2) -> str:
+    """'DETALLE y COD_USUARIO' o 'DETALLE (NOTAS.qvd) y 2 columnas más', de mayor a menor."""
+    flat = sorted(
+        ((n, col, fname) for fname, cols in per_file for col, n in cols.items()), key=lambda x: (-x[0], x[1])
+    )
+    names = [f"{col} ({fname})" if several_files else col for _n, col, fname in flat[:limit]]
+    rest = len(flat) - len(names)
+    if rest:
+        return ", ".join(names) + _plural(" y {n} columna(s) más", rest)
+    return " y ".join(names) if len(names) <= 2 else ", ".join(names[:-1]) + " y " + names[-1]
+
+
+def describe_delimiter_check(sep: str, scans: list[cqvd.DelimiterScan]) -> tuple[str, str, Optional[str]]:
+    """Mensaje para el separador elegido: (texto, estado 'ok' | 'aviso', separador sugerido o None).
+
+    Sugiere el primer separador que no aparece en ningún texto. Si todos aparecen, el de la lista que
+    figura en menos textos, siempre que sea menos que el elegido.
+    """
+    several = len(scans) > 1
+    lab = _sep_label(sep)
+    lines: list[str] = []
+    suggestion: Optional[str] = None
+    state = "ok"
+    if all(s.is_clean(sep) for s in scans):
+        lines.append(
+            f"✓ {lab} no aparece en los textos de "
+            + ("los archivos marcados." if several else "este archivo.")
+        )
+    else:
+        state = "aviso"
+        per_file = [(s.path.name, s.hits.get(sep, {})) for s in scans if s.hits.get(sep)]
+        counted = sep in cqvd.CSV_DELIMITERS_COUNTED
+        n = sum(s.values_with(sep) for s in scans)
+        if per_file:
+            what = f"{cqvd.format_number(n)} textos distintos" if counted else "textos"
+            lines.append(f"⚠ {lab} aparece dentro de {what} de {_places(per_file, several)}.")
+        heads = [h for s in scans for h in s.header_hits.get(sep, [])]
+        if heads:
+            lines.append(_plural("⚠ También en el nombre de {n} columna(s): ", len(heads)) + ", ".join(heads[:3]) + ".")
+        lines.append(
+            "Las comillas protegen esos textos en Excel o Power BI, pero un programa que solo corte "
+            f"por {lab} correría las columnas."
+        )
+        suggestion = cqvd.suggest_csv_delimiter(scans)
+        if suggestion is not None:
+            lines.append(f"{_sep_label(suggestion)} no aparece en ningún texto.")
+        else:
+            options = [
+                (sum(s.values_with(c) for s in scans), c)
+                for c in cqvd.CSV_DELIMITERS_COUNTED
+                if c != sep and not any(s.header_hits.get(c) for s in scans)
+            ]
+            best = min(options, default=None)
+            if best is not None and (not counted or best[0] < n):
+                suggestion = best[1]
+                lines.append(
+                    f"Ningún separador está libre en estos datos; {_sep_label(suggestion)} es el que menos "
+                    f"aparece ({cqvd.format_number(best[0])} textos)."
+                )
+            else:
+                lines.append("Ningún separador está libre en estos datos.")
+    newline = [(s.path.name, s.newline_hits) for s in scans if s.newline_hits]
+    if newline:
+        lines.append(
+            f"Hay textos con saltos de línea en {_places(newline, several)}: con cualquier separador, un "
+            "programa que no respete las comillas parte esas filas."
+        )
+    return "\n".join(lines), state, suggestion
+
+
 # ============================================================================
 # 3. Ventana principal
 # ============================================================================
@@ -957,6 +1087,17 @@ class MainWindow(QMainWindow):
         self._outcome: Optional[dict[str, str]] = None
         self._worker: Optional[BatchWorker] = None
         self._detect_worker: Optional[AutoDetectWorker] = None
+        self._scan_worker: Optional[DelimiterScanWorker] = None
+        # Revisión de separadores por archivo (clave con ruta, tamaño y fecha); None si no se pudo leer.
+        self._delim_scans: dict[str, Optional[cqvd.DelimiterScan]] = {}
+        self._delim_progress: Optional[tuple[int, int, str, float]] = None
+        self._delim_rescan = False
+        self._delim_stopped = False
+        self._delim_errors: list[str] = []
+        self._delim_timer = QTimer(self)
+        self._delim_timer.setSingleShot(True)
+        self._delim_timer.setInterval(300)
+        self._delim_timer.timeout.connect(self._start_delim_scan)
         self._batch_start_ts: float = 0.0
         self._current_weights: list[float] = []
         self._current_file_pct: float = 0.0
@@ -973,6 +1114,7 @@ class MainWindow(QMainWindow):
         self._set_accessible_names()
         self._add_shortcuts()
         self.setStyleSheet(MODERN_QSS)
+        self._match_setup_bars()
         self._on_format_changed()
         self._load_settings()
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -1087,6 +1229,18 @@ class MainWindow(QMainWindow):
         root.addWidget(progress_card)
         self._update_action_buttons()
 
+    def _match_setup_bars(self) -> None:
+        """Iguala la fila de botones de archivos con la del filtro de campos, para que las tablas queden a la par.
+
+        Se calcula con el estilo ya aplicado: el alto del campo de texto y el de los botones depende de la pantalla.
+        """
+        widgets = (self.btn_add_files, self.txt_field_filter, self.btn_autodetect)
+        for widget in widgets:
+            widget.ensurePolished()
+        height = max(widget.sizeHint().height() for widget in widgets)
+        self._files_bar.addStrut(height)
+        self._fields_bar.addStrut(height)
+
     # ------------------------------------------------------------------
     # Preferencias, barra inferior y nuevo lote
     # ------------------------------------------------------------------
@@ -1192,6 +1346,7 @@ class MainWindow(QMainWindow):
             "txt_csv_sep_custom": "Separador CSV personalizado",
             "cmb_csv_compression": "Compresión CSV",
             "cmb_csv_quoting": "Comillas CSV",
+            "lbl_sep_check": "Revisión del separador",
             "progress_bar": "Progreso del lote",
             "tbl_batch": "Resumen del lote",
             "cmb_result_file": "Archivo procesado",
@@ -1272,6 +1427,7 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(self.btn_remove_file)
         btn_row.addWidget(self.btn_clear_files)
         l_lay.addLayout(btn_row)
+        self._files_bar = btn_row
 
         self.tbl_files = FlexTable(5, flex_col=1)
         self.tbl_files.setHorizontalHeaderLabels(["Incluir", "Archivo", "Filas", "Tamaño", "HTML"])
@@ -1336,6 +1492,7 @@ class MainWindow(QMainWindow):
         r_bar.addWidget(self.btn_autodetect)
         r_bar.addWidget(self.btn_uncheck_cols)
         r_lay.addLayout(r_bar)
+        self._fields_bar = r_bar
 
         self.tbl_fields = FlexTable(5, flex_col=4)
         self.tbl_fields.setHorizontalHeaderLabels(
@@ -1486,10 +1643,32 @@ class MainWindow(QMainWindow):
         csv_lay2.addWidget(self.cmb_csv_quoting)
         csv_lay2.addStretch(1)
 
+        # Revisión del separador contra los textos de los archivos marcados.
+        self.w_csv_check = QWidget()
+        self.w_csv_check.setObjectName("InlineOpts")
+        check_lay = QHBoxLayout(self.w_csv_check)
+        check_lay.setContentsMargins(0, 0, 0, 0)
+        check_lay.setSpacing(8)
+        self.lbl_sep_check = QLabel("")
+        self.lbl_sep_check.setWordWrap(True)
+        self.lbl_sep_check.setTextFormat(Qt.PlainText)
+        self.lbl_sep_check.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.btn_use_sep = QPushButton("")
+        self.btn_use_sep.setObjectName("GhostBtn")
+        self.btn_use_sep.clicked.connect(self._apply_suggested_sep)
+        self.btn_scan_ctl = QPushButton("Detener revisión")
+        self.btn_scan_ctl.setObjectName("GhostBtn")
+        self.btn_scan_ctl.clicked.connect(self._toggle_delim_scan)
+        check_lay.addWidget(self.lbl_sep_check, 1)
+        check_lay.addWidget(self.btn_use_sep, 0, Qt.AlignTop)
+        check_lay.addWidget(self.btn_scan_ctl, 0, Qt.AlignTop)
+        self._suggested_sep: Optional[str] = None
+
         row2.addWidget(self.w_parquet_opts, 1)
         row2.addWidget(self.w_csv_opts, 1)
         o_lay.addLayout(row2)
         o_lay.addWidget(self.w_csv_opts2)
+        o_lay.addWidget(self.w_csv_check)
         for combo in (self.cmb_format, self.cmb_compression, self.cmb_csv_sep, self.cmb_csv_compression, self.cmb_csv_quoting):
             combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
             combo.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
@@ -1683,6 +1862,7 @@ class MainWindow(QMainWindow):
         self.w_csv_opts.setVisible(is_csv)
         self.w_csv_opts2.setVisible(is_csv)
         self.btn_convert.setText("▶  Convertir a CSV" if is_csv else "▶  Convertir a Parquet")
+        self._schedule_delim_scan()
 
     def _on_csv_sep_changed(self) -> None:
         is_custom = (self.cmb_csv_sep.currentData() == "__custom__")
@@ -1700,6 +1880,7 @@ class MainWindow(QMainWindow):
             problem = str(exc)
         self.lbl_sep_error.setText(problem)
         self._set_state(self.txt_csv_sep_custom, "invalido", "true" if problem else "")
+        self._update_delim_check()
 
     @staticmethod
     def _set_state(widget: QWidget, prop: str, value: str) -> None:
@@ -1785,6 +1966,7 @@ class MainWindow(QMainWindow):
             if self.tbl_files.currentRow() < 0 and self.items:
                 self.tbl_files.selectRow(0)
             self._reset_status()
+            self._schedule_delim_scan()
         if errors:
             QMessageBox.warning(
                 self,
@@ -1804,6 +1986,7 @@ class MainWindow(QMainWindow):
                 self._refresh_fields_table(None)
             self._update_action_buttons()
             self._reset_status()
+            self._schedule_delim_scan()
 
     def _clear_all_files(self) -> None:
         self.items.clear()
@@ -1811,6 +1994,7 @@ class MainWindow(QMainWindow):
         self._refresh_fields_table(None)
         self._update_action_buttons()
         self._reset_status()
+        self._schedule_delim_scan()
 
     def _reset_status(self) -> None:
         """Sin proceso en curso: en Resultados muestra el último cierre; si no, describe la lista actual."""
@@ -1901,6 +2085,7 @@ class MainWindow(QMainWindow):
             self.items[row].included = item.checkState() == Qt.Checked
             self._update_action_buttons()
             self._reset_status()
+            self._schedule_delim_scan()
 
     def _on_file_selection_changed(self) -> None:
         row = self.tbl_files.currentRow()
@@ -2078,6 +2263,198 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Avisos durante autodetección", "\n".join(errors[:8]))
 
     # ------------------------------------------------------------------
+    # Revisión del separador CSV contra los textos
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _scan_key(path: Path) -> str:
+        """Identifica el archivo y su versión: si cambia el tamaño o la fecha, se vuelve a revisar."""
+        try:
+            st = os.stat(path)
+            stamp = f"{st.st_size}|{st.st_mtime_ns}"
+        except OSError:
+            stamp = "?"
+        return f"{os.path.normcase(os.path.abspath(path))}|{stamp}"
+
+    def _is_csv(self) -> bool:
+        return (self.cmb_format.currentData() or "parquet") == "csv"
+
+    def _delim_targets(self) -> list[tuple[str, Path]]:
+        return [(self._scan_key(it.path), it.path) for it in self.items if it.included]
+
+    def _schedule_delim_scan(self) -> None:
+        """Pide una revisión en breve: así varios cambios seguidos (agregar, marcar) disparan una sola."""
+        self._delim_stopped = False
+        self._delim_timer.start()
+        self._update_delim_check()
+
+    def _start_delim_scan(self) -> None:
+        if self._closing or self._delim_stopped or (self._worker is not None and self._worker.isRunning()):
+            self._update_delim_check()
+            return
+        targets = self._delim_targets() if self._is_csv() else []
+        worker = self._scan_worker
+        if worker is not None and worker.isRunning():
+            # Sigue si el archivo que revisa todavía hace falta; al terminar se revisa lo que falte.
+            if worker.current_key not in {k for k, _p in targets}:
+                worker.cancel_event.set()
+            self._delim_rescan = True
+            return
+        missing = [(k, p) for k, p in targets if k not in self._delim_scans]
+        if missing:
+            self._delim_progress = (1, len(missing), missing[0][1].name, 0.0)
+            self._delim_errors = []
+            self._scan_worker = DelimiterScanWorker(missing)
+            self._scan_worker.file_progress.connect(self._on_delim_progress)
+            self._scan_worker.file_scanned.connect(self._on_delim_scanned)
+            self._scan_worker.finished_scan.connect(self._on_delim_finished)
+            self._scan_worker.start()
+        self._update_delim_check()
+
+    def _stop_delim_scan(self, by_user: bool = False) -> None:
+        if by_user:
+            self._delim_stopped = True
+        self._delim_timer.stop()
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.cancel_event.set()
+        self._update_delim_check()
+
+    def _toggle_delim_scan(self) -> None:
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._stop_delim_scan(by_user=True)
+        else:
+            self._delim_stopped = False
+            self._start_delim_scan()
+
+    def _on_delim_progress(self, idx: int, total: int, name: str, frac: float) -> None:
+        self._delim_progress = (idx, total, name, frac)
+        self._update_delim_check()
+
+    def _on_delim_scanned(self, key: str, scan: Optional[cqvd.DelimiterScan]) -> None:
+        self._delim_scans[key] = scan
+
+    def _on_delim_finished(self, errors: list[str]) -> None:
+        worker, self._scan_worker = self._scan_worker, None
+        if worker is not None:
+            worker.wait()
+        self._delim_progress = None
+        self._delim_errors = errors
+        if self._closing:
+            self.close()
+            return
+        if self._delim_rescan:
+            self._delim_rescan = False
+            self._start_delim_scan()
+            return
+        self._update_delim_check()
+
+    def _delim_state(self) -> tuple[str, list[cqvd.DelimiterScan], list[str]]:
+        """('vacio' | 'pendiente' | 'listo', revisiones disponibles, archivos que no se pudieron revisar)."""
+        targets = self._delim_targets()
+        if not targets:
+            return "vacio", [], []
+        scans: list[cqvd.DelimiterScan] = []
+        failed: list[str] = []
+        pending = False
+        for key, path in targets:
+            if key not in self._delim_scans:
+                pending = True
+            elif self._delim_scans[key] is None:
+                failed.append(path.name)
+            else:
+                scans.append(self._delim_scans[key])
+        return ("pendiente" if pending else "listo"), scans, failed
+
+    def _update_delim_check(self) -> None:
+        """Muestra bajo las opciones CSV si el separador elegido aparece dentro de los textos."""
+        if not hasattr(self, "lbl_sep_check"):
+            return
+        state, scans, failed = self._delim_state()
+        try:
+            sep = self._resolve_selected_csv_sep()
+        except ValueError:
+            sep = None
+        self.w_csv_check.setVisible(self._is_csv() and state != "vacio" and sep is not None)
+        scanning = self._scan_worker is not None and self._scan_worker.isRunning()
+        self._suggested_sep = None
+        text, look = "", ""
+        if state == "pendiente":
+            if scanning and self._delim_progress is not None:
+                idx, total, name, frac = self._delim_progress
+                which = f"{name} ({idx} de {total})" if total > 1 else name
+                text = f"Revisando si el separador aparece dentro de los textos… {which} · {frac:.0%}"
+            elif self._delim_stopped:
+                text = "Revisión detenida: no se sabe si el separador aparece dentro de los textos."
+            else:
+                text = "Revisando si el separador aparece dentro de los textos…"
+        elif sep is not None:
+            text, look, self._suggested_sep = describe_delimiter_check(sep, scans) if scans else ("", "ok", None)
+            if failed:
+                text = (text + "\n" if text else "") + "No se pudo revisar: " + ", ".join(failed) + "."
+                look = "aviso"
+        self.lbl_sep_check.setText(text)
+        self._set_state(self.lbl_sep_check, "estado", look)
+        self.btn_use_sep.setVisible(self._suggested_sep is not None and not scanning)
+        if self._suggested_sep is not None:
+            self.btn_use_sep.setText(f"Usar {_sep_label(self._suggested_sep)}")
+        self.btn_scan_ctl.setVisible(scanning or (state == "pendiente" and self._delim_stopped))
+        self.btn_scan_ctl.setText("Detener revisión" if scanning else "Revisar")
+
+    def _select_csv_sep(self, sep: str) -> None:
+        idx = self.cmb_csv_sep.findData("TAB" if sep == "\t" else sep)
+        if idx >= 0:
+            self.cmb_csv_sep.setCurrentIndex(idx)
+        else:
+            self.cmb_csv_sep.setCurrentIndex(self.cmb_csv_sep.findData("__custom__"))
+            self.txt_csv_sep_custom.setText(sep)
+        self._validate_csv_sep()
+
+    def _apply_suggested_sep(self) -> None:
+        if self._suggested_sep is not None:
+            self._select_csv_sep(self._suggested_sep)
+
+    def _ask_delimiter_conflict(self, text: str, info: str, suggestion: Optional[str]) -> str:
+        """Pregunta antes de convertir: 'use' (usar `suggestion`), 'continue' o 'cancel'."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Separador CSV")
+        box.setText(text)
+        box.setInformativeText(info)
+        btn_use = box.addButton(f"Usar {_sep_label(suggestion)}", QMessageBox.AcceptRole) if suggestion else None
+        btn_go = box.addButton("Convertir igual", QMessageBox.DestructiveRole)
+        btn_cancel = box.addButton("Cancelar", QMessageBox.RejectRole)
+        box.setDefaultButton(btn_use or btn_cancel)
+        box.setEscapeButton(btn_cancel)
+        box.exec_()
+        clicked = box.clickedButton()
+        if btn_use is not None and clicked is btn_use:
+            return "use"
+        return "continue" if clicked is btn_go else "cancel"
+
+    def _confirm_delimiter(self, sep: str) -> Optional[str]:
+        """Separador con el que convertir, o None si la persona canceló."""
+        state, scans, _failed = self._delim_state()
+        if state == "pendiente":
+            choice = self._ask_delimiter_conflict(
+                "Todavía no terminó la revisión del separador.",
+                f"No se sabe si {_sep_label(sep)} aparece dentro de los textos. ¿Convertir igual?",
+                None,
+            )
+            return sep if choice == "continue" else None
+        if not scans or all(s.is_clean(sep) for s in scans):
+            return sep
+        text, _look, suggestion = describe_delimiter_check(sep, scans)
+        # La primera línea dice dónde aparece; sin el símbolo de aviso queda como título de la pregunta.
+        first, *rest = text.split("\n")
+        choice = self._ask_delimiter_conflict(first.removeprefix("⚠ "), "\n\n".join(rest), suggestion)
+        if choice == "cancel":
+            return None
+        if choice == "use" and suggestion is not None:
+            self._select_csv_sep(suggestion)
+            return suggestion
+        return sep
+
+    # ------------------------------------------------------------------
     # Ejecución de lote, progreso en tiempo real y cancelación
     # ------------------------------------------------------------------
 
@@ -2109,6 +2486,8 @@ class MainWindow(QMainWindow):
             self.txt_csv_sep_custom,
             self.cmb_csv_compression,
             self.cmb_csv_quoting,
+            self.btn_use_sep,
+            self.btn_scan_ctl,
             self.chk_recursive,
             self.btn_uncheck_cols,
             self.tbl_files,
@@ -2145,6 +2524,12 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if not self._is_busy():
             self._save_settings()
+            if self._scan_worker is not None and self._scan_worker.isRunning():
+                # La revisión no guarda nada: se detiene y la ventana se cierra cuando el hilo termina.
+                self._closing = True
+                self._scan_worker.cancel_event.set()
+                event.ignore()
+                return
             event.accept()
             return
         if not self._closing:
@@ -2157,7 +2542,7 @@ class MainWindow(QMainWindow):
                 return
             if confirmed:
                 self._closing = True
-                for worker in (self._worker, self._detect_worker):
+                for worker in (self._worker, self._detect_worker, self._scan_worker):
                     if worker is not None:
                         worker.cancel_event.set()
                 self.btn_cancel.setEnabled(False)
@@ -2205,6 +2590,11 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Separador CSV inválido", str(exc))
             return
+        if output_format == "csv" and not inspect_only:
+            confirmed = self._confirm_delimiter(csv_sep)
+            if confirmed is None:
+                return
+            csv_sep = confirmed
 
         raw_out = self.txt_out_dir.text().strip().strip('"')
         out_dir = Path(raw_out) if raw_out else None
@@ -2262,6 +2652,8 @@ class MainWindow(QMainWindow):
         self._batch_start_ts = time.perf_counter()
         self._elapsed_timer.start()
 
+        # La revisión compite por el disco con la conversión: se pausa y se retoma al terminar el lote.
+        self._stop_delim_scan()
         self._worker = BatchWorker(tasks, options)
         self._worker.file_started.connect(self._on_worker_file_started)
         self._worker.file_progress.connect(self._on_worker_file_progress)
@@ -2363,6 +2755,7 @@ class MainWindow(QMainWindow):
             self.close()
             return
         self._update_action_buttons()
+        self._schedule_delim_scan()
 
         if self.results:
             self._fill_batch_table()
@@ -2768,6 +3161,14 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
             win.cmb_csv_sep.view().window().grab().save(str(dump_dir / "combo_popup.png"))
             win.cmb_csv_sep.hidePopup()
             QApplication.processEvents()
+
+        # Espera la revisión del separador: si quedara pendiente, convertir pediría confirmación.
+        deadline = time.time() + 60
+        while win._delim_state()[0] == "pendiente" and time.time() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        if dump_dir is not None:
+            win.grab().save(str(dump_dir / "tab1_csv_revision.png"))
 
         loop2 = QEventLoop()
         win.start_batch(inspect_only=False)

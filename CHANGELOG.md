@@ -1,5 +1,16 @@
 # Cambios de ConversorQVD
 
+## 0.3.0 (21/12/2026)
+
+- **Revisión del separador CSV:** al elegir CSV, la aplicación revisa en segundo plano si el separador aparece dentro de los textos de los archivos marcados. Muestra en qué columnas y en cuántos textos distintos, sugiere el primer separador que no aparece (o el que menos aparece, si ninguno está libre) con un botón para usarlo, y avisa si hay textos con saltos de línea. La revisión se puede detener y lee solo los valores distintos del QVD.
+- **Antes de convertir:** si el separador elegido aparece en los datos, o si la revisión no terminó, pregunta si usar el sugerido, convertir igual o cancelar.
+- **Motor:** `scan_csv_delimiters` y `suggest_csv_delimiter`.
+
+## 0.2.2 (21/12/2026)
+
+- **CSV en Excel:** el archivo empieza con la marca UTF-8 (BOM), así que Excel muestra bien tildes y eñes al abrirlo con doble clic. También dentro de ZIP, GZIP y ZSTD.
+- **Archivos y Campos:** los encabezados de las dos tablas vuelven a quedar a la par en pantallas donde el campo de filtro es más alto que los botones.
+
 ## 0.2.1 (16/12/2026)
 
 - **Archivos y Campos:** los encabezados de las dos tablas quedan en la misma línea, también con la ventana al mínimo o con un filtro sin resultados.
