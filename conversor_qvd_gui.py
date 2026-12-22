@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html
 import io
 import mmap
 import multiprocessing
@@ -24,7 +25,7 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from PyQt5.QtCore import QEventLoop, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import (
@@ -42,6 +43,7 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -54,12 +56,12 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QProgressDialog,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QShortcut,
     QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -68,6 +70,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem,
     QTabWidget,
     QTextBrowser,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -78,7 +81,9 @@ if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
 import actualizacion  # noqa: E402
+import analisis  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
+import registro  # noqa: E402
 
 
 # ============================================================================
@@ -323,6 +328,68 @@ def _align_headers(table: QTableWidget, right: tuple[int, ...] = (), center: tup
         table.horizontalHeaderItem(c).setTextAlignment(side | Qt.AlignVCenter)
 
 
+STATS_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("Tipo", "Tipo de los datos guardados"),
+    ("Aviso", "Campo vacío, con un solo valor o que identifica cada fila"),
+    ("Distintos", "Valores distintos, sin contar nulos"),
+    ("Nulos", "Filas sin valor y su porcentaje"),
+    ("Mínimo", "Menor número o primera fecha"),
+    ("Mediana", "Valor central: la mitad de las filas está por debajo"),
+    ("Promedio", "Suma dividida por la cantidad de filas con valor"),
+    ("Máximo", "Mayor número o última fecha"),
+    ("Ceros", "Filas con valor 0"),
+    ("Negativos", "Filas con valor menor que 0"),
+    ("Largo", "Caracteres del texto más corto y del más largo (el promedio está en la ayuda de la celda)"),
+    ("Vacíos", "Filas con un texto sin caracteres; no son nulos"),
+    ("Más frecuente", "Porcentaje de filas y valor que más se repite"),
+)
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(text[: limit * 4].split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _plain_tooltip(text: str, limit: int) -> str:
+    """Texto de datos para un tooltip: escapado, porque Qt interpretaría las etiquetas HTML."""
+    shown = text if len(text) <= limit else text[:limit] + "…"
+    return f"<qt>{html.escape(shown).replace(chr(10), '<br>')}</qt>"
+
+
+def _pct(value: float) -> str:
+    if 0 < value < 0.1:
+        return "<0,1 %"
+    if 99.9 < value < 100:
+        return ">99,9 %"
+    return f"{cqvd.format_number(value, 1)} %"
+
+
+def _stats_cells(s: "analisis.FieldStats") -> list[tuple[str, str]]:
+    """Texto y ayuda de cada celda de la tabla de estadísticas, en el orden de STATS_COLUMNS."""
+    fmt = analisis.format_value
+
+    def cell(value: Any) -> tuple[str, str]:
+        return (fmt(value) if value is not None else "—", "")
+
+    length = ("—", "")
+    if s.len_min is not None:
+        text = fmt(s.len_min) if s.len_min == s.len_max else f"{fmt(s.len_min)} a {fmt(s.len_max)}"
+        length = (text, f"Largo promedio: {cqvd.format_number(s.len_mean or 0, 1)} caracteres")
+    top = ("—", "Ningún valor se repite" if s.distinct else "")
+    if s.top_count:
+        value = fmt(s.top_value)
+        top = (
+            f"{_pct(s.top_pct)} · {_one_line(value, 60) or '(texto vacío)'}",
+            _plain_tooltip(f"{value}\n\n{cqvd.format_number(s.top_count)} filas", 1500),
+        )
+    nulls = "0" if not s.nulls else f"{cqvd.format_number(s.nulls)} · {_pct(s.null_pct)}"
+    return [
+        (analisis.KIND_LABELS[s.kind], ""), (s.notice, ""), cell(s.distinct), (nulls, ""), cell(s.minimum),
+        cell(s.median), cell(s.mean), cell(s.maximum), cell(s.zeros), cell(s.negatives), length, cell(s.empties),
+        top,
+    ]
+
+
 class FlexTable(QTableWidget):
     """Tabla con una columna que ocupa el espacio libre, pero nunca se achica hasta recortar el texto."""
 
@@ -342,6 +409,38 @@ class FlexTable(QTableWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.fit_flex_column()
+
+
+class LogView(QTextEdit):
+    """Muestra el registro con estilo de consola. Mientras hay una tarea en curso se actualiza solo."""
+
+    def __init__(self, log: "registro.Log") -> None:
+        super().__init__()
+        self._log = log
+        self.setReadOnly(True)
+        self._timer = QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self._tick)
+
+    def refresh(self) -> None:
+        """Redibuja sin mover la posición. Lo más reciente está arriba, así que lo que corre queda a la vista."""
+        bar = self.verticalScrollBar()
+        pos = bar.value()
+        self.setHtml(self._log.to_html())
+        bar.setValue(pos)
+        if self._log.running and not self._timer.isActive():
+            self._timer.start()
+
+    def _tick(self) -> None:
+        if not self._log.running:
+            self._timer.stop()
+        # Redibujar quitaría la selección a quien está por copiar un fragmento.
+        if self.isVisible() and not self.textCursor().hasSelection():
+            self.refresh()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.refresh()
 
 
 class KpiIcon(QWidget):
@@ -483,6 +582,9 @@ class HelpDialog(QDialog):
             <ol style="margin-top:4px; line-height:1.45;">
               <li><b>Cargar archivos:</b> usá <i>+ Archivos…</i>, <i>+ Carpeta…</i> o simplemente
               arrastrá archivos/carpetas desde el Explorador hacia la ventana.</li>
+              <li><b>Conocer los datos (opcional):</b> arriba de la tabla de campos, <i>Estadísticas</i> calcula
+              distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada
+              campo, y permite exportarlos a CSV o HTML. <i>Vista previa</i> muestra las primeras 100 filas.</li>
               <li><b>Limpiar HTML por campo (opcional):</b> hacé clic en un QVD de la tabla izquierda
               para ver sus columnas a la derecha. Marcá las que tengan código HTML (por ejemplo
               <code>DETALLE</code> en notas) para generar una columna adicional <code>&lt;CAMPO&gt;_LIMPIO</code>
@@ -497,6 +599,7 @@ class HelpDialog(QDialog):
                   dobles automáticas (<i>En texto / saltos de línea</i>) para que los Enter dentro
                   de una nota larga <b>no rompan las filas</b>. Debajo de las opciones, la aplicación
                   avisa si el separador elegido aparece dentro de los textos y sugiere otro.</li>
+                  <li>Debajo se ve el <b>tamaño estimado</b> de la salida y el espacio libre en el disco.</li>
                 </ul>
               </li>
               <li><b>Ejecutar y revisar:</b> hacé clic en <i>Convertir</i> (o <i>Solo inspeccionar</i>
@@ -632,6 +735,43 @@ QPushButton:focus {
 QPushButton#AccentBtn {
     color: #175236;
     border-color: #1F6B45;
+}
+QPushButton#SegBtn {
+    background-color: transparent;
+    color: #3A4741;
+    border: 1px solid #C3CBC7;
+    padding: 3px 10px;
+}
+QPushButton#SegBtn:hover {
+    background-color: #F0F5F2;
+}
+QPushButton#SegBtn:checked {
+    background-color: #D5E8DD;
+    color: #175236;
+    border-color: #1F6B45;
+}
+QPushButton#SegBtn:focus {
+    border: 2px solid #1F6B45;
+    padding: 2px 9px;
+}
+QPushButton#SegBtn:disabled {
+    color: #87918C;
+    border-color: #D5DBD8;
+}
+QTextEdit#txt_log {
+    background-color: #101512;
+    color: #E4EAE7;
+    border: 1px solid #101512;
+    border-radius: 4px;
+    padding: 10px 14px;
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 9.5pt;
+    selection-background-color: #1F6B45;
+    selection-color: #FFFFFF;
+}
+QLabel#lbl_estimate[estado="aviso"] {
+    color: #A32018;
+    font-weight: 600;
 }
 QPushButton#PrimaryBtn {
     background-color: #1F6B45;
@@ -781,6 +921,10 @@ QTableWidget::item:selected {
 QHeaderView {
     background-color: #DFE6E2;
 }
+QTableCornerButton::section {
+    background-color: #DFE6E2;
+    border: none;
+}
 QHeaderView::section {
     background-color: #DFE6E2;
     color: #14211B;
@@ -856,16 +1000,11 @@ QLabel#ResultMsg[estado="error"] {
 QLabel#ResultMsg[estado="aviso"] {
     border-left-color: #B36B00;
 }
-QPlainTextEdit, QTextBrowser {
+QTextBrowser {
     background-color: #FFFFFF;
     color: #14211B;
     border: 1px solid #C3CBC7;
     border-radius: 4px;
-}
-QPlainTextEdit {
-    font-family: "Consolas", "Cascadia Mono", monospace;
-    font-size: 9pt;
-    padding: 4px;
 }
 QScrollBar:vertical {
     background: transparent;
@@ -1031,6 +1170,8 @@ class AutoDetectWorker(QThread):
     """Analiza tablas de símbolos de los QVD seleccionados para autodetectar HTML sin bloquear UI."""
 
     progress_msg = pyqtSignal(str)
+    file_started = pyqtSignal(int)
+    file_done = pyqtSignal(int, object, str)
     finished_detect = pyqtSignal(dict, list)
 
     def __init__(self, paths: list[Path]) -> None:
@@ -1046,6 +1187,7 @@ class AutoDetectWorker(QThread):
             if self.cancel_event.is_set():
                 break
             self.progress_msg.emit(f"Analizando símbolos ({i}/{total}): {qvd_path.name}...")
+            self.file_started.emit(i - 1)
             cols: list[cqvd.PreparedColumn] = []
             try:
                 hdr = cqvd.parse_qvd_header(qvd_path)
@@ -1063,12 +1205,59 @@ class AutoDetectWorker(QThread):
                             cols, auto_detect=False, explicit_cols=det, file_label=qvd_path.name
                         )
                         detected_map[os.path.normcase(os.path.abspath(qvd_path))] = resolved
+                        self.file_done.emit(i - 1, resolved, "")
                     finally:
                         cqvd.release_prepared_columns(cols)
                         mm.close()
             except Exception as exc:
                 errors.append(f"{qvd_path.name}: {cqvd.describe_error(exc)}")
+                self.file_done.emit(i - 1, None, f"{cqvd.describe_error(exc)}\nDetalle técnico: {type(exc).__name__}: {exc}")
         self.finished_detect.emit(detected_map, errors)
+
+
+class StatsWorker(QThread):
+    """Calcula las estadísticas de los campos de un QVD fuera del hilo de UI."""
+
+    progress = pyqtSignal(float, str)
+    finished_stats = pyqtSignal(str, object, str)
+
+    def __init__(self, key: str, path: Path) -> None:
+        super().__init__()
+        self.key = key
+        self.path = path
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        stats, error = None, ""
+        try:
+            stats = analisis.compute_field_stats(self.path, self.cancel_event, self.progress.emit)
+        except Exception as exc:
+            error = cqvd.describe_error(exc)
+        self.finished_stats.emit(self.key, stats, error)
+
+
+class QuickWorker(QThread):
+    """Tarea corta de solo lectura (vista previa o tamaño estimado); `func` recibe el evento de cancelación.
+
+    `finished_task` devuelve `tag` para saber a qué pedido corresponde. Hay que conectarla a un método, no a una
+    lambda: la lambda se libera junto con el hilo mientras todavía se ejecuta, y eso cierra la aplicación.
+    """
+
+    finished_task = pyqtSignal(object, object, str)
+
+    def __init__(self, tag: Any, func: Callable[[threading.Event], Any]) -> None:
+        super().__init__()
+        self.tag = tag
+        self.func = func
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        result, error = None, ""
+        try:
+            result = self.func(self.cancel_event)
+        except Exception as exc:
+            error = cqvd.describe_error(exc)
+        self.finished_task.emit(self.tag, result, error)
 
 
 class DelimiterScanWorker(QThread):
@@ -1258,7 +1447,26 @@ class MainWindow(QMainWindow):
         self.last_batch_elapsed: float = 0.0
         self._outcome: Optional[dict[str, str]] = None
         self._worker: Optional[BatchWorker] = None
-        self._detect_worker: Optional[AutoDetectWorker] = None
+        # Proceso que ocupa la ventana sin convertir: autodetección de HTML o estadísticas.
+        self._detect_worker: Optional[QThread] = None
+        # Registro de la sesión y la tarea en curso de cada proceso.
+        self.log = registro.Log()
+        self._batch_task: Optional[registro.Task] = None
+        self._batch_no = 0
+        self._detect_task: Optional[registro.Task] = None
+        self._scan_task: Optional[registro.Task] = None
+        self._preview_worker: Optional[QuickWorker] = None
+        self._estimate_worker: Optional[QuickWorker] = None
+        # Resultados por archivo; la clave incluye tamaño y fecha, para no mostrar datos de una versión anterior.
+        self._stats: dict[str, list[analisis.FieldStats]] = {}
+        self._previews: dict[str, Any] = {}
+        self._estimate_seq = 0
+        # Por archivo incluido: bytes estimados y (unidad, bytes libres) de su carpeta de salida.
+        self._estimated: Optional[list[tuple[int, Optional[tuple[str, int]]]]] = None
+        self._estimate_timer = QTimer(self)
+        self._estimate_timer.setSingleShot(True)
+        self._estimate_timer.setInterval(400)
+        self._estimate_timer.timeout.connect(self._start_estimate)
         self._scan_worker: Optional[DelimiterScanWorker] = None
         self._orphan_workers: list[QThread] = []
         # Revisión de separadores por archivo (clave con ruta, tamaño y fecha); None si no se pudo leer.
@@ -1418,6 +1626,11 @@ class MainWindow(QMainWindow):
         for widget in widgets:
             widget.ensurePolished()
         height = max(widget.sizeHint().height() for widget in widgets)
+        for btn in self.view_buttons:
+            btn.ensurePolished()
+        title_height = max(26, *(btn.sizeHint().height() for btn in self.view_buttons))
+        for title in self._panel_titles:
+            title.setMinimumHeight(title_height)
         self._files_bar.addStrut(height)
         self._fields_bar.addStrut(height)
 
@@ -1496,7 +1709,6 @@ class MainWindow(QMainWindow):
         self.tbl_results.setRowCount(0)
         self.tbl_batch.setRowCount(0)
         self.res_subtabs.setTabVisible(0, False)
-        self.txt_log.clear()
         self.btn_open_folder.setEnabled(False)
         self.btn_export_csv.setEnabled(False)
         self.lbl_result_msg.setVisible(False)
@@ -1519,6 +1731,9 @@ class MainWindow(QMainWindow):
             "tbl_files": "Archivos QVD de entrada",
             "txt_field_filter": "Filtrar columnas por nombre",
             "tbl_fields": "Campos del archivo seleccionado",
+            "tbl_stats": "Estadísticas de los campos",
+            "tbl_preview": "Vista previa de las primeras filas",
+            "lbl_estimate": "Tamaño estimado y espacio libre",
             "txt_out_dir": "Carpeta de salida",
             "cmb_format": "Formato de salida",
             "cmb_compression": "Compresión Parquet",
@@ -1636,13 +1851,33 @@ class MainWindow(QMainWindow):
         r_lay.setContentsMargins(12, 12, 12, 12)
         r_lay.setSpacing(8)
 
-        self.lbl_fields_title = QLabel("Campos del archivo seleccionado")
+        self.lbl_fields_title = ElidedLabel("Campos del archivo seleccionado")
         self.lbl_fields_title.setProperty("class", "CardTitle")
         self.lbl_fields_meta = ElidedLabel("Hacé clic en un archivo de la izquierda para elegir qué campos limpiar.")
         self.lbl_fields_meta.setProperty("class", "Muted")
-        for title in (lbl_files, self.lbl_fields_title):
+        self._panel_titles = (lbl_files, self.lbl_fields_title)
+        for title in self._panel_titles:
             title.setMinimumHeight(26)
-        r_lay.addWidget(self.lbl_fields_title)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(4)
+        title_row.addWidget(self.lbl_fields_title, 1)
+        self.view_group = QButtonGroup(self)
+        self.view_buttons: list[QPushButton] = []
+        for i, (text, tip) in enumerate((
+            ("Campos", "Columnas del archivo y limpieza de HTML."),
+            ("Estadísticas", "Distintos, nulos, mínimo, máximo, mediana y largo de los textos de cada campo."),
+            ("Vista previa", f"Primeras {analisis.PREVIEW_ROWS} filas del archivo."),
+        )):
+            btn = QPushButton(text)
+            btn.setObjectName("SegBtn")
+            btn.setCheckable(True)
+            btn.setChecked(i == 0)
+            btn.setToolTip(tip)
+            self.view_group.addButton(btn, i)
+            self.view_buttons.append(btn)
+            title_row.addWidget(btn)
+        self.view_group.idClicked.connect(self._set_fields_view)
+        r_lay.addLayout(title_row)
         r_lay.addWidget(self.lbl_fields_meta)
 
         r_bar = QHBoxLayout()
@@ -1671,13 +1906,26 @@ class MainWindow(QMainWindow):
         r_bar.addWidget(self.txt_field_filter, 1)
         r_bar.addWidget(self.btn_autodetect)
         r_bar.addWidget(self.btn_uncheck_cols)
+        self.btn_calc_stats = QPushButton("Calcular")
+        self.btn_calc_stats.setObjectName("AccentBtn")
+        self.btn_calc_stats.setToolTip(
+            "Calcula las estadísticas del archivo seleccionado, sobre todas las filas. "
+            "En archivos de varios GB puede tardar cerca de un minuto; se puede cancelar."
+        )
+        self.btn_calc_stats.clicked.connect(self._run_stats)
+        self.btn_export_stats = QPushButton("Exportar…")
+        self.btn_export_stats.setToolTip("Guarda las estadísticas en CSV o en una página HTML.")
+        self.btn_export_stats.clicked.connect(self._export_stats)
+        r_bar.addWidget(self.btn_calc_stats)
+        r_bar.addWidget(self.btn_export_stats)
         r_lay.addLayout(r_bar)
         self._fields_bar = r_bar
 
         self.tbl_fields = FlexTable(5, flex_col=4)
         self.tbl_fields.setHorizontalHeaderLabels(
-            ["Limpiar", "Columna origen", "Formato", "Símbolos", "Se genera"]
+            ["Limpiar", "Columna origen", "Formato", "Distintos", "Se genera"]
         )
+        self.tbl_fields.horizontalHeaderItem(3).setToolTip("Valores distintos del campo, sin contar nulos")
         _align_headers(self.tbl_fields, right=(3,))
         self.tbl_fields.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_fields.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -1696,7 +1944,28 @@ class MainWindow(QMainWindow):
         self.lbl_fields_empty.setVisible(False)
         # Dentro de la tabla, para no empujarla hacia abajo al aparecer.
         QVBoxLayout(self.tbl_fields.viewport()).addWidget(self.lbl_fields_empty, 0, Qt.AlignTop)
-        r_lay.addWidget(self.tbl_fields, 1)
+
+        self.tbl_stats = self._build_data_table()
+        self.tbl_stats.setColumnCount(len(STATS_COLUMNS))
+        self.tbl_stats.setHorizontalHeaderLabels([name for name, _tip in STATS_COLUMNS])
+        _align_headers(self.tbl_stats, right=tuple(range(2, 12)))
+        for c, (_name, tip) in enumerate(STATS_COLUMNS):
+            self.tbl_stats.horizontalHeaderItem(c).setToolTip(tip)
+        self.tbl_stats.verticalHeader().setVisible(True)
+        self.tbl_stats.verticalHeader().setMaximumWidth(220)
+        self.tbl_stats.setCornerButtonEnabled(False)
+        self.tbl_preview = self._build_data_table()
+        self.lbl_stats_msg = QLabel("")
+        self.lbl_preview_msg = QLabel("")
+        for table, label in ((self.tbl_stats, self.lbl_stats_msg), (self.tbl_preview, self.lbl_preview_msg)):
+            label.setObjectName("EmptyMsg")
+            label.setWordWrap(True)
+            QVBoxLayout(table.viewport()).addWidget(label, 0, Qt.AlignTop)
+        self.fields_stack = QStackedWidget()
+        for table in (self.tbl_fields, self.tbl_stats, self.tbl_preview):
+            self.fields_stack.addWidget(table)
+        r_lay.addWidget(self.fields_stack, 1)
+        self._set_fields_view(0)
 
         splitter.addWidget(left_card)
         splitter.addWidget(right_card)
@@ -1868,8 +2137,32 @@ class MainWindow(QMainWindow):
         row3.addStretch(1)
         o_lay.addLayout(row3)
 
+        # Fila 4: tamaño estimado de la salida y espacio disponible
+        self.lbl_estimate = ElidedLabel("")
+        self.lbl_estimate.setProperty("class", "Muted")
+        self.lbl_estimate.setToolTip(
+            "Se calcula con una muestra de filas de cada archivo: puede diferir del tamaño final alrededor de un 25 %."
+        )
+        o_lay.addWidget(self.lbl_estimate)
+        self.txt_out_dir.textChanged.connect(self._schedule_estimate)
+        for combo in (self.cmb_format, self.cmb_compression, self.cmb_csv_compression, self.cmb_csv_quoting):
+            combo.currentIndexChanged.connect(self._schedule_estimate)
+
         lay.addWidget(opts_card)
         return w
+
+    @staticmethod
+    def _build_data_table() -> QTableWidget:
+        """Tabla de solo lectura con desplazamiento horizontal (estadísticas y vista previa)."""
+        table = QTableWidget(0, 0)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        table.setWordWrap(False)
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(26)
+        return table
 
     def _build_kpi_card(
         self, title: str, icon: str, initial_val: str = "—"
@@ -2005,8 +2298,29 @@ class MainWindow(QMainWindow):
         log_page = QWidget()
         lp_lay = QVBoxLayout(log_page)
         lp_lay.setContentsMargins(0, 2, 0, 0)
-        self.txt_log = QPlainTextEdit()
-        self.txt_log.setReadOnly(True)
+        lp_lay.setSpacing(8)
+        log_bar = QHBoxLayout()
+        log_bar.setSpacing(6)
+        lbl_log = QLabel("Todo lo que se ejecutó desde que abriste la aplicación; lo más reciente, arriba.")
+        lbl_log.setProperty("class", "Muted")
+        self.btn_log_copy = QPushButton("Copiar")
+        self.btn_log_copy.setToolTip("Copia el texto que se ve en el registro.")
+        self.btn_log_copy.clicked.connect(self._copy_log)
+        self.btn_log_tech = QPushButton("Copiar detalle técnico")
+        self.btn_log_tech.setToolTip("Copia también los mensajes internos del motor, para pedir ayuda a sistemas.")
+        self.btn_log_tech.clicked.connect(self._copy_technical_log)
+        self.btn_log_save = QPushButton("Guardar…")
+        self.btn_log_save.setToolTip("Guarda el registro y el detalle técnico en un archivo de texto.")
+        self.btn_log_save.clicked.connect(self._save_log)
+        self.btn_log_clear = QPushButton("Limpiar")
+        self.btn_log_clear.setObjectName("GhostBtn")
+        self.btn_log_clear.setToolTip("Borra las tareas terminadas del registro.")
+        self.btn_log_clear.clicked.connect(self._clear_log)
+        log_bar.addWidget(lbl_log, 1)
+        for btn in (self.btn_log_copy, self.btn_log_tech, self.btn_log_save, self.btn_log_clear):
+            log_bar.addWidget(btn)
+        lp_lay.addLayout(log_bar)
+        self.txt_log = LogView(self.log)
         lp_lay.addWidget(self.txt_log, 1)
 
         self.tbl_batch = QTableWidget(0, 7)
@@ -2145,7 +2459,7 @@ class MainWindow(QMainWindow):
             try:
                 actualizacion.check_writable(self._app_dir())
             except actualizacion.UpdateError as exc:
-                self._append_log(f"[AVISO] {exc}")
+                self._log_message("Actualización", str(exc))
                 can_install = False
         choice = self._ask_update(owner, info, can_install)
         if choice == "page":
@@ -2277,7 +2591,11 @@ class MainWindow(QMainWindow):
                 added += 1
             except Exception as exc:
                 errors.append(f"{p.name}: {cqvd.describe_error(exc)}")
-                self._append_log(f"[ERROR] {p}: {type(exc).__name__}: {exc}")
+                self._log_message(
+                    "Agregar archivo",
+                    f"{p.name}: {cqvd.describe_error(exc)}\nDetalle técnico: {type(exc).__name__}: {exc}",
+                    registro.ERROR,
+                )
 
         if added:
             self._refresh_files_table(select_last=(self.tbl_files.currentRow() < 0))
@@ -2285,6 +2603,7 @@ class MainWindow(QMainWindow):
                 self.tbl_files.selectRow(0)
             self._reset_status()
             self._schedule_delim_scan()
+            self._schedule_estimate()
         if errors:
             QMessageBox.warning(
                 self,
@@ -2305,6 +2624,7 @@ class MainWindow(QMainWindow):
             self._update_action_buttons()
             self._reset_status()
             self._schedule_delim_scan()
+            self._schedule_estimate()
 
     def _clear_all_files(self) -> None:
         self.items.clear()
@@ -2313,6 +2633,7 @@ class MainWindow(QMainWindow):
         self._update_action_buttons()
         self._reset_status()
         self._schedule_delim_scan()
+        self._schedule_estimate()
 
     def _reset_status(self) -> None:
         """Sin proceso en curso: en Resultados muestra el último cierre; si no, describe la lista actual."""
@@ -2404,6 +2725,7 @@ class MainWindow(QMainWindow):
             self._update_action_buttons()
             self._reset_status()
             self._schedule_delim_scan()
+            self._schedule_estimate()
 
     def _on_file_selection_changed(self) -> None:
         row = self.tbl_files.currentRow()
@@ -2419,15 +2741,11 @@ class MainWindow(QMainWindow):
                 self.lbl_fields_title.setText("Campos del archivo seleccionado")
                 self.lbl_fields_meta.setText("Seleccioná un archivo en la tabla de la izquierda.")
                 self.tbl_fields.setRowCount(0)
+                self._refresh_extra_views()
                 return
 
             hdr = file_item.header
             self.lbl_fields_title.setText(f"Campos de {file_item.path.name}")
-            self.lbl_fields_meta.setText(
-                f"Tabla '{hdr.table_name}' · {cqvd.format_number(hdr.no_of_records)} filas · "
-                f"{len(hdr.fields)} columnas · Marcá solo las columnas con HTML."
-            )
-
             self.tbl_fields.setRowCount(len(hdr.fields))
             for r, fh in enumerate(hdr.fields):
                 blocker = file_item.clean_blocker(fh)
@@ -2471,6 +2789,7 @@ class MainWindow(QMainWindow):
         finally:
             self._syncing_tables = False
         self.tbl_fields.fit_flex_column()
+        self._refresh_extra_views()
         self._filter_fields_table()
 
     def _on_field_item_changed(self, item: QTableWidgetItem) -> None:
@@ -2503,12 +2822,14 @@ class MainWindow(QMainWindow):
                 self._fill_clean_cell(clean_cell, file_item.ordered_clean_cols)
         finally:
             self._syncing_tables = False
+        self._schedule_estimate()
 
     def _clear_current_file_clean_cols(self) -> None:
         file_row = self.tbl_files.currentRow()
         if not (0 <= file_row < len(self.items)):
             return
         self.items[file_row].clean_cols.clear()
+        self._schedule_estimate()
         self._refresh_fields_table(self.items[file_row])
         self._refresh_files_table()
 
@@ -2518,8 +2839,368 @@ class MainWindow(QMainWindow):
             it = self.tbl_fields.item(r, 1)
             match = (not q) or (it is not None and q in it.text().lower())
             self.tbl_fields.setRowHidden(r, not match)
+        for r in range(self.tbl_stats.rowCount()):
+            self.tbl_stats.setRowHidden(r, q not in self.tbl_stats.verticalHeaderItem(r).text().lower())
+        for c in range(self.tbl_preview.columnCount()):
+            self.tbl_preview.setColumnHidden(c, q not in self.tbl_preview.horizontalHeaderItem(c).text().lower())
         rows = range(self.tbl_fields.rowCount())
         self.lbl_fields_empty.setVisible(bool(rows) and all(self.tbl_fields.isRowHidden(r) for r in rows))
+
+    # ------------------------------------------------------------------
+    # Estadísticas y vista previa del archivo seleccionado
+    # ------------------------------------------------------------------
+
+    def _current_item(self) -> Optional[QvdFileItem]:
+        row = self.tbl_files.currentRow()
+        return self.items[row] if 0 <= row < len(self.items) else None
+
+    def _set_fields_view(self, index: int) -> None:
+        """Cambia el panel derecho entre Campos (0), Estadísticas (1) y Vista previa (2)."""
+        self.view_buttons[index].setChecked(True)
+        self.fields_stack.setCurrentIndex(index)
+        self.btn_autodetect.setVisible(index == 0)
+        self.btn_uncheck_cols.setVisible(index == 0)
+        self.btn_calc_stats.setVisible(index == 1)
+        self.btn_export_stats.setVisible(index == 1)
+        self._refresh_extra_views()
+        self._filter_fields_table()
+
+    def _refresh_extra_views(self) -> None:
+        """Actualiza la vista de estadísticas o la previa, solo si es la que está a la vista."""
+        index = self.fields_stack.currentIndex()
+        it = self._current_item()
+        if it is not None:
+            hdr = it.header
+            shown = min(analisis.PREVIEW_ROWS, hdr.no_of_records)
+            self.lbl_fields_meta.setText(
+                f"Tabla '{hdr.table_name}' · {cqvd.format_number(hdr.no_of_records)} filas · {len(hdr.fields)} columnas · "
+                + (
+                    "Marcá solo las columnas con HTML.",
+                    "Se calculan sobre todas las filas.",
+                    f"Se muestran las primeras {shown}.",
+                )[index]
+            )
+        if index == 1:
+            self._refresh_stats_view()
+        elif index == 2:
+            self._refresh_preview_view()
+
+    def _refresh_stats_view(self) -> None:
+        it = self._current_item()
+        stats = self._stats.get(self._scan_key(it.path)) if it is not None else None
+        self.btn_export_stats.setEnabled(bool(stats) and not self._is_busy())
+        if it is None:
+            self.lbl_stats_msg.setText("Seleccioná un archivo en la tabla de la izquierda.")
+        else:
+            self.lbl_stats_msg.setText("Apretá Calcular para ver las estadísticas de los campos de este archivo.")
+        self.lbl_stats_msg.setVisible(not stats)
+        self.tbl_stats.setRowCount(len(stats or ()))
+        for r, s in enumerate(stats or ()):
+            # El nombre va en el encabezado de fila: queda fijo al desplazarse hacia la derecha.
+            name_item = QTableWidgetItem(s.name)
+            name_item.setToolTip(s.name)
+            name_item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            self.tbl_stats.setVerticalHeaderItem(r, name_item)
+            for c, (text, tip) in enumerate(_stats_cells(s)):
+                cell = QTableWidgetItem(text)
+                cell.setToolTip(tip or text)
+                if 2 <= c <= 11:
+                    cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if c == 1:
+                    cell.setForeground(QColor("#8A4B00"))
+                self.tbl_stats.setItem(r, c, cell)
+        if stats:
+            self._fit_data_columns(self.tbl_stats)
+
+    @staticmethod
+    def _fit_data_columns(table: QTableWidget, limit: int = 240) -> None:
+        table.resizeColumnsToContents()
+        for c in range(table.columnCount()):
+            table.setColumnWidth(c, min(table.columnWidth(c) + 6, limit))
+
+    def _run_stats(self) -> None:
+        it = self._current_item()
+        if self._is_busy() or it is None:
+            return
+        self._show_status("Procesando", f"Calculando estadísticas de {it.path.name}...")
+        self._set_state(self.progress_bar, "estado", "")
+        self.progress_bar.setValue(0)
+        # Las dos tareas leen el archivo completo: la revisión del separador se pausa y sigue después.
+        self._stop_delim_scan()
+        worker = StatsWorker(self._scan_key(it.path), it.path)
+        self._detect_worker = worker
+        self._detect_task = self.log.begin(
+            "Estadísticas", it.path.name, [("count", "Conteo de valores y nulos"), ("fields", "Análisis de los campos")]
+        )
+        self._detect_task.start_step("count")
+        self.txt_log.refresh()
+        worker.progress.connect(self._on_stats_progress)
+        worker.finished_stats.connect(self._on_stats_finished)
+        self._update_action_buttons(detecting=True)
+        worker.start()
+
+    def _on_stats_progress(self, frac: float, label: str) -> None:
+        if self._detect_worker is None or self._detect_worker.cancel_event.is_set():
+            return
+        self.progress_bar.setValue(int(frac * 1000))
+        self.lbl_stage.setText(f"Estadísticas: {label}...")
+        if self._detect_task is not None:
+            self._detect_task.pct = frac
+            if label.startswith("Analizando "):
+                self._detect_task.start_step("fields", detail=label[len("Analizando "):])
+
+    def _on_stats_finished(self, key: str, stats: Optional[list["analisis.FieldStats"]], error: str) -> None:
+        self._release_detect_worker()
+        task, self._detect_task = self._detect_task, None
+        if task is not None:
+            if error:
+                task.note(error, registro.ERROR)
+            elif stats is not None:
+                task.end_step("fields", registro.OK, _plural("{n} campo(s)", len(stats)))
+        self._finish_task(task, stats is None and not error, bool(error), "Terminado sin errores")
+        self.progress_bar.setValue(0)
+        if self._closing:
+            self.close()
+            return
+        if stats is not None:
+            self._stats[key] = stats
+        self._update_action_buttons()
+        self._refresh_extra_views()
+        self._filter_fields_table()
+        self._reset_status()
+        if not self._delim_stopped:
+            self._schedule_delim_scan()
+        if self._estimated is None:
+            self._schedule_estimate()
+        if error:
+            self.lbl_header_badge.setText("Con errores")
+            self.lbl_stage.setText("No se pudieron calcular las estadísticas.")
+            QMessageBox.warning(self, "No se pudieron calcular las estadísticas", error)
+        elif stats is None:
+            self.lbl_header_badge.setText("Cancelado")
+            self.lbl_stage.setText("Cálculo de estadísticas cancelado.")
+        else:
+            self.lbl_stage.setText(_plural("Estadísticas listas: {n} campo(s).", len(stats)))
+
+    def _export_stats(self) -> None:
+        it = self._current_item()
+        stats = self._stats.get(self._scan_key(it.path)) if it is not None else None
+        if not stats:
+            return
+        out_path, chosen = QFileDialog.getSaveFileName(
+            self,
+            "Exportar estadísticas",
+            f"{it.path.stem}_estadisticas.csv",
+            "CSV para Excel (*.csv);;Página HTML (*.html)",
+        )
+        if not out_path:
+            return
+        out = Path(out_path)
+        if "html" in chosen.lower() and out.suffix.lower() not in (".html", ".htm"):
+            out = out.with_suffix(".html")
+            if out.exists() and QMessageBox.question(
+                self, "Reemplazar archivo", f"Ya existe {out.name}. ¿Querés reemplazarlo?"
+            ) != QMessageBox.Yes:
+                return
+        try:
+            if out.suffix.lower() in (".html", ".htm"):
+                analisis.export_stats_html(stats, out, it.path.name)
+            else:
+                analisis.export_stats_csv(stats, out)
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                "No se pudo exportar",
+                f"No se pudo guardar:\n{out}\n\n"
+                "Si el archivo está abierto en otro programa (por ejemplo, Excel), cerralo y volvé a intentar.\n\n"
+                f"Detalle: {exc.strerror or exc}",
+            )
+            return
+        QMessageBox.information(self, "Exportado", f"Estadísticas guardadas en:\n{out}")
+
+    def _refresh_preview_view(self) -> None:
+        it = self._current_item()
+        data = self._previews.get(self._scan_key(it.path)) if it is not None else None
+        if isinstance(data, analisis.Preview):
+            self._fill_preview(it, data)
+            return
+        self.tbl_preview.setRowCount(0)
+        self.tbl_preview.setColumnCount(0)
+        self.lbl_preview_msg.setVisible(True)
+        if it is None:
+            self.lbl_preview_msg.setText("Seleccioná un archivo en la tabla de la izquierda.")
+        elif isinstance(data, str):
+            self.lbl_preview_msg.setText(f"No se pudo leer la vista previa: {data}")
+        else:
+            self.lbl_preview_msg.setText("Leyendo las primeras filas…")
+            self._start_preview(it)
+
+    def _start_preview(self, it: QvdFileItem) -> None:
+        if self._preview_worker is not None:
+            return  # al terminar, se vuelve a mirar qué archivo está seleccionado
+        key, path = self._scan_key(it.path), it.path
+        worker = QuickWorker(key, lambda ev: analisis.preview_rows(path, cancel_event=ev))
+        worker.finished_task.connect(self._on_preview_ready)
+        self._preview_worker = worker
+        worker.start()
+
+    def _on_preview_ready(self, key: str, result: Optional["analisis.Preview"], error: str) -> None:
+        worker, self._preview_worker = self._preview_worker, None
+        if worker is not None:
+            worker.wait()
+        if result is None and not error:
+            return
+        self._previews[key] = result if result is not None else error
+        if error:
+            self._log_message("Vista previa", error, registro.ERROR)
+        self._refresh_extra_views()
+        self._filter_fields_table()
+
+    def _fill_preview(self, it: QvdFileItem, data: "analisis.Preview") -> None:
+        columns: list[tuple[str, list[Any]]] = []
+        for name, values in zip(data.names, data.columns):
+            columns.append((name, values))
+            if name in it.clean_cols:
+                columns.append((f"{name}_LIMPIO", [cqvd.clean_html_text(v) for v in values]))
+        self.lbl_preview_msg.setVisible(data.rows == 0)
+        self.lbl_preview_msg.setText("El archivo no tiene filas.")
+        self.tbl_preview.setColumnCount(len(columns))
+        self.tbl_preview.setRowCount(data.rows)
+        self.tbl_preview.setHorizontalHeaderLabels([name for name, _values in columns])
+        null_font = QFont("Segoe UI", 9)
+        null_font.setItalic(True)
+        for c, (name, values) in enumerate(columns):
+            numeric = any(isinstance(v, (int, float)) for v in values)
+            side = Qt.AlignRight if numeric else Qt.AlignLeft
+            self.tbl_preview.horizontalHeaderItem(c).setTextAlignment(side | Qt.AlignVCenter)
+            self.tbl_preview.horizontalHeaderItem(c).setToolTip(name)
+            for r, v in enumerate(values):
+                if v is None:
+                    cell = QTableWidgetItem("nulo")
+                    cell.setFont(null_font)
+                    cell.setForeground(QColor("#87918C"))
+                else:
+                    text = analisis.format_value(v, thousands=False)
+                    cell = QTableWidgetItem(_one_line(text, 200))
+                    if isinstance(v, str) and (len(text) > 25 or "\n" in text):
+                        cell.setToolTip(_plain_tooltip(text, 1500))
+                cell.setTextAlignment(side | Qt.AlignVCenter)
+                self.tbl_preview.setItem(r, c, cell)
+        self._fit_data_columns(self.tbl_preview)
+
+    # ------------------------------------------------------------------
+    # Tamaño estimado de la salida y espacio libre
+    # ------------------------------------------------------------------
+
+    def _output_settings(self) -> dict[str, Any]:
+        """Opciones que cambian el tamaño de la salida."""
+        try:
+            sep = self._resolve_selected_csv_sep() if self._is_csv() else ";"
+        except ValueError:
+            sep = ";"
+        return {
+            "output_format": self.cmb_format.currentData() or "parquet",
+            "compression": self.cmb_compression.currentText(),
+            "csv_sep": sep,
+            "csv_compression": self.cmb_csv_compression.currentData() or "none",
+            "csv_quoting": self.cmb_csv_quoting.currentData() or "needed",
+        }
+
+    def _output_folders(self) -> list[Path]:
+        raw = self.txt_out_dir.text().strip().strip('"')
+        return [Path(raw) if raw else it.path.parent for it in self.items if it.included]
+
+    def _schedule_estimate(self) -> None:
+        self._estimate_seq += 1
+        self._estimated = None
+        if self._estimate_worker is not None:
+            self._estimate_worker.cancel_event.set()
+        self._show_estimate()
+        if any(it.included for it in self.items):
+            self._estimate_timer.start()
+        else:
+            self._estimate_timer.stop()
+
+    def _start_estimate(self) -> None:
+        if self._estimate_worker is not None:
+            self._estimate_timer.start()  # el anterior ya está cancelado: se espera a que termine
+            return
+        if self._is_busy() or self._closing:
+            return
+        settings = self._output_settings()
+        included = [it for it in self.items if it.included]
+        targets = [(it.path, it.ordered_clean_cols, d) for it, d in zip(included, self._output_folders())]
+        if not targets:
+            return
+
+        def task(ev: threading.Event) -> Optional[list[tuple[int, Optional[tuple[str, int]]]]]:
+            # El espacio libre también se consulta aquí: una carpeta de red caída trabaría la ventana.
+            sizes = []
+            for path, clean, folder in targets:
+                size = analisis.estimate_output_size(path, clean_cols=clean, cancel_event=ev, **settings)
+                if size is None:
+                    return None
+                sizes.append((size, analisis.free_space(folder)))
+            return sizes
+
+        self._estimate_worker = QuickWorker(self._estimate_seq, task)
+        self._estimate_worker.finished_task.connect(self._on_estimate_ready)
+        self._estimate_worker.start()
+
+    def _on_estimate_ready(self, seq: int, sizes: Optional[list], error: str) -> None:
+        worker, self._estimate_worker = self._estimate_worker, None
+        if worker is not None:
+            worker.wait()
+        if seq != self._estimate_seq or self._closing:
+            return
+        self._estimated = sizes
+        if error:
+            self._log_message("Tamaño estimado", error)
+        self._show_estimate(failed=bool(error))
+
+    def _space_check(self) -> list[tuple[str, int, int]]:
+        """Por unidad de destino: nombre, bytes estimados y bytes libres."""
+        drives: dict[str, list[int]] = {}
+        for size, info in self._estimated or ():
+            if info is not None:
+                drives.setdefault(info[0], [0, info[1]])[0] += size
+        return [(name, need, free) for name, (need, free) in drives.items()]
+
+    def _show_estimate(self, failed: bool = False) -> None:
+        state = ""
+        if not any(it.included for it in self.items):
+            text = ""
+        elif self._estimated is None:
+            text = "No se pudo estimar el tamaño de la salida." if failed else "Estimando el tamaño de la salida…"
+        else:
+            text = f"Salida estimada: unos {cqvd._format_size(sum(size for size, _free in self._estimated))}"
+            for name, need, free in self._space_check():
+                text += f" · Libres en {name} {cqvd._format_size(free)}"
+                if need > free:
+                    state = "aviso"
+            if state:
+                text += " · Puede no alcanzar el espacio."
+        self.lbl_estimate.setText(text)
+        self._set_state(self.lbl_estimate, "estado", state)
+
+    def _confirm_space(self) -> bool:
+        """Pregunta antes de convertir si la salida estimada no entra en el disco."""
+        short = [(name, need, free) for name, need, free in self._space_check() if need > free]
+        if not short:
+            return True
+        detail = "\n".join(
+            f"• {name}: harían falta unos {cqvd._format_size(need)} y hay {cqvd._format_size(free)} libres."
+            for name, need, free in short
+        )
+        answer = QMessageBox.question(
+            self,
+            "Puede faltar espacio",
+            f"La salida estimada no entra en el disco:\n\n{detail}\n\n"
+            "La estimación es aproximada. ¿Querés convertir igual?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return answer == QMessageBox.Yes
 
     # ------------------------------------------------------------------
     # Autodetección en segundo plano
@@ -2539,8 +3220,41 @@ class MainWindow(QMainWindow):
         self._detect_worker = AutoDetectWorker(targets)
         self._detect_worker.progress_msg.connect(lambda text: self.lbl_stage.setText(text))
         self._detect_worker.finished_detect.connect(self._on_autodetect_finished)
+        self._detect_worker.file_started.connect(self._on_detect_file_started)
+        self._detect_worker.file_done.connect(self._on_detect_file_done)
+        self._detect_task = self.log.begin(
+            "Detección de HTML", _plural("{n} archivo(s)", len(targets)), [(str(i), p.name) for i, p in enumerate(targets)]
+        )
+        self.txt_log.refresh()
         self._update_action_buttons(detecting=True)
         self._detect_worker.start()
+
+    def _on_detect_file_started(self, idx: int) -> None:
+        if self._detect_task is not None:
+            self._detect_task.start_step(str(idx))
+            self._detect_task.pct = idx / max(1, len(self._detect_task.steps))
+
+    def _on_detect_file_done(self, idx: int, cols: Optional[list[str]], error: str) -> None:
+        task = self._detect_task
+        if task is None:
+            return
+        if error:
+            task.end_step(str(idx), registro.ERROR)
+            task.note(f"{task.steps[idx].label}: {error}", registro.ERROR)
+        else:
+            found = f"{_plural('{n} columna(s)', len(cols))}: {', '.join(cols)}" if cols else "sin HTML"
+            task.end_step(str(idx), registro.OK, found)
+
+    def _finish_task(self, task: Optional["registro.Task"], cancelled: bool, failed: bool, ok_text: str) -> None:
+        if task is None:
+            return
+        if cancelled:
+            task.finish(registro.CANCELLED, "Cancelado")
+        elif failed:
+            task.finish(registro.ERROR, "Terminó con error")
+        else:
+            task.finish(registro.OK, ok_text)
+        self.txt_log.refresh()
 
     def _on_autodetect_finished(self, detected_map: dict[str, list[str]], errors: list[str]) -> None:
         # Cancelar descarta todo lo detectado; si terminó, se suma a lo que ya estaba marcado.
@@ -2553,6 +3267,8 @@ class MainWindow(QMainWindow):
                 added += len(new_cols)
 
         self._release_detect_worker()
+        self._finish_task(self._detect_task, cancelled, bool(errors), "Terminado sin errores")
+        self._detect_task = None
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         if self._closing:
@@ -2563,6 +3279,7 @@ class MainWindow(QMainWindow):
         if 0 <= row < len(self.items):
             self._refresh_fields_table(self.items[row])
         self._update_action_buttons()
+        self._schedule_estimate()
 
         self._reset_status()
         if cancelled:
@@ -2607,7 +3324,12 @@ class MainWindow(QMainWindow):
         self._update_delim_check()
 
     def _start_delim_scan(self) -> None:
-        if self._closing or self._delim_stopped or (self._worker is not None and self._worker.isRunning()):
+        if (
+            self._closing
+            or self._delim_stopped
+            or (self._worker is not None and self._worker.isRunning())
+            or isinstance(self._detect_worker, StatsWorker)
+        ):
             self._update_delim_check()
             return
         targets = self._delim_targets() if self._is_csv() else []
@@ -2626,6 +3348,10 @@ class MainWindow(QMainWindow):
             self._scan_worker.file_progress.connect(self._on_delim_progress)
             self._scan_worker.file_scanned.connect(self._on_delim_scanned)
             self._scan_worker.finished_scan.connect(self._on_delim_finished)
+            self._scan_task = self.log.begin(
+                "Revisión del separador CSV", _plural("{n} archivo(s)", len(missing)), [(k, p.name) for k, p in missing]
+            )
+            self.txt_log.refresh()
             self._scan_worker.start()
         self._update_delim_check()
 
@@ -2646,13 +3372,38 @@ class MainWindow(QMainWindow):
 
     def _on_delim_progress(self, idx: int, total: int, name: str, frac: float) -> None:
         self._delim_progress = (idx, total, name, frac)
+        if self._scan_task is not None and idx <= len(self._scan_task.steps):
+            self._scan_task.start_step(self._scan_task.steps[idx - 1].key)
+            self._scan_task.pct = (idx - 1 + frac) / max(1, total)
         self._update_delim_check()
 
     def _on_delim_scanned(self, key: str, scan: Optional[cqvd.DelimiterScan]) -> None:
         self._delim_scans[key] = scan
+        if self._scan_task is not None:
+            if scan is None:
+                self._scan_task.end_step(key, registro.ERROR)
+            else:
+                self._scan_task.end_step(key, registro.OK, self._describe_scan(scan))
+
+    def _describe_scan(self, scan: cqvd.DelimiterScan) -> str:
+        try:
+            sep = cqvd.normalize_csv_delimiter(self._resolve_selected_csv_sep())
+        except ValueError:
+            return ""
+        shown = "TAB" if sep == "\t" else sep
+        if scan.is_clean(sep):
+            return f"«{shown}» no aparece en los textos"
+        places = sorted({*scan.hits.get(sep, {}), *scan.header_hits.get(sep, [])})
+        return f"«{shown}» aparece en {', '.join(places[:3])}" + ("…" if len(places) > 3 else "")
 
     def _on_delim_finished(self, errors: list[str]) -> None:
         worker, self._scan_worker = self._scan_worker, None
+        task, self._scan_task = self._scan_task, None
+        for text in errors if task is not None else ():
+            task.note(text, registro.ERROR)
+        self._finish_task(
+            task, worker is not None and worker.cancel_event.is_set(), bool(errors), "Terminado sin errores"
+        )
         if worker is not None:
             worker.wait()
         self._delim_progress = None
@@ -2809,6 +3560,8 @@ class MainWindow(QMainWindow):
             self.btn_scan_ctl,
             self.chk_recursive,
             self.btn_uncheck_cols,
+            self.btn_calc_stats,
+            *self.view_buttons,
             self.tbl_files,
             self.tbl_fields,
             self.txt_out_dir,
@@ -2818,6 +3571,11 @@ class MainWindow(QMainWindow):
             self.chk_save_report,
         ):
             w_ctrl.setEnabled(not busy)
+        it = self._current_item()
+        self.btn_calc_stats.setEnabled(not busy and it is not None)
+        self.btn_export_stats.setEnabled(
+            not busy and it is not None and bool(self._stats.get(self._scan_key(it.path)))
+        )
 
     def _release_worker(self) -> None:
         """Suelta el hilo de conversión recién cuando `run()` terminó por completo."""
@@ -2840,9 +3598,18 @@ class MainWindow(QMainWindow):
         )
         return answer == QMessageBox.Yes
 
+    def _stop_quick_workers(self) -> None:
+        """Vista previa y estimación solo leen y terminan enseguida: al salir se cancelan y se las espera."""
+        self._estimate_timer.stop()
+        for worker in (self._preview_worker, self._estimate_worker):
+            if worker is not None:
+                worker.cancel_event.set()
+                worker.wait()
+
     def closeEvent(self, event) -> None:
         if not self._is_busy():
             self._save_settings()
+            self._stop_quick_workers()
             if self._scan_worker is not None and self._scan_worker.isRunning():
                 # La revisión no guarda nada: se detiene y la ventana se cierra cuando el hilo termina.
                 self._closing = True
@@ -2914,6 +3681,8 @@ class MainWindow(QMainWindow):
             if confirmed is None:
                 return
             csv_sep = confirmed
+        if not inspect_only and not self._confirm_space():
+            return
 
         raw_out = self.txt_out_dir.text().strip().strip('"')
         out_dir = Path(raw_out) if raw_out else None
@@ -2973,23 +3742,29 @@ class MainWindow(QMainWindow):
 
         # La revisión compite por el disco con la conversión: se pausa y se retoma al terminar el lote.
         self._stop_delim_scan()
+        self._batch_no += 1
         self._worker = BatchWorker(tasks, options)
         self._worker.file_started.connect(self._on_worker_file_started)
         self._worker.file_progress.connect(self._on_worker_file_progress)
         self._worker.file_finished.connect(self._on_worker_file_finished)
-        self._worker.log_line.connect(self._append_log)
+        self._worker.log_line.connect(self._on_engine_line)
         self._worker.batch_finished.connect(self._on_worker_batch_finished)
         self._worker.start()
         # Después de start(): antes, isRunning() todavía es False y "Cancelar" quedaba deshabilitado.
         self._update_action_buttons()
         for it, stem in zip(included, stems):
             if stem != it.path.stem:
-                self._append_log(f"[AVISO] Nombre repetido en el lote: {it.path} se guardará como '{stem}'.")
+                self._log_message("Nombre repetido en el lote", f"{it.path} se guardará como '{stem}'.")
 
     def _cancel_batch(self) -> None:
         for worker, text in (
             (self._worker, "Cancelando de forma segura y limpiando temporales..."),
-            (self._detect_worker, "Cancelando la autodetección..."),
+            (
+                self._detect_worker,
+                "Cancelando el cálculo de estadísticas..."
+                if isinstance(self._detect_worker, StatsWorker)
+                else "Cancelando la autodetección...",
+            ),
         ):
             if worker is not None and worker.isRunning():
                 worker.cancel_event.set()
@@ -3001,6 +3776,7 @@ class MainWindow(QMainWindow):
         self._current_file_pct = 0.0
         self._current_rows_done = 0
         self.lbl_stage.setText(f"[{idx + 1}/{total}] {fname} — Iniciando...")
+        self._begin_file_task(idx, total, fname)
 
     def _on_worker_file_progress(self, idx: int, total: int, payload: dict[str, Any]) -> None:
         self._current_file_idx = idx
@@ -3008,6 +3784,7 @@ class MainWindow(QMainWindow):
         if "rows_done" in payload:
             self._current_rows_done = int(payload["rows_done"])
 
+        self._advance_file_task(payload)
         fname = payload.get("file", "")
         msg = payload.get("message", "")
         if not self._closing:
@@ -3040,6 +3817,7 @@ class MainWindow(QMainWindow):
 
     def _on_worker_file_finished(self, idx: int, res: dict[str, Any]) -> None:
         self.results.append(res)
+        self._finish_file_task(res)
         name = Path(res["qvd_path"]).name
         status = res.get("status", "OK")
         tag = STATUS_TEXT.get(status, STATUS_TEXT["ERROR"])[0]
@@ -3075,6 +3853,7 @@ class MainWindow(QMainWindow):
             return
         self._update_action_buttons()
         self._schedule_delim_scan()
+        self._schedule_estimate()
 
         if self.results:
             self._fill_batch_table()
@@ -3143,8 +3922,173 @@ class MainWindow(QMainWindow):
         if 0 <= row < self.cmb_result_file.count():
             self.cmb_result_file.setCurrentIndex(row)
 
-    def _append_log(self, line: str) -> None:
-        self.txt_log.appendPlainText(line)
+    def _log_message(self, title: str, text: str, state: str = registro.WARN) -> None:
+        self.log.message(title, text, state)
+        self.txt_log.refresh()
+
+    def _log_text(self) -> str:
+        return f"ConversorQVD {cqvd.__version__} · Registro de ejecución\n\n{self.log.to_text()}\n"
+
+    def _log_full_text(self) -> str:
+        return f"{self._log_text()}\n{'=' * 30} Detalle técnico {'=' * 30}\n\n{self.log.technical_text()}\n"
+
+    def _flash_button(self, button: QPushButton, text: str) -> None:
+        original = button.property("texto") or button.text()
+        button.setProperty("texto", original)
+        button.setText(text)
+        timer = QTimer(button)  # hijo del botón: si la ventana se cierra antes, no queda nada pendiente
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: button.setText(original))
+        timer.start(1500)
+
+    def _copy_log(self) -> None:
+        QApplication.clipboard().setText(self._log_text())
+        self._flash_button(self.btn_log_copy, "✓ Copiado")
+
+    def _copy_technical_log(self) -> None:
+        QApplication.clipboard().setText(self._log_full_text())
+        self._flash_button(self.btn_log_tech, "✓ Copiado")
+
+    def _save_log(self) -> None:
+        name = f"ConversorQVD_registro_{time.strftime('%Y%m%d-%H%M%S')}.txt"
+        out_path, _ = QFileDialog.getSaveFileName(self, "Guardar registro", name, "Texto (*.txt)")
+        if not out_path:
+            return
+        try:
+            Path(out_path).write_text(self._log_full_text(), encoding="utf-8-sig")
+        except OSError as exc:
+            QMessageBox.warning(self, "No se pudo guardar", f"No se pudo guardar:\n{out_path}\n\nDetalle: {exc.strerror or exc}")
+            return
+        self._flash_button(self.btn_log_save, "✓ Guardado")
+
+    def _clear_log(self) -> None:
+        self.log.clear()
+        self.txt_log.refresh()
+
+    # ---- pasos de la conversión
+
+    def _begin_file_task(self, idx: int, total: int, fname: str) -> None:
+        opts = self._worker.options if self._worker is not None else {}
+        clean = self._worker.tasks[idx]["clean_cols"] if self._worker is not None else []
+        steps = [("read", "Lectura del archivo")]
+        if opts.get("inspect_only"):
+            title, sub = "Inspección", ""
+        else:
+            title = "Conversión"
+            if opts.get("output_format") == "csv":
+                comp = opts.get("csv_compression", "none")
+                sub = "a CSV" + ("" if comp == "none" else f" en {comp.upper()}")
+                write = "Escritura del CSV" + ("" if comp == "none" else f" y compresión {comp.upper()}")
+            else:
+                comp = opts.get("compression", "none")
+                sub, write = f"a Parquet ({comp})", "Escritura del Parquet"
+            if clean:
+                steps.append(("clean", "Limpieza de HTML"))
+            steps.append(("write", write))
+            if not opts.get("skip_verify"):
+                steps.append(("verify", "Verificación contra el QVD"))
+            if not opts.get("skip_profile"):
+                steps.append(("profile", "Tipos y nulos"))
+        where = f" · archivo {idx + 1} de {total}" if total > 1 else ""
+        self._batch_task = self.log.begin(title, f"{fname} {sub}".rstrip() + where, steps)
+        self._batch_task.batch = self._batch_no
+        self._batch_task.start_step("read")
+        self.txt_log.refresh()
+
+    def _advance_file_task(self, payload: dict[str, Any]) -> None:
+        task, stage = self._batch_task, payload.get("stage")
+        if task is None:
+            return
+        task.pct = float(payload.get("pct", 0.0))
+        if stage == "symbols":
+            message = str(payload.get("message", ""))
+            task.start_step("read", detail=message.split(": ", 1)[-1])
+        elif stage == "writing":
+            task.start_step("clean", "write")
+            write, clean = task.step("write"), task.step("clean")
+            if write is not None and payload.get("total_rows"):
+                write.detail = f"{cqvd.format_number(payload.get('rows_done', 0))} de {cqvd.format_number(payload['total_rows'])} filas"
+            if clean is not None and write is not None and "clean_seconds" in payload:
+                # Se alternan por lotes: a cada paso se le cuenta solo su tiempo.
+                clean.secs = payload["clean_seconds"]
+                write.secs = max(0.0, time.perf_counter() - write.started - clean.secs)
+        elif stage in ("verifying", "profiling"):
+            key = "verify" if stage == "verifying" else "profile"
+            self._close_write_steps(task)
+            message = str(payload.get("message", ""))
+            task.start_step(key, detail=message.split(": ", 1)[1] if stage == "profiling" and ": " in message else "")
+
+    @staticmethod
+    def _close_write_steps(task: "registro.Task") -> None:
+        write, clean = task.step("write"), task.step("clean")
+        if write is not None and write.state == registro.RUNNING:
+            clean_secs = (clean.secs or 0.0) if clean is not None else 0.0
+            task.end_step("write", secs=max(0.0, time.perf_counter() - write.started - clean_secs))
+
+    def _finish_file_task(self, res: dict[str, Any]) -> None:
+        task, self._batch_task = self._batch_task, None
+        if task is None:
+            return
+        status = res.get("status", "OK")
+        if status == "SKIPPED":
+            task.steps = []
+            task.finish(registro.OK, "Omitido: la salida ya existía")
+        elif status == "CANCELLED":
+            task.finish(registro.CANCELLED, "Cancelado. No se guardó una salida nueva")
+        elif status in ("OK", "VERIFY_FAIL"):
+            self._close_write_steps(task)
+            cols, skipped = res.get("clean_html_columns") or [], res.get("clean_html_skipped") or []
+            write, clean = task.step("write"), task.step("clean")
+            if clean is not None:
+                total = res.get("clean_seconds")
+                task.end_step(
+                    "clean", registro.WARN if skipped else registro.OK, ", ".join(f"{c}_LIMPIO" for c in cols),
+                    secs=total,
+                )
+                if skipped:
+                    task.note(f"No se limpió {', '.join(skipped)}: no es texto o ya existe su versión _LIMPIO.")
+            if write is not None and res.get("output_size_bytes") is not None:
+                write.detail = (
+                    f"{cqvd.format_number(res.get('no_of_records', 0))} filas · {cqvd._format_size(res['output_size_bytes'])}"
+                )
+            ver = res.get("verification")
+            state, summary = registro.OK, "Inspección terminada" if res.get("inspect_only") else "Terminado sin errores"
+            for step in task.steps:
+                if step.key in ("read", "profile"):
+                    step.detail = ""
+            if ver:
+                n_diff = int(ver.get("mismatches", 0))
+                checked = f"{cqvd.format_number(ver.get('checked_rows', 0))} filas comparadas"
+                failed = status == "VERIFY_FAIL"
+                task.end_step(
+                    "verify",
+                    registro.ERROR if failed else registro.OK,
+                    _plural("{n} diferencia(s) en ", n_diff) + checked if failed else f"{checked}, sin diferencias",
+                )
+                if failed:
+                    state, summary = registro.ERROR, "La salida tiene diferencias con el QVD: revisala antes de usarla"
+            # Con un paso en error, finish(ERROR) marcaría también los que terminaron bien.
+            for step in task.steps:
+                if step.state == registro.RUNNING:
+                    task.end_step(step.key)
+            if state == registro.OK and any(s == registro.WARN for s, _t in task.notes):
+                state, summary = registro.WARN, "Terminado con avisos"
+            task.finish(state, summary)
+        else:
+            task.note(str(res.get("user_message") or res.get("error", "")), registro.ERROR)
+            if res.get("error"):
+                task.note(f"Detalle técnico: {res['error']}", registro.ERROR)
+            task.finish(registro.ERROR, "Terminó con error")
+        self.txt_log.refresh()
+
+    def _on_engine_line(self, line: str) -> None:
+        """Mensajes del motor: van al detalle técnico, y al registro solo los que le sirven a la persona."""
+        self.log.technical.append(line)
+        task = self._batch_task
+        if task is not None and line.startswith("[AVISO] "):
+            task.note(line[8:])
+        elif task is not None and line.startswith("Recursos: "):
+            task.note(line, "info")
 
     # ------------------------------------------------------------------
     # Resultados, tabla de campos y exportación
@@ -3442,6 +4386,26 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
         QApplication.processEvents()
         dlg.grab().save(str(dump_dir / "help_dialog.png"))
         dlg.close()
+
+    # Estadísticas, vista previa y tamaño estimado
+    win._set_fields_view(1)
+    win._run_stats()
+    win._set_fields_view(2)
+    deadline = time.time() + 60
+    while time.time() < deadline and (
+        win._detect_worker is not None or win.tbl_preview.columnCount() == 0 or win._estimated is None
+    ):
+        QApplication.processEvents()
+        time.sleep(0.02)
+    if not win._stats or win.tbl_preview.columnCount() == 0 or win._estimated is None:
+        print("[SMOKE FAIL] Estadísticas, vista previa o estimación incompletas", file=sys.stderr)
+        return 1
+    if dump_dir is not None:
+        win.grab().save(str(dump_dir / "tab1_previa.png"))
+        win._set_fields_view(1)
+        QApplication.processEvents()
+        win.grab().save(str(dump_dir / "tab1_estadisticas.png"))
+    win._set_fields_view(0)
 
     with tempfile.TemporaryDirectory() as tmp_out:
         win.txt_out_dir.setText(tmp_out)

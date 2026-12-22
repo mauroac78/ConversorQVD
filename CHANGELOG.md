@@ -1,5 +1,16 @@
 # Cambios de ConversorQVD
 
+## 0.6.0 (22/12/2026)
+
+- **Estadísticas por campo:** en la solapa 1, la vista **Estadísticas** calcula con un botón, sobre todas las filas, distintos, nulos y su porcentaje, mínimo, mediana, promedio, máximo, ceros, negativos, primera y última fecha, largo de los textos en caracteres, textos vacíos y valor más frecuente. Avisa si un campo está vacío, tiene un solo valor o puede ser clave. Se puede cancelar.
+- **Exportar estadísticas:** a CSV para Excel o a una página HTML autónoma.
+- **Vista previa:** las primeras 100 filas, con las columnas `_LIMPIO` marcadas, sin convertir.
+- **Tamaño estimado y espacio libre:** debajo de las opciones de salida. La estimación usa una muestra y puede diferir alrededor de un 25 %. Si la salida puede no entrar en el disco, pregunta antes de convertir.
+- **Tipos y nulos mucho más rápido al convertir a Parquet:** en un archivo de 11 GB con textos largos, ese paso pasó de 369 a 23 segundos, con el mismo resultado. Los textos libres se descartan con una muestra en lugar de intentar convertir cada valor.
+- **Registro de ejecución renovado:** muestra, con fecha y tiempos, los pasos de cada tarea (detección de HTML, estadísticas, revisión del separador, lectura, limpieza, escritura y compresión, verificación, tipos y nulos), con avance en vivo y los errores en rojo. Una línea separa cada corrida. Conserva todo lo ejecutado desde que se abrió la aplicación. Botones **Copiar**, **Copiar detalle técnico**, **Guardar…** y **Limpiar**.
+- **Tabla de campos:** la columna **Símbolos** ahora se llama **Distintos**, con una ayuda que la explica.
+- **Motor:** módulos `analisis.py` y `registro.py`. El reporte JSON incluye el tiempo de limpieza de HTML (`clean_seconds`).
+
 ## 0.5.0 (21/12/2026)
 
 - **Conversión más rápida en PC con varios núcleos:** el programa usa los núcleos que tenga cada PC. Un CSV en ZIP con HTML limpio de 10 GB (9,9 millones de filas) pasó de 17:53 a 6,4 minutos en una PC de 4 núcleos (8 lógicos), con el CSV idéntico byte a byte.

@@ -102,6 +102,36 @@ CUERPO = f"""
   <div class="nota">Si un archivo está dañado o incompleto, la aplicación lo avisa apenas lo agregás.</div>
 </section>
 
+<section id="conocer">
+  <h2>Conocer los datos antes de convertir <span class="opcional">opcional</span></h2>
+  <p>Los botones arriba de la tabla de campos cambian lo que se ve del archivo seleccionado. Ninguno modifica el
+  <code>.qvd</code>.</p>
+  {img("13_estadisticas", "Estadísticas de cada campo, calculadas sobre todas las filas.")}
+  {leyenda(
+      "<b>Estadísticas</b> muestra un resumen de cada campo.",
+      "<b>Calcular</b> lo genera para el archivo seleccionado. En archivos de varios gigabytes puede tardar cerca "
+      "de un minuto; se puede cancelar.",
+      "<b>Aviso:</b> señala los campos vacíos, los que tienen un solo valor y los que podrían ser clave, porque no "
+      "se repiten nunca.",
+      "<b>Nulos:</b> cantidad de filas sin valor y su porcentaje.",
+      "<b>Exportar…</b> guarda la tabla en CSV, para Excel, o en una página HTML.",
+  )}
+  <table class="etiquetas">
+    <tr><td><b>Números</b></td><td>Mínimo, mediana, promedio, máximo, ceros y negativos.</td></tr>
+    <tr><td><b>Fechas</b></td><td>Primera y última fecha, en Mínimo y Máximo.</td></tr>
+    <tr><td><b>Textos</b></td><td>Largo del texto más corto y del más largo, en caracteres, y textos vacíos.</td></tr>
+    <tr><td><b>Todos</b></td><td>Valores distintos, nulos y el valor que más se repite.</td></tr>
+  </table>
+  {img("14_previa", "Vista previa de las primeras 100 filas.")}
+  {leyenda(
+      "<b>Vista previa</b> lee las primeras filas en el momento, sin convertir.",
+      "Si marcaste una columna para limpiar, también aparece su versión <b>_LIMPIO</b>. Dejá el mouse sobre un "
+      "texto largo para leerlo completo.",
+  )}
+  <div class="nota">Las estadísticas exportadas incluyen valores reales, como el mínimo, el máximo y el más
+  frecuente. Tenelo en cuenta antes de compartirlas.</div>
+</section>
+
 <section id="paso2">
   <h2><span class="paso">Paso 2</span> Limpiar textos con HTML <span class="opcional">opcional</span></h2>
   <p>Algunas columnas de texto, como notas o comentarios cargados desde una página web, traen etiquetas HTML
@@ -142,6 +172,8 @@ CUERPO = f"""
       "<b>Omitir si la salida ya existe:</b> si ya hay un archivo convertido con el mismo nombre, lo deja como "
       "está y no lo vuelve a generar.",
       "<b>Verificar integridad contra QVD:</b> compara el resultado con el original. Dejala siempre tildada.",
+      "<b>Salida estimada</b> y espacio libre en el disco. Es una aproximación, con una diferencia de alrededor del "
+      "25 %. Si el resultado puede no entrar, la aplicación pregunta antes de convertir.",
   )}
   <h3>¿Parquet o CSV?</h3>
   <table class="comparar">
@@ -253,9 +285,22 @@ CUERPO = f"""
   {img("08_error", "Mensaje para un archivo dañado.")}
   {leyenda(
       "Explicación del problema, en palabras simples.",
-      "<b>Registro de ejecución:</b> el detalle técnico. Si pedís ayuda a sistemas, mandales lo que dice ahí.",
+      "<b>Registro de ejecución:</b> muestra en qué paso falló. Si pedís ayuda a sistemas, usá <b>Copiar detalle técnico</b> y mandales ese texto.",
   )}
   <p>Un archivo con error no frena a los demás: el resto del lote se convierte igual.</p>
+  <h3>El registro de ejecución</h3>
+  <p>La pestaña <b>Registro de ejecución</b> muestra, paso a paso, todo lo que hizo la aplicación desde que la
+  abriste. También se puede mirar mientras convierte.</p>
+  {img("15_registro", "Pasos y tiempos de cada tarea; lo más reciente, arriba.")}
+  {leyenda(
+      "<b>Registro de ejecución:</b> nunca es obligatorio mirarlo; sirve para saber cuánto tardó cada paso o qué falló.",
+      "Cada paso lleva una marca: <b>✓</b> terminó bien, <b>●</b> está en curso y <b>×</b> falló. Los errores "
+      "aparecen en rojo, con el motivo.",
+      "<b>Copiar</b> copia el texto que ves.",
+      "<b>Copiar detalle técnico</b> agrega los mensajes internos: es lo que conviene mandar a sistemas.",
+      "<b>Guardar…</b> lo deja en un archivo de texto. El registro se pierde al cerrar la aplicación, así que "
+      "guardalo si lo necesitás después.",
+  )}
 </section>
 
 <section id="estados">
@@ -300,7 +345,7 @@ CUERPO = f"""
   <details><summary>La conversión tarda mucho</summary>
     <p>Los archivos de varios gigabytes pueden tardar varios minutos. La ventana muestra cuánto falta. La
     aplicación usa todos los núcleos de la PC, así que en una computadora con más núcleos termina antes; en una
-    con pocos funciona igual, aunque tarda más. Para acelerarla, destildá <b>Perfilar tipos y nulos</b>. Guardar el resultado en tu disco local, en lugar de una
+    con pocos funciona igual, aunque tarda más. Guardar el resultado en tu disco local, en lugar de una
     carpeta de red, también ayuda.</p>
   </details>
   <details><summary>Dice que el archivo está dañado o incompleto</summary>
@@ -354,6 +399,15 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">0.6.0</span><time>22 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Estadísticas</b> de cada campo sin convertir el archivo, que se pueden exportar a CSV o HTML.</li>
+        <li><b>Vista previa</b> de las primeras 100 filas.</li>
+        <li>Convertir a Parquet archivos con textos largos tarda mucho menos.</li>
+        <li><b>Registro de ejecución</b> renovado: pasos, tiempos y errores de cada tarea, para copiar o guardar.</li>
+        <li>En la tabla de campos, <b>Símbolos</b> pasó a llamarse <b>Distintos</b>.</li>
+        <li>Tamaño estimado de la salida y aviso si puede no entrar en el disco.</li>
+      </ul></article>
     <article><header><span class="ver">0.5.0</span><time>21 de diciembre de 2026</time></header>
       <ul>
         <li><b>Mucho más rápida</b> con CSV en ZIP y HTML limpio: usa todos los núcleos de la PC. Un archivo de
@@ -419,7 +473,7 @@ CUERPO = f"""
 
 INDICE = [
     ("que-es", "¿Qué es?"), ("abrir", "Antes de empezar"), ("paso1", "1 · Agregar archivos"),
-    ("paso2", "2 · Limpiar HTML"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
+    ("conocer", "Conocer los datos"), ("paso2", "2 · Limpiar HTML"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
     ("paso5", "5 · Revisar resultados"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
     ("actualizar", "Actualizar"), ("atajos", "Atajos de teclado"), ("versiones", "Historial de versiones"),
 ]
@@ -542,13 +596,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet o CSV, paso a paso.</p>
-  <span class="version">Versión 0.5.0</span>
+  <span class="version">Versión 0.6.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 0.5.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 0.6.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

@@ -25,6 +25,8 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Tipos fieles a los datos reales (sin pérdida silenciosa):** inspecciona las tablas de símbolos binarias además del XML para evitar pérdidas cuando el XML dice `FIX` pero los datos son texto o mixtos.
 - **Limpieza opcional y optimizada de HTML (`--clean-html`):** permite elegir columnas globales (`DETALLE`), por archivo (`NOTAS:DETALLE`) o autodetectar (`auto`) para agregar `<COL>_LIMPIO` sin HTML ni entidades, preservando saltos de párrafo (`\n` / `\n\n`) y acelerando textos repetidos con caché por símbolo.
 - **Usa los núcleos de cada PC:** comprime el ZIP en varios hilos (con zlib-ng) y limpia el HTML en varios procesos desde 4 núcleos lógicos. En una PC con un solo núcleo funciona igual, aunque tarda más. `--workers` limita cuántos usar.
+- **Estadísticas y vista previa sin convertir:** distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada campo, con exportación a CSV o HTML, y las primeras 100 filas. También estima el tamaño de la salida y avisa si puede no entrar en el disco.
+- **Registro de ejecución:** pasos, tiempos, avisos y errores de cada tarea, con avance en vivo; se puede copiar o guardar.
 - **Verificación automática contra QVD y resumen de campos:** valida encabezados, filas y valores contra los bytes crudos del QVD, y muestra la tabla completa de columnas, nulos y recomendaciones.
 
 ---
@@ -42,6 +44,8 @@ ConversorQVD/
 │   └── conversor_qvd.ico      # Ícono de la aplicación
 ├── conversor_qvd.py           # Motor principal (CLI, API y modo interactivo)
 ├── conversor_qvd_gui.py       # Interfaz gráfica moderna (PyQt5)
+├── analisis.py                # Estadísticas por campo, vista previa y tamaño estimado
+├── registro.py                # Registro de ejecución: tareas, pasos, tiempos y errores
 ├── actualizacion.py           # Búsqueda e instalación de versiones nuevas desde GitHub
 ├── convertir_qvd.bat          # Lanzador CLI para Windows (doble clic, arrastrar/soltar o consola)
 ├── lanzar_gui.bat             # Abre la interfaz gráfica (.exe portable o Python)

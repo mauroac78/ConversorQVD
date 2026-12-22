@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 import argparse
 import csv
@@ -1891,6 +1891,7 @@ def _write_range_with_split(
     clean_caches: Optional[dict[str, dict[int, str]]] = None,
     null_counts: Optional[dict[str, int]] = None,
     cleaner: Optional[HtmlCleanPool] = None,
+    timings: Optional[dict[str, float]] = None,
 ) -> None:
     """Escribe un subrango al writer (Parquet o CSV); si un lote excede 2 GiB, lo parte en dos."""
     sub_view = rec_view[start:end]
@@ -1904,7 +1905,10 @@ def _write_range_with_split(
             col_names.append(col.header.name)
             if col.header.name in clean_html_set:
                 col_cache = clean_caches.get(col.header.name) if clean_caches is not None else None
+                t_clean = time.perf_counter()
                 clean_arr = clean_html_chunk_from_indices(arr, idx, cache=col_cache, cleaner=cleaner)
+                if timings is not None:
+                    timings["clean"] = timings.get("clean", 0.0) + time.perf_counter() - t_clean
                 arrays.append(clean_arr)
                 col_names.append(f"{col.header.name}_LIMPIO")
         batch = pa.RecordBatch.from_arrays(arrays, schema=schema)
@@ -1918,10 +1922,10 @@ def _write_range_with_split(
             raise
         mid = (start + end) // 2
         _write_range_with_split(
-            writer, schema, rec_view, cols, start, mid, clean_html_set, clean_caches, null_counts, cleaner
+            writer, schema, rec_view, cols, start, mid, clean_html_set, clean_caches, null_counts, cleaner, timings
         )
         _write_range_with_split(
-            writer, schema, rec_view, cols, mid, end, clean_html_set, clean_caches, null_counts, cleaner
+            writer, schema, rec_view, cols, mid, end, clean_html_set, clean_caches, null_counts, cleaner, timings
         )
 
 
@@ -2360,6 +2364,50 @@ def _interrupt_on_cancel(
         watcher.join()
 
 
+# Cuántos valores de texto cumplen cada formato. Una recomendación distinta de VARCHAR exige que cumplan todos.
+_VARCHAR_STATS_SQL = """
+        SELECT
+            COALESCE(SUM(n) FILTER (WHERE v IS NOT NULL), 0) AS non_null,
+            COALESCE(MIN(LENGTH(v)), 0) AS min_len,
+            COALESCE(MAX(LENGTH(v)), 0) AS max_len,
+            SUM(n) FILTER (WHERE v IS NOT NULL AND TRIM(v) = '') AS empty_cnt,
+            SUM(n) FILTER (
+                WHERE v IS NOT NULL AND LENGTH(TRIM(v)) <= 32
+                  AND LOWER(TRIM(v)) IN ('0','1','s','n','si','no','sí','y','yes','true','false','t','f')
+            ) AS bool_cnt,
+            SUM(n) FILTER (
+                WHERE v IS NOT NULL AND LENGTH(TRIM(v)) <= 20
+                  AND regexp_matches(TRIM(v), '^[+-]?[0-9]+$')
+            ) AS int_cnt,
+            SUM(n) FILTER (
+                WHERE v IS NOT NULL AND LENGTH(TRIM(v)) BETWEEN 2 AND 20
+                  AND regexp_matches(TRIM(v), '^[+-]?0[0-9]+$')
+            ) AS lead_zero_cnt,
+            MIN(CASE WHEN LENGTH(TRIM(v)) <= 20 THEN TRY_CAST(TRIM(v) AS HUGEINT) END) AS min_int,
+            MAX(CASE WHEN LENGTH(TRIM(v)) <= 20 THEN TRY_CAST(TRIM(v) AS HUGEINT) END) AS max_int,
+            SUM(n) FILTER (
+                WHERE v IS NOT NULL AND LENGTH(TRIM(v)) <= 32
+                  AND regexp_matches(TRIM(v), '^[+-]?([0-9]+([.,][0-9]+)?|[.,][0-9]+)$')
+            ) AS dec_cnt,
+            SUM(n) FILTER (
+                WHERE v IS NOT NULL AND LENGTH(TRIM(v)) <= 32
+                  AND (
+                    TRY_STRPTIME(TRIM(v), ['%Y-%m-%d', '%d/%m/%Y', '%Y/%m/%d', '%d-%m-%Y']) IS NOT NULL
+                  )
+            ) AS date_cnt,
+            SUM(n) FILTER (
+                WHERE v IS NOT NULL AND LENGTH(TRIM(v)) <= 32
+                  AND (
+                    TRY_CAST(TRIM(v) AS TIMESTAMP) IS NOT NULL
+                    OR TRY_STRPTIME(TRIM(v), ['%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S']) IS NOT NULL
+                  )
+            ) AS ts_cnt
+"""
+# Posición en ese resultado de: booleano, entero, decimal, fecha y fecha/hora.
+_VARCHAR_TYPE_COUNTS = (4, 5, 9, 10, 11)
+_VARCHAR_SAMPLE_ROWS = 20_000
+
+
 def _classify_varchar_column(
     con: duckdb.DuckDBPyConnection, pq_sql: str, col_name: str, total_rows: int, group_values: bool = False
 ) -> tuple[int, str, str]:
@@ -2380,48 +2428,23 @@ def _classify_varchar_column(
     else:
         con.execute(f"CREATE OR REPLACE TEMP VIEW perfil_filas AS SELECT {q} AS v, 1 AS n FROM {src}")
     src, q = ("perfil_valores" if group_values else "perfil_filas"), "v"
-    # Limitamos regex/TRY_CAST a cadenas cortas (<= 32 chars) para evitar costo sobre textos largos como DETALLE.
-    stats = con.execute(
-        f"""
-        SELECT
-            COALESCE(SUM(n) FILTER (WHERE {q} IS NOT NULL), 0) AS non_null,
-            COALESCE(MIN(LENGTH({q})), 0) AS min_len,
-            COALESCE(MAX(LENGTH({q})), 0) AS max_len,
-            SUM(n) FILTER (WHERE {q} IS NOT NULL AND TRIM({q}) = '') AS empty_cnt,
-            SUM(n) FILTER (
-                WHERE {q} IS NOT NULL AND LENGTH(TRIM({q})) <= 32
-                  AND LOWER(TRIM({q})) IN ('0','1','s','n','si','no','sí','y','yes','true','false','t','f')
-            ) AS bool_cnt,
-            SUM(n) FILTER (
-                WHERE {q} IS NOT NULL AND LENGTH(TRIM({q})) <= 20
-                  AND regexp_matches(TRIM({q}), '^[+-]?[0-9]+$')
-            ) AS int_cnt,
-            SUM(n) FILTER (
-                WHERE {q} IS NOT NULL AND LENGTH(TRIM({q})) BETWEEN 2 AND 20
-                  AND regexp_matches(TRIM({q}), '^[+-]?0[0-9]+$')
-            ) AS lead_zero_cnt,
-            MIN(CASE WHEN LENGTH(TRIM({q})) <= 20 THEN TRY_CAST(TRIM({q}) AS HUGEINT) END) AS min_int,
-            MAX(CASE WHEN LENGTH(TRIM({q})) <= 20 THEN TRY_CAST(TRIM({q}) AS HUGEINT) END) AS max_int,
-            SUM(n) FILTER (
-                WHERE {q} IS NOT NULL AND LENGTH(TRIM({q})) <= 32
-                  AND regexp_matches(TRIM({q}), '^[+-]?([0-9]+([.,][0-9]+)?|[.,][0-9]+)$')
-            ) AS dec_cnt,
-            SUM(n) FILTER (
-                WHERE {q} IS NOT NULL AND LENGTH(TRIM({q})) <= 32
-                  AND (
-                    TRY_STRPTIME(TRIM({q}), ['%Y-%m-%d', '%d/%m/%Y', '%Y/%m/%d', '%d-%m-%Y']) IS NOT NULL
-                  )
-            ) AS date_cnt,
-            SUM(n) FILTER (
-                WHERE {q} IS NOT NULL AND LENGTH(TRIM({q})) <= 32
-                  AND (
-                    TRY_CAST(TRIM({q}) AS TIMESTAMP) IS NOT NULL
-                    OR TRY_STRPTIME(TRIM({q}), ['%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S']) IS NOT NULL
-                  )
-            ) AS ts_cnt
-        FROM {src}
-        """
+    # Los textos libres se descartan sin intentar convertir millones de valores: alcanza con que uno solo no
+    # cumpla ningún formato. El análisis completo queda para los campos que pasan la muestra.
+    sample = con.execute(
+        f"{_VARCHAR_STATS_SQL} FROM (SELECT v, n FROM {src} WHERE v IS NOT NULL LIMIT {_VARCHAR_SAMPLE_ROWS})"
     ).fetchone()
+    lengths = con.execute(
+        f"SELECT COALESCE(SUM(n) FILTER (WHERE v IS NOT NULL), 0), COALESCE(MIN(LENGTH(v)), 0), "
+        f"COALESCE(MAX(LENGTH(v)), 0) FROM {src}"
+    ).fetchone()
+    may_convert = any(sample[i] == sample[0] for i in _VARCHAR_TYPE_COUNTS)
+    if may_convert and lengths[2] > 32:
+        # Ningún formato admite más de 32 caracteres sin contar los espacios de los extremos.
+        may_convert = not con.execute(f"SELECT COUNT(*) FROM {src} WHERE LENGTH(TRIM(v)) > 32").fetchone()[0]
+    if may_convert:
+        stats = con.execute(f"{_VARCHAR_STATS_SQL} FROM {src}").fetchone()
+    else:
+        stats = (*lengths, 0, 0, 0, 0, None, None, 0, 0, 0)
     (
         non_null,
         min_len,
@@ -3165,6 +3188,8 @@ def process_qvd_file(
                     "zlib_ng": _zlib_fast is not None,
                 }
 
+                timings: dict[str, float] = {}
+                _emit("writing", 0.15, f"{stage_verb}...", rows_done=0, total_rows=header.no_of_records)
                 t_write = time.perf_counter()
                 if tmp_output_path.exists():
                     tmp_output_path.unlink()
@@ -3219,6 +3244,7 @@ def process_qvd_file(
                                     clean_caches=clean_caches,
                                     null_counts=null_counts if fmt == "csv" else None,
                                     cleaner=cleaner,
+                                    timings=timings,
                                 )
                                 frac = end / header.no_of_records
                                 _emit(
@@ -3229,6 +3255,7 @@ def process_qvd_file(
                                     total_rows=header.no_of_records,
                                     chunk_idx=chunk_idx,
                                     total_chunks=total_chunks,
+                                    clean_seconds=timings.get("clean", 0.0),
                                 )
                         finally:
                             del rec_u8
@@ -3254,6 +3281,8 @@ def process_qvd_file(
                 report["output_size_bytes"] = out_size
                 report["parquet_size_bytes"] = out_size
                 report["write_seconds"] = round(write_secs, 3)
+                if active_clean_cols:
+                    report["clean_seconds"] = round(timings.get("clean", 0.0), 3)
 
                 if not skip_verify:
                     _check_cancel()

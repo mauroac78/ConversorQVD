@@ -1,0 +1,582 @@
+"""Análisis de un QVD sin convertirlo: estadísticas por campo, vista previa y tamaño estimado de la salida.
+
+Un QVD guarda una sola vez cada valor distinto de un campo (tabla de símbolos) y, por fila, solo el índice
+de ese valor. Por eso alcanza con contar cuántas veces aparece cada índice y mirar una vez cada valor.
+Todas las funciones abren el .qvd en modo lectura.
+"""
+
+from __future__ import annotations
+
+import csv
+import dataclasses
+import datetime
+import gc
+import html
+import io
+import mmap
+import os
+import shutil
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.csv as pacsv
+import pyarrow.parquet as pq
+
+import conversor_qvd as cqvd
+
+_CHUNK_ROWS = 500_000
+_CHUNK_TEXT_BYTES = 32 * 1024 * 1024
+_BIG_TABLE_BYTES = 8 * 1024 * 1024
+_SAMPLE_TARGET_BYTES = 4 * 1024 * 1024
+_SAMPLE_MAX_ROWS = 20_000
+_SAMPLE_SPOTS = 64  # muchas zonas chicas: el largo de los textos varía a lo largo del archivo
+PREVIEW_ROWS = 100
+
+
+# ============================================================================
+# 1. Estadísticas por campo
+# ============================================================================
+
+
+@dataclass
+class FieldStats:
+    """Estadísticas de un campo, calculadas sobre todas las filas (no sobre una muestra)."""
+
+    name: str
+    kind: str                       # 'numero' | 'fecha' | 'texto' | 'vacio'
+    rows: int
+    nulls: int = 0
+    distinct: int = 0               # valores distintos que aparecen en alguna fila, sin contar nulos
+    minimum: Any = None             # número o fecha
+    maximum: Any = None
+    median: Optional[float] = None
+    mean: Optional[float] = None
+    zeros: Optional[int] = None
+    negatives: Optional[int] = None
+    len_min: Optional[int] = None   # largo en caracteres
+    len_max: Optional[int] = None
+    len_mean: Optional[float] = None
+    empties: Optional[int] = None   # filas con texto de largo 0 (no son nulos)
+    top_value: Any = None           # None si ningún valor se repite
+    top_count: int = 0
+
+    @property
+    def null_pct(self) -> float:
+        return 100.0 * self.nulls / self.rows if self.rows else 0.0
+
+    @property
+    def top_pct(self) -> float:
+        return 100.0 * self.top_count / self.rows if self.rows else 0.0
+
+    @property
+    def notice(self) -> str:
+        if not self.rows:
+            return ""
+        if self.nulls == self.rows:
+            return "Vacío"
+        if self.rows > 1 and self.distinct == 1:
+            return "Un solo valor" if self.nulls else "Constante"
+        if self.rows > 1 and self.distinct == self.rows:
+            return "Posible clave"
+        return ""
+
+
+def _weighted_median(values: np.ndarray, counts: np.ndarray) -> float:
+    """Mediana de `values` repetidos `counts` veces (promedio de los dos centrales si la cantidad es par)."""
+    order = np.argsort(values, kind="stable")
+    acc = np.cumsum(counts[order])
+    total = int(acc[-1])
+    lo = values[order[np.searchsorted(acc, (total - 1) // 2, side="right")]]
+    hi = values[order[np.searchsorted(acc, total // 2, side="right")]]
+    return (float(lo) + float(hi)) / 2.0
+
+
+def _is_date_type(t: pa.DataType) -> bool:
+    return pa.types.is_date32(t) or pa.types.is_timestamp(t)
+
+
+def _numeric_stats(st: FieldStats, values: np.ndarray, counts: np.ndarray, date_type: Optional[pa.DataType]) -> None:
+    if values.dtype.kind == "f":
+        ok = np.isfinite(values)
+        if not ok.all():
+            values, counts = values[ok], counts[ok]
+    if values.size == 0:
+        return
+    lo, hi = values.min(), values.max()
+    if date_type is not None:
+        conv = cqvd._serial_days_to_date if pa.types.is_date32(date_type) else cqvd._serial_days_to_datetime
+        st.minimum, st.maximum = conv(float(lo)), conv(float(hi))
+        return
+    st.minimum, st.maximum = lo.item(), hi.item()
+    st.median = _weighted_median(values, counts)
+    st.mean = float(np.dot(values.astype(np.float64), counts.astype(np.float64)) / counts.sum())
+    st.zeros = int(counts[values == 0].sum())
+    st.negatives = int(counts[values < 0].sum())
+
+
+def _length_stats(st: FieldStats, chunks: Iterable[tuple[np.ndarray, np.ndarray]]) -> None:
+    total = chars = 0
+    st.empties = 0
+    for lengths, counts in chunks:
+        used = counts > 0
+        if not used.any():
+            continue
+        lengths, counts = lengths[used].astype(np.int64), counts[used].astype(np.int64)
+        lo, hi = int(lengths.min()), int(lengths.max())
+        st.len_min = lo if st.len_min is None else min(st.len_min, lo)
+        st.len_max = hi if st.len_max is None else max(st.len_max, hi)
+        chars += int(np.dot(lengths, counts))
+        total += int(counts.sum())
+        st.empties += int(counts[lengths == 0].sum())
+    st.len_mean = chars / total if total else None
+
+
+def _text_lengths(
+    col: cqvd.PreparedColumn, counts: np.ndarray, cancelled: Callable[[], bool], tick: Callable[[int], None]
+) -> Iterable[tuple[np.ndarray, np.ndarray]]:
+    """Largo en caracteres de cada símbolo de texto, por bloques de unos 32 MB."""
+    offsets = np.asarray(col.str_offsets, dtype=np.int64)
+    nsym, lo = len(offsets) - 1, 0
+    while lo < nsym and not cancelled():
+        hi = int(np.searchsorted(offsets, offsets[lo] + _CHUNK_TEXT_BYTES, side="left"))
+        hi = min(max(hi, lo + 1), nsym)
+        tags = None if col.str_tags is None else col.str_tags[lo:hi]
+        idx = pa.array(np.arange(lo, hi, dtype=np.int64))
+        texts = cqvd._materialize_str_slice(col.str_array, idx, [False], chunk_tags=tags)
+        yield pc.utf8_length(texts).to_numpy(zero_copy_only=False), counts[lo:hi]
+        tick(int(offsets[hi] - offsets[lo]))
+        lo = hi
+
+
+def _close_map(mm: mmap.mmap) -> None:
+    """Cierra el mapeo. Si un error dejó una vista en uso, se libera sola al descartarse, sin tapar ese error."""
+    gc.collect()
+    try:
+        mm.close()
+    except BufferError:
+        pass
+
+
+def _index_blocks(mm: mmap.mmap, hdr: cqvd.QvdHeader) -> Iterable[np.ndarray]:
+    size = hdr.record_byte_size
+    for start in range(0, hdr.no_of_records, _CHUNK_ROWS):
+        yield _records(mm, hdr, start, min(_CHUNK_ROWS, hdr.no_of_records - start), size)
+
+
+def _records(mm: mmap.mmap, hdr: cqvd.QvdHeader, start: int, rows: int, size: Optional[int] = None) -> np.ndarray:
+    size = hdr.record_byte_size if size is None else size
+    if size == 0:  # todos los campos son constantes: no hay tabla de índices
+        return np.empty((rows, 0), dtype=np.uint8)
+    flat = np.frombuffer(mm, dtype=np.uint8, count=rows * size, offset=hdr.record_offset + start * size)
+    return flat.reshape(rows, size)
+
+
+def _count_values(ix: np.ndarray, fh: cqvd.QvdFieldHeader, counts: np.ndarray) -> int:
+    """Suma en `counts` las apariciones de cada índice y devuelve cuántas filas son nulas."""
+    valid = ix[ix >= 0]
+    if valid.size:
+        partial = np.bincount(valid)
+        if partial.size > counts.size:
+            raise cqvd.QvdCorruptError(
+                f"Índice fuera de rango en '{fh.name}': {partial.size - 1} >= {counts.size}"
+            )
+        counts[: partial.size] += partial.astype(counts.dtype, copy=False)
+    return ix.size - valid.size
+
+
+def compute_field_stats(
+    qvd_path: Path,
+    cancel_event: Optional[threading.Event] = None,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> Optional[list[FieldStats]]:
+    """Calcula las estadísticas de todos los campos. Devuelve None si se canceló."""
+
+    def cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    hdr = cqvd.parse_qvd_header(Path(qvd_path))
+    rec_bytes = hdr.no_of_records * hdr.record_byte_size
+    total = (rec_bytes + sum(fh.length for fh in hdr.fields)) or 1
+    done = 0
+
+    def tick(n: int, label: str = "") -> None:
+        nonlocal done
+        done += n
+        if progress is not None:
+            progress(min(done / total, 1.0), label)
+
+    out: list[FieldStats] = []
+    dtype = np.int32 if hdr.no_of_records < 2**31 else np.int64
+    with Path(qvd_path).open("rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            counts = [np.zeros(max(fh.no_of_symbols, 0), dtype=dtype) for fh in hdr.fields]
+            nulls = [0] * len(hdr.fields)
+            for rec in _index_blocks(mm, hdr):
+                if cancelled():
+                    del rec
+                    return None
+                for i, fh in enumerate(hdr.fields):
+                    nulls[i] += _count_values(cqvd.unpack_field_indices(rec, fh), fh, counts[i])
+                tick(rec.size, "Contando valores y nulos")
+                del rec
+            for i, fh in enumerate(hdr.fields):
+                if cancelled():
+                    return None
+                if progress is not None:
+                    progress(min(done / total, 1.0), f"Analizando {fh.name}")
+                cnt, counts[i] = counts[i], np.empty(0, dtype=dtype)
+                st = FieldStats(fh.name, "vacio", hdr.no_of_records, nulls[i], int(np.count_nonzero(cnt)))
+                out.append(st)
+                if st.distinct == 0:
+                    tick(fh.length, fh.name)
+                    continue
+                col = cqvd.prepare_symbol_column(mm, hdr, fh)
+                before = done
+                try:
+                    _fill_stats(st, col, cnt, cancelled, lambda n, name=fh.name: tick(n, f"Analizando {name}"))
+                finally:
+                    cqvd.release_prepared_columns([col])
+                    del col
+                tick(max(0, fh.length - (done - before)), f"Analizando {fh.name}")
+            return None if cancelled() else out
+        finally:
+            _close_map(mm)
+
+
+def _fill_stats(
+    st: FieldStats, col: cqvd.PreparedColumn, cnt: np.ndarray, cancelled: Callable[[], bool], tick: Callable[[int], None]
+) -> None:
+    used = cnt > 0
+    date_type = col.arrow_type if _is_date_type(col.arrow_type) else None
+    if col.numeric_values is not None:
+        st.kind = "fecha" if date_type is not None else "numero"
+        _numeric_stats(st, np.asarray(col.numeric_values)[used], cnt[used], date_type)
+    elif col.fallback_values is not None:
+        pairs = [(v, int(c)) for v, c in zip(col.fallback_values, cnt) if c and v is not None]
+        if pa.types.is_string(col.arrow_type):
+            st.kind = "texto"
+            _length_stats(st, [(np.array([len(v) for v, _ in pairs]), np.array([c for _, c in pairs]))] if pairs else [])
+        elif date_type is not None:
+            st.kind = "fecha"
+            if pairs:
+                st.minimum, st.maximum = min(v for v, _ in pairs), max(v for v, _ in pairs)
+        elif pairs:
+            st.kind = "numero"
+            _numeric_stats(st, np.array([v for v, _ in pairs]), np.array([c for _, c in pairs]), None)
+    else:
+        st.kind = "texto"
+        _length_stats(st, _text_lengths(col, cnt, cancelled, tick))
+    top = int(cnt.argmax())
+    if cnt[top] > 1:
+        st.top_count = int(cnt[top])
+        st.top_value = cqvd.materialize_column_chunk(col, np.array([top], dtype=np.int64))[0].as_py()
+
+
+# ============================================================================
+# 2. Vista previa de las primeras filas
+# ============================================================================
+
+
+@dataclass
+class Preview:
+    """Primeras filas de un QVD, por columna y con los textos completos."""
+
+    names: list[str]
+    columns: list[list[Any]]
+    rows: int
+    total_rows: int
+
+
+def _prefix_header(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, needed: int) -> cqvd.QvdFieldHeader:
+    """Encabezado recortado a los primeros `needed` símbolos, para no indexar tablas de varios GB."""
+    start = hdr.symbol_base_offset + fh.offset
+    end, pos = start + fh.length, start
+    for _ in range(needed):
+        tag = mm[pos] if pos < end else 0
+        if tag in (1, 2):
+            pos += 5 if tag == 1 else 9
+            continue
+        if tag not in (4, 5, 6):
+            raise cqvd.QvdCorruptError(f"Símbolo desconocido ({tag}) en '{fh.name}'.")
+        nul = mm.find(b"\0", pos + {4: 1, 5: 5, 6: 9}[tag], end)
+        if nul < 0:
+            raise cqvd.QvdCorruptError(f"Texto sin cierre en '{fh.name}'.")
+        pos = nul + 1
+    return dataclasses.replace(fh, no_of_symbols=needed, length=pos - start)
+
+
+def _materialize_rows(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, ix: np.ndarray) -> pa.Array:
+    needed = int(ix.max()) + 1 if ix.size else 0
+    if needed > fh.no_of_symbols:
+        raise cqvd.QvdCorruptError(f"Índice fuera de rango en '{fh.name}': {needed - 1} >= {fh.no_of_symbols}")
+    uniform = fh.length in (5 * fh.no_of_symbols, 9 * fh.no_of_symbols)
+    if fh.length > _BIG_TABLE_BYTES and not uniform and 0 < needed <= 200_000:
+        # Los símbolos se guardan por orden de aparición: para las primeras filas alcanzan los primeros.
+        fh = _prefix_header(mm, hdr, fh, needed)
+    col = cqvd.prepare_symbol_column(mm, hdr, fh)
+    try:
+        return cqvd.materialize_column_chunk(col, ix)
+    finally:
+        cqvd.release_prepared_columns([col])
+
+
+def preview_rows(
+    qvd_path: Path, limit: int = PREVIEW_ROWS, cancel_event: Optional[threading.Event] = None
+) -> Optional[Preview]:
+    """Lee las primeras `limit` filas de todos los campos. Devuelve None si se canceló."""
+    hdr = cqvd.parse_qvd_header(Path(qvd_path))
+    rows = min(limit, hdr.no_of_records)
+    prev = Preview([fh.name for fh in hdr.fields], [], rows, hdr.no_of_records)
+    if rows == 0:
+        prev.columns = [[] for _ in hdr.fields]
+        return prev
+    with Path(qvd_path).open("rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            rec = _records(mm, hdr, 0, rows).copy()
+            for fh in hdr.fields:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                prev.columns.append(_materialize_rows(mm, hdr, fh, cqvd.unpack_field_indices(rec, fh)).to_pylist())
+            return prev
+        finally:
+            _close_map(mm)
+
+
+# ============================================================================
+# 3. Tamaño estimado de la salida y espacio en disco
+# ============================================================================
+
+
+def _sample_big_text(
+    mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, ix: np.ndarray, spots: int
+) -> Optional[pa.Array]:
+    """Textos tomados de `spots` zonas de una tabla de símbolos grande, sin indexarla completa.
+
+    No son los de esas filas, pero respetan nulos y repeticiones: alcanza para estimar el tamaño.
+    Devuelve None si la tabla no es de texto simple.
+    """
+    start, end = hdr.symbol_base_offset + fh.offset, hdr.symbol_base_offset + fh.offset + fh.length
+    if mm[start] != 4:
+        return None
+    uniq, inverse = np.unique(ix[ix >= 0], return_inverse=True)
+    if uniq.size == 0:
+        return pa.nulls(ix.size, pa.string())
+    per_spot = -(-uniq.size // spots)
+    texts: list[str] = []
+    for s in range(spots):
+        pos = start + fh.length * s // spots
+        if s:
+            found = mm.find(b"\0\x04", pos, end)
+            if found < 0:
+                break
+            pos = found + 1
+        for _ in range(per_spot):
+            if pos >= end or mm[pos] != 4:
+                break
+            nul = mm.find(b"\0", pos + 1, end)
+            if nul < 0:
+                break
+            texts.append(mm[pos + 1 : nul].decode("utf-8", errors="replace"))
+            pos = nul + 1
+    if not texts:
+        return None
+    out: list[Optional[str]] = [None] * ix.size
+    for row, u in zip(np.flatnonzero(ix >= 0), inverse.ravel()):
+        out[int(row)] = texts[int(u) % len(texts)]
+    return pa.array(out, pa.string())
+
+
+def _sample_table(
+    mm: mmap.mmap, hdr: cqvd.QvdHeader, clean_cols: Iterable[str], cancelled: Callable[[], bool]
+) -> Optional[pa.Table]:
+    n = hdr.no_of_records
+    row_bytes = sum(8 if fh.no_of_symbols == 0 else min(fh.length / fh.no_of_symbols, 1e6) for fh in hdr.fields)
+    rows = min(n, _SAMPLE_MAX_ROWS, max(200, int(_SAMPLE_TARGET_BYTES / max(row_bytes, 1.0))))
+    spots = _SAMPLE_SPOTS if n > rows else 1
+    each = max(1, rows // spots)
+    rec = np.concatenate([_records(mm, hdr, (n - each) * s // max(spots - 1, 1), each) for s in range(spots)])
+    clean = set(clean_cols)
+    names: list[str] = []
+    arrays: list[pa.Array] = []
+    for fh in hdr.fields:
+        if cancelled():
+            return None
+        ix = cqvd.unpack_field_indices(rec, fh)
+        arr = None
+        if fh.length > _BIG_TABLE_BYTES and fh.length not in (5 * fh.no_of_symbols, 9 * fh.no_of_symbols):
+            arr = _sample_big_text(mm, hdr, fh, ix, spots)
+        if arr is None:
+            col = cqvd.prepare_symbol_column(mm, hdr, fh)
+            try:
+                arr = cqvd.materialize_column_chunk(col, ix)
+            finally:
+                cqvd.release_prepared_columns([col])
+        names.append(fh.name)
+        arrays.append(arr)
+        if fh.name in clean:
+            names.append(f"{fh.name}_LIMPIO")
+            arrays.append(pa.array(cqvd._clean_html_batch(arr.to_pylist()), pa.string()))
+    return pa.table(arrays, names=names)
+
+
+def estimate_output_size(
+    qvd_path: Path,
+    output_format: str = "parquet",
+    compression: str = "zstd",
+    csv_sep: str = ";",
+    csv_compression: str = "none",
+    csv_quoting: str = "needed",
+    clean_cols: Iterable[str] = (),
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[int]:
+    """Estima los bytes de la salida escribiendo en memoria una muestra de filas con el formato elegido."""
+
+    def cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    hdr = cqvd.parse_qvd_header(Path(qvd_path))
+    if hdr.no_of_records == 0:
+        return 0
+    with Path(qvd_path).open("rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            table = _sample_table(mm, hdr, clean_cols, cancelled)
+        finally:
+            _close_map(mm)
+    if table is None or cancelled():
+        return None
+    buf = io.BytesIO()
+    if output_format == "parquet":
+        pq.write_table(table, buf, compression=None if compression == "none" else compression)
+        # El esquema y el pie se escriben una vez por archivo: no se multiplican por la cantidad de filas.
+        meta = pq.read_metadata(io.BytesIO(buf.getvalue()))
+        body = sum(
+            meta.row_group(g).column(c).total_compressed_size
+            for g in range(meta.num_row_groups)
+            for c in range(meta.num_columns)
+        )
+        return int(body * hdr.no_of_records / table.num_rows) + (buf.tell() - body)
+    opts = pacsv.WriteOptions(
+        include_header=False, delimiter=cqvd.normalize_csv_delimiter(csv_sep), quoting_style=csv_quoting
+    )
+    pacsv.write_csv(table, buf, write_options=opts)
+    data = buf.getvalue()
+    size = len(data)
+    if csv_compression in ("zip", "gzip"):
+        size = len(cqvd.zlib.compress(data, 6))
+    elif csv_compression == "zstd":
+        size = pa.compress(data, codec="zstd", asbytes=True).__len__()
+    return int(size * hdr.no_of_records / table.num_rows)
+
+
+def free_space(folder: Path) -> Optional[tuple[str, int]]:
+    """Unidad y bytes libres donde está (o se va a crear) `folder`; None si no se puede saber."""
+    p = Path(os.path.abspath(folder))
+    for candidate in (p, *p.parents):
+        if candidate.exists():
+            try:
+                return (p.anchor.rstrip("\\/") or str(p.anchor)), shutil.disk_usage(candidate).free
+            except OSError:
+                return None
+    return None
+
+
+# ============================================================================
+# 4. Presentación y exportación
+# ============================================================================
+
+KIND_LABELS = {"numero": "Número", "fecha": "Fecha", "texto": "Texto", "vacio": "Sin datos"}
+
+
+def format_value(v: Any, thousands: bool = True) -> str:
+    """Texto legible de un valor: miles con punto y coma decimal, fechas día/mes/año."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, datetime.datetime):
+        return v.strftime("%d/%m/%Y %H:%M:%S") if v.time() != datetime.time() else v.strftime("%d/%m/%Y")
+    if isinstance(v, datetime.date):
+        return v.strftime("%d/%m/%Y")
+    if isinstance(v, int):
+        return cqvd.format_number(v) if thousands else str(v)
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            return str(v)
+        if v == int(v) and abs(v) < 1e15:
+            return cqvd.format_number(v) if thousands else str(int(v))
+        if abs(v) >= 1e15 or abs(v) < 1e-4:
+            return f"{v:.6g}".replace(".", ",")
+        if thousands:
+            return cqvd.format_number(v, 4).rstrip("0").rstrip(",")
+        return repr(v).replace(".", ",")
+    return str(v)
+
+
+EXPORT_HEADERS = [
+    "Campo", "Tipo", "Aviso", "Filas", "Distintos", "Nulos", "% nulos", "Mínimo", "Mediana", "Promedio", "Máximo",
+    "Ceros", "Negativos", "Largo mínimo", "Largo promedio", "Largo máximo", "Textos vacíos", "Más frecuente",
+    "Apariciones", "% del más frecuente",
+]
+
+
+def _export_row(s: FieldStats, thousands: bool) -> list[str]:
+    values = [
+        s.rows, s.distinct, s.nulls, round(s.null_pct, 2), s.minimum, s.median, s.mean, s.maximum, s.zeros,
+        s.negatives, s.len_min, None if s.len_mean is None else round(s.len_mean, 1), s.len_max, s.empties,
+        s.top_value, s.top_count or None, round(s.top_pct, 2) if s.top_count else None,
+    ]
+    return [s.name, KIND_LABELS[s.kind], s.notice, *(format_value(v, thousands) for v in values)]
+
+
+def export_stats_csv(stats: list[FieldStats], out_path: Path) -> None:
+    """CSV con punto y coma, coma decimal y marca UTF-8, para abrir con doble clic en Excel en español."""
+    with open(out_path, "w", newline="", encoding="utf-8-sig") as fp:
+        writer = csv.writer(fp, delimiter=";")
+        writer.writerow(EXPORT_HEADERS)
+        writer.writerows(_export_row(s, thousands=False) for s in stats)
+
+
+def export_stats_html(stats: list[FieldStats], out_path: Path, title: str) -> None:
+    """Página autónoma, sin recursos externos, para documentar o compartir."""
+    esc = html.escape
+    head = "".join(f"<th>{esc(h)}</th>" for h in EXPORT_HEADERS)
+    left = {0, 1, 2, 17}
+    body = "\n".join(
+        "<tr>" + "".join(
+            f'<td{"" if i in left else " class=n"}>{esc(v if len(v) <= 200 else v[:200] + "…")}</td>'
+            for i, v in enumerate(_export_row(s, thousands=True))
+        ) + "</tr>"
+        for s in stats
+    )
+    rows = cqvd.format_number(stats[0].rows) if stats else "0"
+    Path(out_path).write_text(
+        f"""<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><title>Estadísticas de {esc(title)}</title>
+<style>
+body {{ font: 14px "Segoe UI", sans-serif; color: #14211B; margin: 24px; }}
+h1 {{ font-size: 20px; color: #175236; margin: 0 0 4px; }}
+p {{ color: #52605A; margin: 0 0 16px; }}
+.tabla {{ overflow-x: auto; }}
+table {{ border-collapse: collapse; }}
+th, td {{ border: 1px solid #D5DBD8; padding: 5px 9px; text-align: left; vertical-align: top; }}
+th {{ background: #E3EFE8; white-space: nowrap; }}
+td.n {{ text-align: right; white-space: nowrap; }}
+tr:nth-child(even) td {{ background: #F6F8F7; }}
+</style></head><body>
+<h1>Estadísticas de {esc(title)}</h1>
+<p>{rows} filas · {len(stats)} campos · ConversorQVD {esc(cqvd.__version__)} · {datetime.datetime.now():%d/%m/%Y %H:%M}</p>
+<div class="tabla"><table><thead><tr>{head}</tr></thead><tbody>
+{body}
+</tbody></table></div>
+</body></html>
+""",
+        encoding="utf-8",
+    )

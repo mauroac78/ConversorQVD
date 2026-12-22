@@ -69,6 +69,8 @@ def encabezado(tabla, col) -> tuple:
 
 def guardar(w, nombre, marcas, recorte=None) -> None:
     """Recuadra cada elemento y le pone un número afuera, en la esquina superior izquierda."""
+    t.esperar(lambda: not any(it.included for it in w.items) or w._estimated is not None or w._is_busy()
+              or w.lbl_estimate.text().startswith("No se pudo"))
     pausa()
     pix = w.grab()
     p = QPainter(pix)
@@ -140,6 +142,18 @@ guardar(w, "02_archivos", [
     encabezado(w.tbl_files, 2), w.lbl_fields_title, w.lbl_stage,
 ])
 
+# 13 y 14 · Estadísticas y vista previa
+w.view_buttons[1].click()
+w.btn_calc_stats.click()
+t.esperar(lambda: w._detect_worker is None)
+guardar(w, "13_estadisticas", [
+    w.view_buttons[1], w.btn_calc_stats, encabezado(w.tbl_stats, 1), encabezado(w.tbl_stats, 3), w.btn_export_stats,
+], recorte=QRect(0, 96, 1260, 400))
+w.view_buttons[2].click()
+t.esperar(lambda: w.tbl_preview.rowCount() > 0)
+guardar(w, "14_previa", [w.view_buttons[2], w.tbl_preview], recorte=QRect(0, 96, 1260, 400))
+w.view_buttons[0].click()
+
 # 3 · Limpieza de HTML
 w._run_autodetect()
 t.esperar(lambda: w._detect_worker is None)
@@ -157,7 +171,7 @@ t.revisado(w)
 guardar(w, "04_opciones", [
     w.txt_out_dir, w.btn_out_clear, w.cmb_format, w.cmb_csv_sep,
     w.cmb_csv_compression, w.cmb_csv_quoting, union(w, w.lbl_sep_check, w.btn_use_sep),
-    w.chk_skip_existing, w.chk_verify,
+    w.chk_skip_existing, w.chk_verify, w.lbl_estimate,
 ], recorte=franja(w, w.txt_out_dir, 22))
 
 # 11 · Pregunta al convertir con un separador que aparece en los datos
@@ -216,6 +230,14 @@ guardar(w, "07_campos", [
     w.btn_open_folder, w.btn_export_csv,
 ], recorte=QRect(0, 96, 1260, 400))
 
+# 15 · Registro de ejecución
+w.res_subtabs.setCurrentIndex(2)
+barra = w.res_subtabs.tabBar()
+guardar(w, "15_registro", [
+    (barra, barra.tabRect(2)), w.txt_log, w.btn_log_copy, w.btn_log_tech, w.btn_log_save,
+], recorte=QRect(0, 270, 1260, 480))
+w.res_subtabs.setCurrentIndex(1)
+
 # 8 · Un archivo con error
 w.cmb_result_file.setCurrentIndex(2)
 barra = w.res_subtabs.tabBar()
@@ -244,7 +266,7 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="0.5.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="0.6.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 
