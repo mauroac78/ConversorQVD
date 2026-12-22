@@ -63,8 +63,17 @@ CUERPO = f"""
   <div class="nota aviso"><b>No separes el programa de la carpeta <code>_internal</code>.</b> Si copiás solo el
   <code>.exe</code>, no va a abrir. Para tener un acceso rápido, hacé clic derecho sobre el <code>.exe</code> y
   elegí <i>Mostrar más opciones → Enviar a → Escritorio (crear acceso directo)</i>.</div>
-  <p>La primera vez, Windows puede mostrar un aviso porque el programa no tiene firma digital. Si te pasa,
-  consultá con el área de sistemas antes de abrirlo.</p>
+  <h3>Si aparece «Windows protegió su PC»</h3>
+  <p>Windows muestra ese aviso porque el programa se descargó de internet y no tiene firma digital. No significa
+  que haya encontrado un virus.</p>
+  <ul>
+    <li><b>Para evitarlo:</b> antes de descomprimir, hacé clic derecho en el ZIP, elegí <b>Propiedades</b>, tildá
+    <b>Desbloquear</b> y apretá <b>Aceptar</b>. Después descomprimilo.</li>
+    <li><b>Si ya apareció:</b> apretá <b>Ejecutar de todas formas</b>. Si no ves ese botón, primero hacé clic en
+    <b>Más información</b>.</li>
+  </ul>
+  <p>Hacelo solo si bajaste el ZIP de <a href="https://github.com/mauroac78/ConversorQVD/releases/latest">la página
+  de descargas</a>. En una computadora del trabajo, consultá antes con el área de sistemas.</p>
   <p class="requisitos">Requisitos: Windows de 64 bits. No hace falta instalar nada más.</p>
 
   <h3>La pantalla principal</h3>

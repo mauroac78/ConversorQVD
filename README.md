@@ -114,6 +114,10 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 
 ---
 
+### Si aparece «Windows protegió su PC»
+
+El ejecutable no tiene firma digital. Para evitar el aviso, antes de descomprimir el ZIP: clic derecho → **Propiedades** → tildar **Desbloquear** → **Aceptar**. Si ya apareció: **Más información** → **Ejecutar de todas formas**. Hacelo solo con el ZIP bajado de la [página de releases](https://github.com/mauroac78/ConversorQVD/releases/latest).
+
 ## Cómo instalar desde código fuente en otra computadora
 
 Si querés correr los `.py` sin usar `Portable\ConversorQVD\`:
