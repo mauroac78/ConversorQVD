@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import html
 import io
 import mmap
@@ -83,7 +84,9 @@ if str(_APP_DIR) not in sys.path:
 import actualizacion  # noqa: E402
 import analisis  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
+import filtros  # noqa: E402
 import registro  # noqa: E402
+from panel_filtro import FilterPanel  # noqa: E402
 
 
 # ============================================================================
@@ -123,6 +126,7 @@ STATUS_TEXT = {
     "PERMISSION_ERROR": ("Sin acceso", "{n} con error"),
     "ERROR": ("Error", "{n} con error"),
     "CANCELLED": ("Cancelado", "{n} cancelado(s)"),
+    "NO_ROWS": ("Sin filas", "{n} sin filas que cumplan el filtro"),
 }
 
 
@@ -585,6 +589,11 @@ class HelpDialog(QDialog):
               <li><b>Conocer los datos (opcional):</b> arriba de la tabla de campos, <i>Estadísticas</i> calcula
               distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada
               campo, y permite exportarlos a CSV o HTML. <i>Vista previa</i> muestra las primeras 100 filas.</li>
+              <li><b>Exportar solo una parte (opcional):</b> en <i>Campos</i>, destildá <i>Exportar</i> en los que
+              no necesites. En <i>Filtrar</i>, agregá condiciones para elegir las filas: fechas, números o textos que
+              contienen una palabra. Se combinan con todas, alguna o una fórmula, por ejemplo
+              <code>1 Y NO (2 O 3)</code>. <i>Contar filas</i> dice cuántas cumplen. La salida termina en
+              <code>_filtrado</code> y no reemplaza a la completa.</li>
               <li><b>Limpiar HTML por campo (opcional):</b> hacé clic en un QVD de la tabla izquierda
               para ver sus columnas a la derecha. Marcá las que tengan código HTML (por ejemplo
               <code>DETALLE</code> en notas) para generar una columna adicional <code>&lt;CAMPO&gt;_LIMPIO</code>
@@ -969,6 +978,22 @@ QLineEdit[invalido="true"] {
     border: 2px solid #A32018;
     padding: 2px 7px;
 }
+QScrollArea#FilterScroll, QWidget#FilterRows {
+    background-color: #FFFFFF;
+}
+QStackedWidget#FieldsStack, QWidget#FilterPanel, QWidget#FilterCombine, QWidget#FilterSpacer {
+    background-color: transparent;
+}
+QScrollArea#FilterScroll {
+    border: 1px solid #C3CBC7;
+}
+QLabel#lbl_filter_status[estado="ok"] {
+    color: #1F6B45;
+    font-weight: 600;
+}
+QLabel#lbl_filter_status[estado="aviso"] {
+    color: #8A4B00;
+}
 QLabel#EmptyMsg {
     color: #52605A;
     background-color: transparent;
@@ -1055,6 +1080,41 @@ class QvdFileItem:
     included: bool = True
     clean_cols: set[str] = field(default_factory=set)
     numeric_cols: set[str] = field(default_factory=set)
+    excluded: set[str] = field(default_factory=set)  # campos que no se exportan
+    row_filter: filtros.RowFilter = field(default_factory=filtros.RowFilter)
+    kinds: dict[str, str] = field(default_factory=dict)  # tipo de cada campo para el filtro; se lee al usarlo
+    matched: Optional[Any] = None  # filas que cumplen el filtro actual (None: sin contar)
+
+    @property
+    def export_cols(self) -> Optional[list[str]]:
+        """Campos a exportar, o None si son todos."""
+        return [fh.name for fh in self.header.fields if fh.name not in self.excluded] if self.excluded else None
+
+    @property
+    def active_filter(self) -> Optional[filtros.RowFilter]:
+        return self.row_filter if self.row_filter.conditions else None
+
+    @property
+    def is_partial(self) -> bool:
+        return bool(self.excluded or self.row_filter.conditions)
+
+    def load_kinds(self) -> dict[str, str]:
+        if not self.kinds:
+            self.kinds = filtros.field_kinds(self.header)
+        return self.kinds
+
+    def selection_problem(self) -> str:
+        """Por qué no se puede convertir con los campos y el filtro elegidos ('' si se puede)."""
+        if self.export_cols == [] and not self.clean_cols:
+            return "No hay ningún campo tildado en «Exportar»."
+        if self.active_filter is not None:
+            try:
+                filtros.validate(self.active_filter, self.load_kinds())
+            except filtros.FilterError as exc:
+                return str(exc)
+            except OSError as exc:
+                return cqvd.describe_error(exc)
+        return ""
 
     @property
     def ordered_clean_cols(self) -> list[str]:
@@ -1141,6 +1201,8 @@ class BatchWorker(QThread):
                         csv_compression=self.options["csv_compression"],
                         csv_quoting=self.options["csv_quoting"],
                         output_stem=item.get("output_stem"),
+                        export_cols=item.get("export_cols"),
+                        row_filter=item.get("row_filter"),
                     )
                 except Exception as exc:
                     res = {
@@ -1234,6 +1296,27 @@ class StatsWorker(QThread):
         except Exception as exc:
             error = cqvd.describe_error(exc)
         self.finished_stats.emit(self.key, stats, error)
+
+
+class CountWorker(QThread):
+    """Busca las filas que cumplen el filtro de un QVD fuera del hilo de UI."""
+
+    progress = pyqtSignal(float, str)
+    finished_count = pyqtSignal(object, object)
+
+    def __init__(self, path: Path, row_filter: filtros.RowFilter) -> None:
+        super().__init__()
+        self.path = path
+        self.row_filter = row_filter
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        rows, error = None, None
+        try:
+            rows = filtros.count_rows(self.path, self.row_filter, self.cancel_event, self.progress.emit)
+        except Exception as exc:
+            error = exc
+        self.finished_count.emit(rows, error)
 
 
 class QuickWorker(QThread):
@@ -1426,6 +1509,9 @@ def describe_delimiter_check(sep: str, scans: list[cqvd.DelimiterScan]) -> tuple
 # ============================================================================
 
 
+FILTER_VIEW = 3  # Campos (0), Estadísticas (1), Vista previa (2) y Filtrar (3)
+
+
 class MainWindow(QMainWindow):
     """Ventana principal moderna de ConversorQVD."""
 
@@ -1453,6 +1539,9 @@ class MainWindow(QMainWindow):
         self.log = registro.Log()
         self._batch_task: Optional[registro.Task] = None
         self._batch_no = 0
+        self._count_item: Optional[QvdFileItem] = None
+        self._panel_item: Optional[QvdFileItem] = None
+        self._panel_kinds: dict[str, str] = {}
         self._detect_task: Optional[registro.Task] = None
         self._scan_task: Optional[registro.Task] = None
         self._preview_worker: Optional[QuickWorker] = None
@@ -1867,6 +1956,7 @@ class MainWindow(QMainWindow):
             ("Campos", "Columnas del archivo y limpieza de HTML."),
             ("Estadísticas", "Distintos, nulos, mínimo, máximo, mediana y largo de los textos de cada campo."),
             ("Vista previa", f"Primeras {analisis.PREVIEW_ROWS} filas del archivo."),
+            ("Filtrar", "Elegir qué filas se exportan, con condiciones sobre los campos."),
         )):
             btn = QPushButton(text)
             btn.setObjectName("SegBtn")
@@ -1875,7 +1965,8 @@ class MainWindow(QMainWindow):
             btn.setToolTip(tip)
             self.view_group.addButton(btn, i)
             self.view_buttons.append(btn)
-            title_row.addWidget(btn)
+        for i in (0, FILTER_VIEW, 1, 2):
+            title_row.addWidget(self.view_buttons[i])
         self.view_group.idClicked.connect(self._set_fields_view)
         r_lay.addLayout(title_row)
         r_lay.addWidget(self.lbl_fields_meta)
@@ -1898,7 +1989,11 @@ class MainWindow(QMainWindow):
         )
         self.btn_autodetect.clicked.connect(self._run_autodetect)
 
-        self.btn_uncheck_cols = QPushButton("Ninguno")
+        self.btn_export_all = QPushButton("Exportar ninguno")
+        self.btn_export_all.setObjectName("GhostBtn")
+        self.btn_export_all.setToolTip("Tilda o destilda todos los campos de la columna Exportar.")
+        self.btn_export_all.clicked.connect(self._toggle_export_all)
+        self.btn_uncheck_cols = QPushButton("Limpiar ninguno")
         self.btn_uncheck_cols.setObjectName("GhostBtn")
         self.btn_uncheck_cols.setToolTip("Quita la selección _LIMPIO del archivo actual.")
         self.btn_uncheck_cols.clicked.connect(self._clear_current_file_clean_cols)
@@ -1906,6 +2001,7 @@ class MainWindow(QMainWindow):
         r_bar.addWidget(self.txt_field_filter, 1)
         r_bar.addWidget(self.btn_autodetect)
         r_bar.addWidget(self.btn_uncheck_cols)
+        r_bar.addWidget(self.btn_export_all)
         self.btn_calc_stats = QPushButton("Calcular")
         self.btn_calc_stats.setObjectName("AccentBtn")
         self.btn_calc_stats.setToolTip(
@@ -1918,15 +2014,35 @@ class MainWindow(QMainWindow):
         self.btn_export_stats.clicked.connect(self._export_stats)
         r_bar.addWidget(self.btn_calc_stats)
         r_bar.addWidget(self.btn_export_stats)
+        self.btn_add_condition = QPushButton("+ Condición")
+        self.btn_add_condition.clicked.connect(lambda: self.filter_panel.add_condition())
+        self.btn_count = QPushButton("Contar filas")
+        self.btn_count.setObjectName("AccentBtn")
+        self.btn_count.setToolTip(
+            "Calcula cuántas filas cumplen, sin convertir. Buscar en textos de varios GB puede tardar cerca de medio "
+            "minuto; se puede cancelar."
+        )
+        self.btn_count.clicked.connect(self._run_count)
+        self.btn_clear_filter = QPushButton("Quitar filtro")
+        self.btn_clear_filter.setObjectName("GhostBtn")
+        self.btn_clear_filter.clicked.connect(lambda: self.filter_panel.clear_conditions())
+        self._filter_spacer = QWidget()
+        self._filter_spacer.setObjectName("FilterSpacer")
+        self._filter_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        for widget in (self.btn_add_condition, self.btn_count, self.btn_clear_filter):
+            r_bar.addWidget(widget)
+        r_bar.addWidget(self._filter_spacer, 1)
         r_lay.addLayout(r_bar)
         self._fields_bar = r_bar
 
-        self.tbl_fields = FlexTable(5, flex_col=4)
+        self.tbl_fields = FlexTable(6, flex_col=5)
         self.tbl_fields.setHorizontalHeaderLabels(
-            ["Limpiar", "Columna origen", "Formato", "Distintos", "Se genera"]
+            ["Exportar", "Limpiar", "Columna origen", "Formato", "Distintos", "Se genera"]
         )
-        self.tbl_fields.horizontalHeaderItem(3).setToolTip("Valores distintos del campo, sin contar nulos")
-        _align_headers(self.tbl_fields, right=(3,))
+        self.tbl_fields.horizontalHeaderItem(0).setToolTip("Campos que van a la salida")
+        self.tbl_fields.horizontalHeaderItem(1).setToolTip("Genera otra columna, terminada en _LIMPIO, sin etiquetas HTML")
+        self.tbl_fields.horizontalHeaderItem(4).setToolTip("Valores distintos del campo, sin contar nulos")
+        _align_headers(self.tbl_fields, right=(4,))
         self.tbl_fields.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_fields.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl_fields.setAlternatingRowColors(True)
@@ -1937,7 +2053,8 @@ class MainWindow(QMainWindow):
         c_hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         c_hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         c_hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        c_hdr.setSectionResizeMode(4, QHeaderView.Stretch)
+        c_hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        c_hdr.setSectionResizeMode(5, QHeaderView.Stretch)
         self.tbl_fields.itemChanged.connect(self._on_field_item_changed)
         self.lbl_fields_empty = QLabel("Ningún campo coincide con el filtro.")
         self.lbl_fields_empty.setObjectName("EmptyMsg")
@@ -1962,8 +2079,12 @@ class MainWindow(QMainWindow):
             label.setWordWrap(True)
             QVBoxLayout(table.viewport()).addWidget(label, 0, Qt.AlignTop)
         self.fields_stack = QStackedWidget()
+        self.fields_stack.setObjectName("FieldsStack")
         for table in (self.tbl_fields, self.tbl_stats, self.tbl_preview):
             self.fields_stack.addWidget(table)
+        self.filter_panel = FilterPanel()
+        self.filter_panel.changed.connect(self._on_filter_changed)
+        self.fields_stack.addWidget(self.filter_panel)
         r_lay.addWidget(self.fields_stack, 1)
         self._set_fields_view(0)
 
@@ -2689,7 +2810,9 @@ class MainWindow(QMainWindow):
                 name_item = QTableWidgetItem(
                     f"{it.path.name}  ({it.path.parent.name})" if is_repeated else it.path.name
                 )
-                name_item.setToolTip(str(it.path))
+                if it.is_partial:
+                    name_item.setText(f"{name_item.text()}  · parcial")
+                name_item.setToolTip(str(it.path) + ("\nSe exporta solo una parte: hay un filtro o campos sin tildar." if it.is_partial else ""))
                 name_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
 
                 rows_item = QTableWidgetItem(cqvd.format_number(it.header.no_of_records))
@@ -2747,7 +2870,13 @@ class MainWindow(QMainWindow):
             hdr = file_item.header
             self.lbl_fields_title.setText(f"Campos de {file_item.path.name}")
             self.tbl_fields.setRowCount(len(hdr.fields))
+            self._update_export_button(file_item)
             for r, fh in enumerate(hdr.fields):
+                exp_item = QTableWidgetItem()
+                exp_item.setData(Qt.AccessibleTextRole, f"Exportar {fh.name}")
+                exp_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                exp_item.setCheckState(Qt.Unchecked if fh.name in file_item.excluded else Qt.Checked)
+                self.tbl_fields.setItem(r, 0, exp_item)
                 blocker = file_item.clean_blocker(fh)
                 is_clean_eligible = not blocker
                 chk_item = QTableWidgetItem()
@@ -2781,11 +2910,12 @@ class MainWindow(QMainWindow):
                 else:
                     gen_item.setForeground(QColor("#52605A"))
 
-                self.tbl_fields.setItem(r, 0, chk_item)
-                self.tbl_fields.setItem(r, 1, col_item)
-                self.tbl_fields.setItem(r, 2, fmt_item)
-                self.tbl_fields.setItem(r, 3, sym_item)
-                self.tbl_fields.setItem(r, 4, gen_item)
+                self.tbl_fields.setItem(r, 1, chk_item)
+                self.tbl_fields.setItem(r, 2, col_item)
+                self.tbl_fields.setItem(r, 3, fmt_item)
+                self.tbl_fields.setItem(r, 4, sym_item)
+                self.tbl_fields.setItem(r, 5, gen_item)
+                self._paint_exported(r, fh.name not in file_item.excluded)
         finally:
             self._syncing_tables = False
         self.tbl_fields.fit_flex_column()
@@ -2793,7 +2923,7 @@ class MainWindow(QMainWindow):
         self._filter_fields_table()
 
     def _on_field_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._syncing_tables or item.column() != 0:
+        if self._syncing_tables or item.column() not in (0, 1):
             return
         file_row = self.tbl_files.currentRow()
         if not (0 <= file_row < len(self.items)):
@@ -2804,6 +2934,13 @@ class MainWindow(QMainWindow):
             return
         col_name = file_item.header.fields[f_row].name
         checked = item.checkState() == Qt.Checked
+        if item.column() == 0:
+            (file_item.excluded.discard if checked else file_item.excluded.add)(col_name)
+            self._syncing_tables = True
+            self._paint_exported(f_row, checked)
+            self._syncing_tables = False
+            self._on_selection_edited(file_item)
+            return
         if checked:
             file_item.clean_cols.add(col_name)
         else:
@@ -2811,7 +2948,7 @@ class MainWindow(QMainWindow):
 
         self._syncing_tables = True
         try:
-            gen_item = self.tbl_fields.item(f_row, 4)
+            gen_item = self.tbl_fields.item(f_row, 5)
             if gen_item is not None:
                 gen_item.setText(f"{col_name}_LIMPIO" if checked else "—")
                 gen_item.setForeground(QColor("#175236" if checked else "#52605A"))
@@ -2823,6 +2960,32 @@ class MainWindow(QMainWindow):
         finally:
             self._syncing_tables = False
         self._schedule_estimate()
+        self._update_delim_check()
+
+    def _paint_exported(self, row: int, exported: bool) -> None:
+        name = self.tbl_fields.item(row, 2)
+        font = name.font()
+        font.setStrikeOut(not exported)
+        name.setFont(font)
+        name.setForeground(QColor("#1B2420" if exported else "#87918C"))
+
+    def _update_export_button(self, it: QvdFileItem) -> None:
+        self.btn_export_all.setText("Exportar todos" if it.excluded else "Exportar ninguno")
+
+    def _toggle_export_all(self) -> None:
+        it = self._current_item()
+        if it is None:
+            return
+        it.excluded = set() if it.excluded else {fh.name for fh in it.header.fields}
+        self._refresh_fields_table(it)
+        self._on_selection_edited(it)
+
+    def _on_selection_edited(self, it: QvdFileItem) -> None:
+        """Cambiaron los campos o el filtro de un archivo: actualiza todo lo que depende de eso."""
+        self._update_export_button(it)
+        self._refresh_files_table()
+        self._schedule_estimate()
+        self._update_delim_check()
 
     def _clear_current_file_clean_cols(self) -> None:
         file_row = self.tbl_files.currentRow()
@@ -2836,7 +2999,7 @@ class MainWindow(QMainWindow):
     def _filter_fields_table(self) -> None:
         q = self.txt_field_filter.text().strip().lower()
         for r in range(self.tbl_fields.rowCount()):
-            it = self.tbl_fields.item(r, 1)
+            it = self.tbl_fields.item(r, 2)
             match = (not q) or (it is not None and q in it.text().lower())
             self.tbl_fields.setRowHidden(r, not match)
         for r in range(self.tbl_stats.rowCount()):
@@ -2855,11 +3018,15 @@ class MainWindow(QMainWindow):
         return self.items[row] if 0 <= row < len(self.items) else None
 
     def _set_fields_view(self, index: int) -> None:
-        """Cambia el panel derecho entre Campos (0), Estadísticas (1) y Vista previa (2)."""
+        """Cambia el panel derecho entre Campos (0), Estadísticas (1), Vista previa (2) y Filtrar (3)."""
         self.view_buttons[index].setChecked(True)
         self.fields_stack.setCurrentIndex(index)
         self.btn_autodetect.setVisible(index == 0)
         self.btn_uncheck_cols.setVisible(index == 0)
+        self.btn_export_all.setVisible(index == 0)
+        self.txt_field_filter.setVisible(index != FILTER_VIEW)
+        for widget in (self.btn_add_condition, self.btn_count, self.btn_clear_filter, self._filter_spacer):
+            widget.setVisible(index == FILTER_VIEW)
         self.btn_calc_stats.setVisible(index == 1)
         self.btn_export_stats.setVisible(index == 1)
         self._refresh_extra_views()
@@ -2871,19 +3038,152 @@ class MainWindow(QMainWindow):
         it = self._current_item()
         if it is not None:
             hdr = it.header
-            shown = min(analisis.PREVIEW_ROWS, hdr.no_of_records)
+            rf = it.active_filter
+            total = hdr.no_of_records if rf is None or it.matched is None else len(it.matched)
+            shown = min(analisis.PREVIEW_ROWS, total)
             self.lbl_fields_meta.setText(
                 f"Tabla '{hdr.table_name}' · {cqvd.format_number(hdr.no_of_records)} filas · {len(hdr.fields)} columnas · "
                 + (
-                    "Marcá solo las columnas con HTML.",
+                    "Elegí qué exportar y qué limpiar.",
                     "Se calculan sobre todas las filas.",
-                    f"Se muestran las primeras {shown}.",
+                    f"Se muestran las primeras {shown}" + (" que cumplen el filtro." if rf else "."),
+                    "Elegí qué filas exportar.",
                 )[index]
             )
         if index == 1:
             self._refresh_stats_view()
         elif index == 2:
             self._refresh_preview_view()
+        elif index == FILTER_VIEW:
+            self._load_filter_panel()
+
+    # ---- filtro de filas
+
+    def _load_filter_panel(self) -> None:
+        it = self._current_item()
+        kinds: dict[str, str] = {}
+        error = ""
+        if it is not None:
+            try:
+                kinds = it.load_kinds()
+            except OSError as exc:
+                error = cqvd.describe_error(exc)
+        wanted = it.row_filter if it is not None else filtros.RowFilter()
+        # Si ya muestra este filtro no se rearma: la persona puede estar escribiendo en una condición.
+        if self._panel_item is not it or self._panel_kinds != kinds or self.filter_panel.row_filter() != wanted:
+            self.filter_panel.load(kinds, wanted)
+            self._panel_item, self._panel_kinds = it, dict(kinds)
+        self._show_filter_status(error)
+
+    def _on_filter_changed(self) -> None:
+        it = self._current_item()
+        if it is None:
+            return
+        new = self.filter_panel.row_filter()
+        if new != it.row_filter:
+            was_partial = it.is_partial
+            it.row_filter, it.matched = new, None
+            prefix = self._scan_key(it.path) + "|"
+            self._previews = {k: v for k, v in self._previews.items() if not k.startswith(prefix)}
+            if was_partial != it.is_partial:
+                self._refresh_files_table()
+            self._schedule_estimate()
+        self._show_filter_status()
+
+    def _show_filter_status(self, error: str = "") -> None:
+        """Debajo de las condiciones: qué falta corregir o cuántas filas cumplen."""
+        it = self._current_item()
+        rf = it.active_filter if it is not None else None
+        problem = error
+        if rf is not None and not problem:
+            try:
+                filtros.validate(rf, it.kinds)
+            except filtros.FilterError as exc:
+                problem = str(exc)
+        text, state = problem, "aviso" if problem else ""
+        if rf is not None and not problem:
+            if it.matched is None:
+                text = "Apretá Contar filas para saber cuántas cumplen y verlas en Vista previa."
+            else:
+                n, total = len(it.matched), it.header.no_of_records
+                text = (
+                    f"Cumplen {cqvd.format_number(n)} de {cqvd.format_number(total)} filas "
+                    f"({cqvd.format_number(n / max(1, total) * 100, 1)} %)."
+                )
+                state = "ok" if n else "aviso"
+        self.filter_panel.set_status(text)
+        self._set_state(self.filter_panel.lbl_status, "estado", state)
+        busy = self._is_busy()
+        self.btn_count.setEnabled(not busy and rf is not None and not problem)
+        self.btn_clear_filter.setEnabled(not busy and rf is not None)
+        self.btn_add_condition.setEnabled(not busy and it is not None and bool(it.kinds))
+
+    def _run_count(self) -> None:
+        it = self._current_item()
+        if self._is_busy() or it is None or it.active_filter is None:
+            return
+        self._show_status("Procesando", f"Contando las filas de {it.path.name} que cumplen el filtro...")
+        self._set_state(self.progress_bar, "estado", "")
+        self.progress_bar.setValue(0)
+        self._stop_delim_scan()
+        self._count_item = it
+        worker = CountWorker(it.path, it.active_filter)
+        self._detect_worker = worker
+        self._detect_task = self.log.begin("Filtro de filas", it.path.name, [("count", "Búsqueda de las filas")])
+        for line in filtros.describe(it.active_filter, it.kinds):
+            self._detect_task.note(line, "info")
+        self._detect_task.start_step("count")
+        self.txt_log.refresh()
+        worker.progress.connect(self._on_count_progress)
+        worker.finished_count.connect(self._on_count_finished)
+        self._update_action_buttons(detecting=True)
+        worker.start()
+
+    def _on_count_progress(self, frac: float, label: str) -> None:
+        if self._detect_worker is None or self._detect_worker.cancel_event.is_set():
+            return
+        self.progress_bar.setValue(int(frac * 1000))
+        self.lbl_stage.setText(f"Filtro: {label}...")
+        if self._detect_task is not None:
+            self._detect_task.pct = frac
+            self._detect_task.start_step("count", detail=label)
+
+    def _on_count_finished(self, rows: Optional[Any], error: Optional[Exception]) -> None:
+        self._release_detect_worker()
+        it, self._count_item = self._count_item, None
+        task, self._detect_task = self._detect_task, None
+        message = cqvd.describe_error(error) if error is not None else ""
+        text = ""
+        if rows is not None and it is not None:
+            it.matched = rows
+            text = f"{cqvd.format_number(len(rows))} de {cqvd.format_number(it.header.no_of_records)} filas"
+        if isinstance(error, filtros.FilterError) and error.kind and it is not None:
+            it.kinds[error.field] = error.kind  # el campo tiene otro tipo del que parecía: se ofrecen sus operadores
+        if task is not None:
+            if message:
+                task.note(message, registro.ERROR)
+            elif rows is not None:
+                task.end_step("count", registro.OK, f"cumplen {text}")
+        self._finish_task(task, rows is None and not message, bool(message), "Terminado sin errores")
+        self.progress_bar.setValue(0)
+        if self._closing:
+            self.close()
+            return
+        self._update_action_buttons()
+        self._refresh_extra_views()
+        self._reset_status()
+        if not self._delim_stopped:
+            self._schedule_delim_scan()
+        self._schedule_estimate()
+        if message:
+            self.lbl_header_badge.setText("Con errores")
+            self.lbl_stage.setText("No se pudieron contar las filas.")
+            QMessageBox.warning(self, "No se pudieron contar las filas", message)
+        elif rows is None:
+            self.lbl_header_badge.setText("Cancelado")
+            self.lbl_stage.setText("Conteo de filas cancelado.")
+        else:
+            self.lbl_stage.setText(f"Cumplen el filtro {text}.")
 
     def _refresh_stats_view(self) -> None:
         it = self._current_item()
@@ -3020,7 +3320,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_preview_view(self) -> None:
         it = self._current_item()
-        data = self._previews.get(self._scan_key(it.path)) if it is not None else None
+        data = self._previews.get(self._preview_key(it)) if it is not None else None
         if isinstance(data, analisis.Preview):
             self._fill_preview(it, data)
             return
@@ -3031,15 +3331,24 @@ class MainWindow(QMainWindow):
             self.lbl_preview_msg.setText("Seleccioná un archivo en la tabla de la izquierda.")
         elif isinstance(data, str):
             self.lbl_preview_msg.setText(f"No se pudo leer la vista previa: {data}")
+        elif it.active_filter is not None and it.matched is None:
+            self.lbl_preview_msg.setText(
+                "Este archivo tiene un filtro. Andá a Filtrar y apretá Contar filas para ver las primeras que cumplen."
+            )
         else:
             self.lbl_preview_msg.setText("Leyendo las primeras filas…")
             self._start_preview(it)
 
+    def _preview_key(self, it: QvdFileItem) -> str:
+        rf = it.active_filter
+        return self._scan_key(it.path) + (f"|{rf!r}" if rf is not None else "")
+
     def _start_preview(self, it: QvdFileItem) -> None:
         if self._preview_worker is not None:
             return  # al terminar, se vuelve a mirar qué archivo está seleccionado
-        key, path = self._scan_key(it.path), it.path
-        worker = QuickWorker(key, lambda ev: analisis.preview_rows(path, cancel_event=ev))
+        key, path = self._preview_key(it), it.path
+        rows = it.matched[: analisis.PREVIEW_ROWS] if it.active_filter is not None else None
+        worker = QuickWorker(key, lambda ev: analisis.preview_rows(path, cancel_event=ev, row_numbers=rows))
         worker.finished_task.connect(self._on_preview_ready)
         self._preview_worker = worker
         worker.start()
@@ -3059,11 +3368,14 @@ class MainWindow(QMainWindow):
     def _fill_preview(self, it: QvdFileItem, data: "analisis.Preview") -> None:
         columns: list[tuple[str, list[Any]]] = []
         for name, values in zip(data.names, data.columns):
-            columns.append((name, values))
+            if name not in it.excluded:
+                columns.append((name, values))
             if name in it.clean_cols:
                 columns.append((f"{name}_LIMPIO", [cqvd.clean_html_text(v) for v in values]))
         self.lbl_preview_msg.setVisible(data.rows == 0)
-        self.lbl_preview_msg.setText("El archivo no tiene filas.")
+        self.lbl_preview_msg.setText(
+            "Ninguna fila cumple el filtro." if it.active_filter is not None else "El archivo no tiene filas."
+        )
         self.tbl_preview.setColumnCount(len(columns))
         self.tbl_preview.setRowCount(data.rows)
         self.tbl_preview.setHorizontalHeaderLabels([name for name, _values in columns])
@@ -3129,15 +3441,20 @@ class MainWindow(QMainWindow):
             return
         settings = self._output_settings()
         included = [it for it in self.items if it.included]
-        targets = [(it.path, it.ordered_clean_cols, d) for it, d in zip(included, self._output_folders())]
+        targets = [
+            (it.path, it.ordered_clean_cols, d, it.export_cols, it.matched if it.active_filter is not None else None)
+            for it, d in zip(included, self._output_folders())
+        ]
         if not targets:
             return
 
         def task(ev: threading.Event) -> Optional[list[tuple[int, Optional[tuple[str, int]]]]]:
             # El espacio libre también se consulta aquí: una carpeta de red caída trabaría la ventana.
             sizes = []
-            for path, clean, folder in targets:
-                size = analisis.estimate_output_size(path, clean_cols=clean, cancel_event=ev, **settings)
+            for path, clean, folder, export, rows in targets:
+                size = analisis.estimate_output_size(
+                    path, clean_cols=clean, cancel_event=ev, export_cols=export, row_numbers=rows, **settings
+                )
                 if size is None:
                     return None
                 sizes.append((size, analisis.free_space(folder)))
@@ -3174,6 +3491,8 @@ class MainWindow(QMainWindow):
             text = "No se pudo estimar el tamaño de la salida." if failed else "Estimando el tamaño de la salida…"
         else:
             text = f"Salida estimada: unos {cqvd._format_size(sum(size for size, _free in self._estimated))}"
+            if any(it.included and it.active_filter is not None and it.matched is None for it in self.items):
+                text += " sin descontar el filtro"
             for name, need, free in self._space_check():
                 text += f" · Libres en {name} {cqvd._format_size(free)}"
                 if need > free:
@@ -3328,7 +3647,7 @@ class MainWindow(QMainWindow):
             self._closing
             or self._delim_stopped
             or (self._worker is not None and self._worker.isRunning())
-            or isinstance(self._detect_worker, StatsWorker)
+            or isinstance(self._detect_worker, (StatsWorker, CountWorker))
         ):
             self._update_delim_check()
             return
@@ -3425,13 +3744,21 @@ class MainWindow(QMainWindow):
         scans: list[cqvd.DelimiterScan] = []
         failed: list[str] = []
         pending = False
-        for key, path in targets:
+        for (key, path), it in zip(targets, [it for it in self.items if it.included]):
             if key not in self._delim_scans:
                 pending = True
             elif self._delim_scans[key] is None:
                 failed.append(path.name)
             else:
-                scans.append(self._delim_scans[key])
+                scan, skip = self._delim_scans[key], it.excluded - it.clean_cols
+                if skip:  # lo que no se exporta no puede romper el CSV
+                    scan = dataclasses.replace(
+                        scan,
+                        hits={s: {c: n for c, n in cols.items() if c not in skip} for s, cols in scan.hits.items()},
+                        header_hits={s: [c for c in cols if c not in skip] for s, cols in scan.header_hits.items()},
+                        newline_hits={c: n for c, n in scan.newline_hits.items() if c not in skip},
+                    )
+                scans.append(scan)
         return ("pendiente" if pending else "listo"), scans, failed
 
     def _update_delim_check(self) -> None:
@@ -3560,6 +3887,8 @@ class MainWindow(QMainWindow):
             self.btn_scan_ctl,
             self.chk_recursive,
             self.btn_uncheck_cols,
+            self.btn_export_all,
+            self.filter_panel,
             self.btn_calc_stats,
             *self.view_buttons,
             self.tbl_files,
@@ -3573,6 +3902,10 @@ class MainWindow(QMainWindow):
             w_ctrl.setEnabled(not busy)
         it = self._current_item()
         self.btn_calc_stats.setEnabled(not busy and it is not None)
+        self._show_filter_status()
+        if busy:
+            for btn in (self.btn_count, self.btn_clear_filter, self.btn_add_condition):
+                btn.setEnabled(False)
         self.btn_export_stats.setEnabled(
             not busy and it is not None and bool(self._stats.get(self._scan_key(it.path)))
         )
@@ -3666,6 +3999,14 @@ class MainWindow(QMainWindow):
         if not included:
             QMessageBox.information(self, "Sin archivos", "Marcá al menos un archivo .qvd para procesar.")
             return
+        for it in included if not inspect_only else ():
+            problem = it.selection_problem()
+            if problem:
+                self.tabs.setCurrentWidget(self.tab_setup)
+                self.tbl_files.selectRow(self.items.index(it))
+                self._set_fields_view(0 if "«Exportar»" in problem else FILTER_VIEW)
+                QMessageBox.warning(self, "Falta corregir la selección", f"{it.path.name}: {problem}")
+                return
 
         output_format = self.cmb_format.currentData() or "parquet"
         csv_sep = ";"
@@ -3687,9 +4028,18 @@ class MainWindow(QMainWindow):
         raw_out = self.txt_out_dir.text().strip().strip('"')
         out_dir = Path(raw_out) if raw_out else None
         csv_compression = self.cmb_csv_compression.currentData() or "none"
-        stems = cqvd.assign_output_stems([it.path for it in included], out_dir)
+        stems = cqvd.assign_output_stems(
+            [it.path for it in included], out_dir, [it.is_partial and not inspect_only for it in included]
+        )
         tasks = [
-            {"path": it.path, "clean_cols": it.ordered_clean_cols, "output_stem": stem}
+            {
+                "path": it.path,
+                "clean_cols": it.ordered_clean_cols,
+                "output_stem": stem,
+                "export_cols": it.export_cols,
+                "row_filter": it.active_filter,
+                "kinds": dict(it.kinds),
+            }
             for it, stem in zip(included, stems)
         ]
 
@@ -3753,7 +4103,7 @@ class MainWindow(QMainWindow):
         # Después de start(): antes, isRunning() todavía es False y "Cancelar" quedaba deshabilitado.
         self._update_action_buttons()
         for it, stem in zip(included, stems):
-            if stem != it.path.stem:
+            if stem not in (it.path.stem, it.path.stem + cqvd.PARTIAL_SUFFIX):
                 self._log_message("Nombre repetido en el lote", f"{it.path} se guardará como '{stem}'.")
 
     def _cancel_batch(self) -> None:
@@ -3763,6 +4113,8 @@ class MainWindow(QMainWindow):
                 self._detect_worker,
                 "Cancelando el cálculo de estadísticas..."
                 if isinstance(self._detect_worker, StatsWorker)
+                else "Cancelando el conteo de filas..."
+                if isinstance(self._detect_worker, CountWorker)
                 else "Cancelando la autodetección...",
             ),
         ):
@@ -3833,10 +4185,10 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.stop()
         self.last_batch_elapsed = elapsed
         cancelled = any(r.get("status") == "CANCELLED" for r in results)
-        has_err = any(r.get("status") not in ("OK", "SKIPPED", "CANCELLED") for r in results)
+        has_err = any(r.get("status") not in ("OK", "SKIPPED", "CANCELLED", "NO_ROWS") for r in results)
 
         summary = _summarize_batch([r for r in results if r.get("status") != "CANCELLED"])
-        warned = any(r.get("clean_html_skipped") for r in results)
+        warned = any(r.get("clean_html_skipped") or r.get("status") == "NO_ROWS" for r in results)
         self._set_state(self.progress_bar, "estado", "error" if has_err else "aviso" if warned else "")
         if not cancelled:
             self.progress_bar.setValue(1000)
@@ -3975,6 +4327,8 @@ class MainWindow(QMainWindow):
             title, sub = "Inspección", ""
         else:
             title = "Conversión"
+            if self._worker is not None and self._worker.tasks[idx].get("row_filter") is not None:
+                steps.append(("filter", "Filtro de filas"))
             if opts.get("output_format") == "csv":
                 comp = opts.get("csv_compression", "none")
                 sub = "a CSV" + ("" if comp == "none" else f" en {comp.upper()}")
@@ -3993,6 +4347,10 @@ class MainWindow(QMainWindow):
         self._batch_task = self.log.begin(title, f"{fname} {sub}".rstrip() + where, steps)
         self._batch_task.batch = self._batch_no
         self._batch_task.start_step("read")
+        rf = self._worker.tasks[idx].get("row_filter") if self._worker is not None else None
+        if rf is not None and not opts.get("inspect_only"):
+            for line in filtros.describe(rf, self._worker.tasks[idx].get("kinds")):
+                self._batch_task.note(line, "info")
         self.txt_log.refresh()
 
     def _advance_file_task(self, payload: dict[str, Any]) -> None:
@@ -4003,6 +4361,8 @@ class MainWindow(QMainWindow):
         if stage == "symbols":
             message = str(payload.get("message", ""))
             task.start_step("read", detail=message.split(": ", 1)[-1])
+        elif stage == "filtering":
+            task.start_step("filter", detail=str(payload.get("message", "")).split(": ", 1)[-1])
         elif stage == "writing":
             task.start_step("clean", "write")
             write, clean = task.step("write"), task.step("clean")
@@ -4030,7 +4390,17 @@ class MainWindow(QMainWindow):
         if task is None:
             return
         status = res.get("status", "OK")
-        if status == "SKIPPED":
+        if res.get("row_filter"):
+            task.end_step(
+                "filter",
+                registro.OK if res.get("no_of_records") else registro.WARN,
+                f"cumplen {cqvd.format_number(res.get('no_of_records', 0))} de {cqvd.format_number(res['source_rows'])} filas",
+            )
+        if res.get("excluded_columns"):
+            task.note(f"Campos que no se exportan: {', '.join(res['excluded_columns'])}", "info")
+        if status == "NO_ROWS":
+            task.finish(registro.WARN, "Ninguna fila cumple el filtro: no se creó el archivo")
+        elif status == "SKIPPED":
             task.steps = []
             task.finish(registro.OK, "Omitido: la salida ya existía")
         elif status == "CANCELLED":
@@ -4111,6 +4481,9 @@ class MainWindow(QMainWindow):
             )
         elif status == "CANCELLED":
             parts.append("Se canceló antes de terminar. No se guardó una salida nueva.")
+        elif status == "NO_ROWS":
+            state = "aviso"
+            parts.append("Ninguna fila cumple el filtro: no se creó el archivo de salida.")
         elif status == "SKIPPED":
             parts.append("La salida ya existía y no se modificó.")
         skipped = res.get("clean_html_skipped") or []
@@ -4140,7 +4513,13 @@ class MainWindow(QMainWindow):
         csv_opts = res.get("csv_options")
 
         self.kpi_rows.setText(cqvd.format_number(rows) if rows or res.get("status") == "OK" else "—")
-        self.kpi_rows_sub.setText(f"{len(res.get('profiles') or [])} columnas en salida" if res.get("profiles") else "")
+        cols_text = _plural("{n} columna(s) en salida", len(res.get("profiles") or [])) if res.get("profiles") else ""
+        self.kpi_rows_sub.setText(
+            f"de {cqvd.format_number(res['source_rows'])}" + (f" · {cols_text}" if cols_text else "")
+            if res.get("row_filter")
+            else cols_text
+        )
+        self.kpi_rows_sub.setToolTip("\n".join((res.get("row_filter") or {}).get("description", [])))
 
         if out_sz is not None and qvd_sz > 0:
             change = (1 - int(out_sz) / qvd_sz) * 100
@@ -4405,6 +4784,24 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
         win._set_fields_view(1)
         QApplication.processEvents()
         win.grab().save(str(dump_dir / "tab1_estadisticas.png"))
+
+    # Filtro de filas: «vacío O no vacío» lo cumplen todas
+    win._set_fields_view(FILTER_VIEW)
+    name = item.header.fields[0].name
+    win.filter_panel.add_condition(filtros.Condition(name, "empty"))
+    win.filter_panel.add_condition(filtros.Condition(name, "not_empty"))
+    win.filter_panel.cmb_mode.setCurrentIndex(win.filter_panel.cmb_mode.findData("any"))
+    win._run_count()
+    deadline = time.time() + 60
+    while time.time() < deadline and win._detect_worker is not None:
+        QApplication.processEvents()
+        time.sleep(0.02)
+    if item.matched is None or len(item.matched) != item.header.no_of_records:
+        print("[SMOKE FAIL] El filtro de filas no contó bien", file=sys.stderr)
+        return 1
+    if dump_dir is not None:
+        win.grab().save(str(dump_dir / "tab1_filtrar.png"))
+    win.filter_panel.clear_conditions()
     win._set_fields_view(0)
 
     with tempfile.TemporaryDirectory() as tmp_out:

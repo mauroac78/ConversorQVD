@@ -1,5 +1,15 @@
 # Cambios de ConversorQVD
 
+## 0.7.0 (22/12/2026)
+
+- **Elegir campos:** la tabla de campos suma la columna **Exportar**. Lo que no se exporta no se escribe ni se perfila, así que la conversión tarda menos. Se puede exportar una columna `_LIMPIO` sin su original.
+- **Filtrar filas:** vista nueva **Filtrar**, con condiciones numeradas sobre fechas, números y textos (contiene, empieza con, está entre, está en la lista, está vacío, etc.). Se combinan con todas, alguna o una fórmula con Y, O, NO y paréntesis, como `1 Y NO (2 O 3)`. Los textos no distinguen mayúsculas ni acentos, salvo que se tilde **Exacta**.
+- **Contar filas:** dice cuántas cumplen antes de convertir; después, la **Vista previa** muestra las primeras. Buscar una palabra en un campo de textos de un archivo de 11 GB tarda alrededor de 20 segundos.
+- **Salida parcial:** termina en `_filtrado`, para no reemplazar a la completa. Si ninguna fila cumple, no se crea el archivo y se avisa. La verificación compara cada fila exportada con su fila original.
+- **CLI:** opciones `--columns`, `--exclude-columns`, `--filter` y `--filter-combine`.
+- **Motor:** módulos `filtros.py` y `panel_filtro.py`. Sin campos excluidos ni filtros, la salida es idéntica a la de la 0.6.0.
+- **Guía:** cómo evitar el aviso «Windows protegió su PC».
+
 ## 0.6.0 (22/12/2026)
 
 - **Estadísticas por campo:** en la solapa 1, la vista **Estadísticas** calcula con un botón, sobre todas las filas, distintos, nulos y su porcentaje, mínimo, mediana, promedio, máximo, ceros, negativos, primera y última fecha, largo de los textos en caracteres, textos vacíos y valor más frecuente. Avisa si un campo está vacío, tiene un solo valor o puede ser clave. Se puede cancelar.

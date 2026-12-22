@@ -43,6 +43,7 @@ CUERPO = f"""
     <li><b>Comprobar el resultado:</b> compara la copia con el original y avisa si encuentra alguna diferencia.</li>
     <li><b>Limpiar textos con código HTML</b>, como notas o comentarios con <code>&lt;p&gt;</code> o
     <code>&lt;br&gt;</code>, para que se lean como texto común.</li>
+    <li><b>Exportar solo una parte:</b> las columnas y las filas que elijas.</li>
     <li><b>Describir cada columna:</b> qué tipo de dato tiene, cuántos valores vacíos hay y cuál sería el tipo
     más adecuado.</li>
   </ul>
@@ -141,6 +142,44 @@ CUERPO = f"""
   frecuente. Tenelo en cuenta antes de compartirlas.</div>
 </section>
 
+<section id="parte">
+  <h2>Exportar solo una parte <span class="opcional">opcional</span></h2>
+  <p>Si no necesitás el archivo completo, podés elegir qué columnas y qué filas van a la salida. Cada archivo de la
+  lista tiene su propia selección.</p>
+  <h3>Elegir columnas</h3>
+  {img("16_exportar", "COD_PRODUCTO y COD_DEPOSITO no se van a exportar.")}
+  {leyenda(
+      "<b>Exportar:</b> destildá las columnas que no necesites. Al principio están todas tildadas.",
+      "Las que no se exportan aparecen <b>tachadas</b>. Igual podés usarlas para filtrar, o exportar solo su versión "
+      "_LIMPIO.",
+      "<b>Exportar ninguno / Exportar todos</b> cambia todas juntas: sirve para tildar después unas pocas.",
+      "La palabra <b>parcial</b> avisa que ese archivo no se va a exportar completo.",
+  )}
+  <h3>Filtrar filas</h3>
+  {img("17_filtrar", "Productos dados de alta después del 01/01/2021, salvo los clásicos y los de más de 50.000.")}
+  {leyenda(
+      "<b>Filtrar</b> abre las condiciones del archivo seleccionado.",
+      "<b>+ Condición</b> agrega una. Podés poner todas las que necesites.",
+      "Cada condición tiene una columna, una comparación y un valor. Los textos no distinguen mayúsculas ni acentos: "
+      "<i>clasico</i> encuentra <i>Clásico</i>. Para que los distinga, tildá <b>Exacta</b>.",
+      "<b>Combinar:</b> todas las condiciones, alguna, o una fórmula con sus números. Aparece cuando hay más de una.",
+      "<b>Contar filas</b> calcula cuántas cumplen, sin convertir. Después, <b>Vista previa</b> muestra las primeras.",
+      "El <b>resultado</b> del conteo. Si falta corregir algo, también se avisa acá.",
+  )}
+  <table class="etiquetas">
+    <tr><td><b>1 Y 2</b></td><td>Se cumplen las dos.</td></tr>
+    <tr><td><b>1 O 2</b></td><td>Se cumple al menos una.</td></tr>
+    <tr><td><b>NO 1</b></td><td>No se cumple. Incluye las filas donde ese campo está vacío.</td></tr>
+    <tr><td><b>1 Y NO (2 O 3)</b></td><td>Se cumple la primera, y ninguna de las otras dos.</td></tr>
+    <tr><td><b>Fechas</b></td><td><i>Es posterior a</i> no incluye ese día; <i>desde</i> y <i>hasta</i>, sí.</td></tr>
+    <tr><td><b>Está en la lista</b></td><td>Para pegar muchos valores juntos, por ejemplo una columna de Excel.</td></tr>
+  </table>
+  <div class="nota ok">El archivo que se genera termina en <b>_filtrado</b>, por ejemplo
+  <code>PRODUCTOS_filtrado.parquet</code>, así que no reemplaza a uno completo. Si ninguna fila cumple, no se crea y
+  la aplicación lo avisa.</div>
+  <p>Los filtros no se guardan al cerrar la aplicación. Las <b>Estadísticas</b> siempre son del archivo completo.</p>
+</section>
+
 <section id="paso2">
   <h2><span class="paso">Paso 2</span> Limpiar textos con HTML <span class="opcional">opcional</span></h2>
   <p>Algunas columnas de texto, como notas o comentarios cargados desde una página web, traen etiquetas HTML
@@ -151,7 +190,7 @@ CUERPO = f"""
       "<b>Autodetectar HTML</b> revisa todos los archivos de la lista y marca solas las columnas que tienen "
       "etiquetas HTML.",
       "<b>Limpiar:</b> también podés marcar o desmarcar columnas a mano. Las que no son de texto aparecen "
-      "grisadas, porque no se pueden limpiar. <b>Ninguno</b> desmarca todas.",
+      "grisadas, porque no se pueden limpiar. <b>Limpiar ninguno</b> desmarca todas.",
       "<b>Se genera:</b> muestra el nombre de la columna nueva, con el texto limpio.",
       "La columna <b>HTML</b> de la lista indica cuántas columnas se van a limpiar en cada archivo.",
   )}
@@ -408,6 +447,13 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">0.7.0</span><time>22 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Exportar solo una parte:</b> elegí qué columnas y qué filas van a la salida.</li>
+        <li><b>Filtrar</b> por fechas, números o palabras, con condiciones que se combinan con Y, O y NO.</li>
+        <li><b>Contar filas</b> y ver las primeras que cumplen antes de convertir.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">0.6.0</span><time>22 de diciembre de 2026</time></header>
       <ul>
         <li><b>Estadísticas</b> de cada campo sin convertir el archivo, que se pueden exportar a CSV o HTML.</li>

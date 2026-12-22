@@ -316,7 +316,7 @@ def _materialize_rows(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeade
     if needed > fh.no_of_symbols:
         raise cqvd.QvdCorruptError(f"Índice fuera de rango en '{fh.name}': {needed - 1} >= {fh.no_of_symbols}")
     uniform = fh.length in (5 * fh.no_of_symbols, 9 * fh.no_of_symbols)
-    if fh.length > _BIG_TABLE_BYTES and not uniform and 0 < needed <= 200_000:
+    if fh.length > _BIG_TABLE_BYTES and not uniform and 0 < needed <= 2_000_000:
         # Los símbolos se guardan por orden de aparición: para las primeras filas alcanzan los primeros.
         fh = _prefix_header(mm, hdr, fh, needed)
     col = cqvd.prepare_symbol_column(mm, hdr, fh)
@@ -327,19 +327,29 @@ def _materialize_rows(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeade
 
 
 def preview_rows(
-    qvd_path: Path, limit: int = PREVIEW_ROWS, cancel_event: Optional[threading.Event] = None
+    qvd_path: Path,
+    limit: int = PREVIEW_ROWS,
+    cancel_event: Optional[threading.Event] = None,
+    row_numbers: Optional[np.ndarray] = None,
 ) -> Optional[Preview]:
-    """Lee las primeras `limit` filas de todos los campos. Devuelve None si se canceló."""
+    """Lee las primeras `limit` filas de todos los campos. Devuelve None si se canceló.
+
+    Con `row_numbers` (las filas que cumplen un filtro) lee las primeras de esas.
+    """
     hdr = cqvd.parse_qvd_header(Path(qvd_path))
-    rows = min(limit, hdr.no_of_records)
-    prev = Preview([fh.name for fh in hdr.fields], [], rows, hdr.no_of_records)
+    total = hdr.no_of_records if row_numbers is None else len(row_numbers)
+    rows = min(limit, total)
+    prev = Preview([fh.name for fh in hdr.fields], [], rows, total)
     if rows == 0:
         prev.columns = [[] for _ in hdr.fields]
         return prev
     with Path(qvd_path).open("rb") as fp:
         mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            rec = _records(mm, hdr, 0, rows).copy()
+            if row_numbers is None:
+                rec = _records(mm, hdr, 0, rows).copy()
+            else:
+                rec = np.concatenate([_records(mm, hdr, int(r), 1) for r in row_numbers[:rows]])
             for fh in hdr.fields:
                 if cancel_event is not None and cancel_event.is_set():
                     return None
@@ -394,18 +404,29 @@ def _sample_big_text(
 
 
 def _sample_table(
-    mm: mmap.mmap, hdr: cqvd.QvdHeader, clean_cols: Iterable[str], cancelled: Callable[[], bool]
+    mm: mmap.mmap,
+    hdr: cqvd.QvdHeader,
+    clean_cols: Iterable[str],
+    cancelled: Callable[[], bool],
+    export_cols: Optional[Iterable[str]] = None,
+    row_numbers: Optional[np.ndarray] = None,
 ) -> Optional[pa.Table]:
-    n = hdr.no_of_records
-    row_bytes = sum(8 if fh.no_of_symbols == 0 else min(fh.length / fh.no_of_symbols, 1e6) for fh in hdr.fields)
+    n = hdr.no_of_records if row_numbers is None else len(row_numbers)
+    clean = set(clean_cols)
+    export = {fh.name for fh in hdr.fields} if export_cols is None else set(export_cols)
+    fields = [fh for fh in hdr.fields if fh.name in export | clean]
+    row_bytes = sum(8 if fh.no_of_symbols == 0 else min(fh.length / fh.no_of_symbols, 1e6) for fh in fields)
     rows = min(n, _SAMPLE_MAX_ROWS, max(200, int(_SAMPLE_TARGET_BYTES / max(row_bytes, 1.0))))
     spots = _SAMPLE_SPOTS if n > rows else 1
     each = max(1, rows // spots)
-    rec = np.concatenate([_records(mm, hdr, (n - each) * s // max(spots - 1, 1), each) for s in range(spots)])
-    clean = set(clean_cols)
+    starts = [(n - each) * s // max(spots - 1, 1) for s in range(spots)]
+    if row_numbers is None:
+        rec = np.concatenate([_records(mm, hdr, start, each) for start in starts])
+    else:
+        rec = np.concatenate([_records(mm, hdr, int(r), 1) for start in starts for r in row_numbers[start : start + each]])
     names: list[str] = []
     arrays: list[pa.Array] = []
-    for fh in hdr.fields:
+    for fh in fields:
         if cancelled():
             return None
         ix = cqvd.unpack_field_indices(rec, fh)
@@ -418,8 +439,9 @@ def _sample_table(
                 arr = cqvd.materialize_column_chunk(col, ix)
             finally:
                 cqvd.release_prepared_columns([col])
-        names.append(fh.name)
-        arrays.append(arr)
+        if fh.name in export:
+            names.append(fh.name)
+            arrays.append(arr)
         if fh.name in clean:
             names.append(f"{fh.name}_LIMPIO")
             arrays.append(pa.array(cqvd._clean_html_batch(arr.to_pylist()), pa.string()))
@@ -435,19 +457,25 @@ def estimate_output_size(
     csv_quoting: str = "needed",
     clean_cols: Iterable[str] = (),
     cancel_event: Optional[threading.Event] = None,
+    export_cols: Optional[Iterable[str]] = None,
+    row_numbers: Optional[np.ndarray] = None,
 ) -> Optional[int]:
-    """Estima los bytes de la salida escribiendo en memoria una muestra de filas con el formato elegido."""
+    """Estima los bytes de la salida escribiendo en memoria una muestra de filas con el formato elegido.
+
+    `export_cols` y `row_numbers` limitan los campos y las filas que se van a exportar (None: todos).
+    """
 
     def cancelled() -> bool:
         return cancel_event is not None and cancel_event.is_set()
 
     hdr = cqvd.parse_qvd_header(Path(qvd_path))
-    if hdr.no_of_records == 0:
+    total = hdr.no_of_records if row_numbers is None else len(row_numbers)
+    if total == 0 or (export_cols is not None and not list(export_cols) and not list(clean_cols)):
         return 0
     with Path(qvd_path).open("rb") as fp:
         mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            table = _sample_table(mm, hdr, clean_cols, cancelled)
+            table = _sample_table(mm, hdr, clean_cols, cancelled, export_cols, row_numbers)
         finally:
             _close_map(mm)
     if table is None or cancelled():
@@ -462,7 +490,7 @@ def estimate_output_size(
             for g in range(meta.num_row_groups)
             for c in range(meta.num_columns)
         )
-        return int(body * hdr.no_of_records / table.num_rows) + (buf.tell() - body)
+        return int(body * total / table.num_rows) + (buf.tell() - body)
     opts = pacsv.WriteOptions(
         include_header=False, delimiter=cqvd.normalize_csv_delimiter(csv_sep), quoting_style=csv_quoting
     )
@@ -473,7 +501,7 @@ def estimate_output_size(
         size = len(cqvd.zlib.compress(data, 6))
     elif csv_compression == "zstd":
         size = pa.compress(data, codec="zstd", asbytes=True).__len__()
-    return int(size * hdr.no_of_records / table.num_rows)
+    return int(size * total / table.num_rows)
 
 
 def free_space(folder: Path) -> Optional[tuple[str, int]]:

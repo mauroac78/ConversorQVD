@@ -154,12 +154,41 @@ t.esperar(lambda: w.tbl_preview.rowCount() > 0)
 guardar(w, "14_previa", [w.view_buttons[2], w.tbl_preview], recorte=QRect(0, 96, 1260, 400))
 w.view_buttons[0].click()
 
+# 16 y 17 · Elegir campos y filtrar filas
+def condicion(campo: str, op: str, valor: str) -> None:
+    c = w.filter_panel.add_condition()
+    c.cmb_field.setCurrentText(campo)
+    c.cmb_op.setCurrentIndex(c.cmb_op.findData(op))
+    c.txt_value.setText(valor)
+
+
+for r in (0, 6):
+    w.tbl_fields.item(r, 0).setCheckState(Qt.Unchecked)
+guardar(w, "16_exportar", [
+    encabezado(w.tbl_fields, 0), celda(w.tbl_fields, 0, 2), w.btn_export_all, celda(w.tbl_files, 1, 1),
+], recorte=QRect(0, 96, 1260, 400))
+w.btn_export_all.click()
+w.view_buttons[gui.FILTER_VIEW].click()
+condicion("FECHA_ALTA", "gt", "01/01/2021")
+condicion("DESCRIPCION", "contains", "clasico")
+condicion("PRECIO", "gt", "50000")
+panel = w.filter_panel
+panel.cmb_mode.setCurrentIndex(panel.cmb_mode.findData("formula"))
+panel.txt_formula.setText("1 Y NO (2 O 3)")
+w.btn_count.click()
+t.esperar(lambda: w._detect_worker is None)
+guardar(w, "17_filtrar", [
+    w.view_buttons[gui.FILTER_VIEW], w.btn_add_condition, panel.rows[1], panel.w_combine, w.btn_count, panel.lbl_status,
+], recorte=QRect(0, 96, 1260, 500))
+panel.clear_conditions()
+w.view_buttons[0].click()
+
 # 3 · Limpieza de HTML
 w._run_autodetect()
 t.esperar(lambda: w._detect_worker is None)
-fila = next(r for r in range(w.tbl_fields.rowCount()) if w.tbl_fields.item(r, 1).text() == "DESCRIPCION")
+fila = next(r for r in range(w.tbl_fields.rowCount()) if w.tbl_fields.item(r, 2).text() == "DESCRIPCION")
 guardar(w, "03_html", [
-    w.btn_autodetect, celda(w.tbl_fields, fila, 0), celda(w.tbl_fields, fila, 4),
+    w.btn_autodetect, celda(w.tbl_fields, fila, 1), celda(w.tbl_fields, fila, 5),
     celda(w.tbl_files, 1, 4),
 ], recorte=QRect(0, 96, 1260, 400))
 

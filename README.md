@@ -25,6 +25,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Tipos fieles a los datos reales (sin pérdida silenciosa):** inspecciona las tablas de símbolos binarias además del XML para evitar pérdidas cuando el XML dice `FIX` pero los datos son texto o mixtos.
 - **Limpieza opcional y optimizada de HTML (`--clean-html`):** permite elegir columnas globales (`DETALLE`), por archivo (`NOTAS:DETALLE`) o autodetectar (`auto`) para agregar `<COL>_LIMPIO` sin HTML ni entidades, preservando saltos de párrafo (`\n` / `\n\n`) y acelerando textos repetidos con caché por símbolo.
 - **Usa los núcleos de cada PC:** comprime el ZIP en varios hilos (con zlib-ng) y limpia el HTML en varios procesos desde 4 núcleos lógicos. En una PC con un solo núcleo funciona igual, aunque tarda más. `--workers` limita cuántos usar.
+- **Exportar solo una parte:** elegí campos y filtrá filas con condiciones sobre fechas, números y textos, combinadas con Y, O, NO y paréntesis (`--columns`, `--exclude-columns`, `--filter`, `--filter-combine`). La salida termina en `_filtrado`.
 - **Estadísticas y vista previa sin convertir:** distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada campo, con exportación a CSV o HTML, y las primeras 100 filas. También estima el tamaño de la salida y avisa si puede no entrar en el disco.
 - **Registro de ejecución:** pasos, tiempos, avisos y errores de cada tarea, con avance en vivo; se puede copiar o guardar.
 - **Verificación automática contra QVD y resumen de campos:** valida encabezados, filas y valores contra los bytes crudos del QVD, y muestra la tabla completa de columnas, nulos y recomendaciones.
@@ -44,6 +45,8 @@ ConversorQVD/
 │   └── conversor_qvd.ico      # Ícono de la aplicación
 ├── conversor_qvd.py           # Motor principal (CLI, API y modo interactivo)
 ├── conversor_qvd_gui.py       # Interfaz gráfica moderna (PyQt5)
+├── filtros.py                 # Filtro de filas: condiciones, fórmula y evaluación
+├── panel_filtro.py            # Panel de la vista Filtrar
 ├── analisis.py                # Estadísticas por campo, vista previa y tamaño estimado
 ├── registro.py                # Registro de ejecución: tareas, pasos, tiempos y errores
 ├── actualizacion.py           # Búsqueda e instalación de versiones nuevas desde GitHub
@@ -81,6 +84,9 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 # Exportar a CSV separado por punto y coma, comprimido en ZIP, protegiendo saltos de línea con comillas
 .\ConversorQVD\convertir_qvd.bat NOTAS.qvd --format csv --csv-sep ";" --csv-compression zip --clean-html DETALLE
 
+# Exportar sin DETALLE solo las notas desde 2024 que no dicen "Finalizado" (genera ..._filtrado.parquet)
+.\ConversorQVD\convertir_qvd.bat EJEMPLO.qvd --exclude-columns DETALLE --filter "FECHA >= 2024-01-01" --filter "DETALLE contiene Finalizado" --filter-combine "1 AND NOT 2"
+
 # Solo inspeccionar estructura sin escribir archivo de salida
 .\ConversorQVD\convertir_qvd.bat EVENTO.qvd --inspect-only
 ```
@@ -97,6 +103,10 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 | `--csv-compression` | Compresión CSV: `none` (`.csv`), `zip` (`.zip`), `gzip` (`.csv.gz`), `zstd` (`.csv.zst`). | `none` |
 | `--csv-quoting` | Comillas CSV: `needed` (texto/saltos de línea) o `all_valid` (todos los valores). | `needed` |
 | `--clean-html` | Genera `<COL>_LIMPIO` sin HTML: `auto`, `COL` o `ARCHIVO:COL`. | Desactivado |
+| `--columns` | Campos a exportar, separados por coma. | todos |
+| `--exclude-columns` | Campos que no se exportan. Se pueden usar igual en `--filter`. | — |
+| `--filter` | Condición para filtrar filas; se puede repetir. Formas: `CAMPO > valor` (también `>=`, `<`, `<=`, `=`, `!=`), `CAMPO contiene texto`, `empieza`, `termina`, `CAMPO entre A y B`, `CAMPO lista A;B;C`, `CAMPO vacio`, `CAMPO no vacio`. | — |
+| `--filter-combine` | Cómo se combinan, por número: `"1 AND NOT (2 OR 3)"`. | todas |
 | `--workers` | Núcleos a usar: `0` todos, `1` uno solo, `N` como máximo N. | `0` (todos) |
 | `-r`, `--recursive` | Buscar `.qvd` recursivamente en subcarpetas. | Desactivado |
 | `--skip-existing` | Omitir si la salida ya existe. | Desactivado |
