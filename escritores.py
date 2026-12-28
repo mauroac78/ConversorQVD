@@ -1,0 +1,269 @@
+"""Escritores de salida: Parquet y CSV (sin comprimir o en ZIP, GZIP o ZSTD), a partir de lotes de Arrow."""
+
+from __future__ import annotations
+
+import struct
+import time
+import zipfile
+import zlib
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Optional
+
+import pyarrow as pa
+import pyarrow.csv as pacsv
+import pyarrow.parquet as pq
+
+try:
+    # zlib-ng comprime deflate unas 2,5 veces más rápido que zlib, con el mismo formato y casi el mismo tamaño.
+    from zlib_ng import zlib_ng as _zlib_fast
+except Exception:  # noqa: BLE001 - sin zlib-ng se usa el zlib estándar, más lento pero igual de correcto
+    _zlib_fast = None
+
+VALID_CSV_QUOTING = ("needed", "all_valid")
+UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def normalize_csv_delimiter(sep: str) -> str:
+    """Normaliza el separador CSV y rechaza los que generarían un archivo ilegible o ambiguo."""
+    if sep in ("\\t", "\t", "tab", "TAB"):
+        return "\t"
+    if len(sep) != 1:
+        raise ValueError("Escribí un solo carácter como separador (por ejemplo # o ~).")
+    if not sep.isascii() or not sep.isprintable():
+        raise ValueError("El separador no puede ser una letra con tilde, ñ ni un símbolo especial.")
+    if sep == " " or sep.isalnum():
+        raise ValueError("El separador no puede ser una letra, un número ni un espacio.")
+    if sep in "\"'":
+        raise ValueError("El separador no puede ser una comilla: se usa para encerrar textos.")
+    if sep in ".+-:":
+        raise ValueError(f"El separador no puede ser '{sep}': aparece en números y fechas.")
+    return sep
+
+
+_ZIP_BLOCK_BYTES = 1 << 20
+_DEFLATE_WINDOW = 32768
+
+
+def _deflate_block(data: bytes, previous: bytes, level: int, use_fast: bool) -> tuple[bytes, Optional[int]]:
+    """Comprime un bloque como deflate crudo. `previous` (los últimos 32 KB del bloque anterior) se usa
+    como diccionario para que la compresión sea casi igual a la de un único flujo."""
+    mod: Any = _zlib_fast if use_fast else zlib
+    if previous:
+        z = mod.compressobj(level, mod.DEFLATED, -15, zdict=previous)
+    else:
+        z = mod.compressobj(level, mod.DEFLATED, -15)
+    # Z_SYNC_FLUSH cierra el bloque en un límite de byte: los bloques se pueden concatenar.
+    comp = z.compress(data) + z.flush(mod.Z_SYNC_FLUSH)
+    return comp, (_zlib_fast.crc32(data) if use_fast else None)
+
+
+class ParallelZipStream:
+    """Escribe un ZIP (ZIP64) con un único archivo, comprimiendo bloques de 1 MiB en varios hilos.
+
+    Es la técnica de pigz: cada bloque se comprime por separado y se concatenan en orden. El resultado es
+    un deflate estándar que abren Windows, Excel, 7-Zip y Python. Con 1 hilo funciona igual, sin paralelismo.
+    Se usa como archivo de salida: write(), flush() y close().
+    """
+
+    def __init__(self, path: Path, inner_name: str, threads: int = 1, level: int = 6) -> None:
+        self._name = inner_name.encode("utf-8")
+        self._level = level
+        self._fast = _zlib_fast is not None
+        self._threads = max(1, int(threads))
+        self._pool = ThreadPoolExecutor(self._threads, thread_name_prefix="zip")
+        self._pending: deque[tuple[Future, bytes]] = deque()
+        self._max_pending = self._threads * 3
+        self._buf = bytearray()
+        self._previous = b""
+        self._crc = 0
+        self._usize = 0
+        self._csize = 0
+        self._closed = False
+        lt = time.localtime()
+        self._dos_date = ((max(lt.tm_year, 1980) - 1980) << 9) | (lt.tm_mon << 5) | lt.tm_mday
+        self._dos_time = (lt.tm_hour << 11) | (lt.tm_min << 5) | (lt.tm_sec // 2)
+        self._fp = open(path, "wb")
+        try:
+            # Encabezado local con tamaños en ZIP64; CRC y tamaños reales se completan al cerrar.
+            extra = struct.pack("<HHQQ", 1, 16, 0, 0)
+            self._fp.write(
+                struct.pack(
+                    "<IHHHHHIIIHH", 0x04034B50, 45, 0x800, 8, self._dos_time, self._dos_date,
+                    0, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra),
+                )
+                + self._name
+                + extra
+            )
+        except BaseException:
+            self._abort()
+            raise
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def writable(self) -> bool:
+        return True
+
+    def flush(self) -> None:
+        pass
+
+    def write(self, data: Any) -> int:
+        self._buf += data
+        while len(self._buf) >= _ZIP_BLOCK_BYTES:
+            self._submit(bytes(self._buf[:_ZIP_BLOCK_BYTES]))
+            del self._buf[:_ZIP_BLOCK_BYTES]
+        return len(data)
+
+    def _submit(self, block: bytes) -> None:
+        fut = self._pool.submit(_deflate_block, block, self._previous, self._level, self._fast)
+        self._pending.append((fut, block))
+        self._previous = block[-_DEFLATE_WINDOW:]
+        self._drain(self._max_pending)
+
+    def _drain(self, keep: int) -> None:
+        while len(self._pending) > keep:
+            fut, block = self._pending.popleft()
+            comp, crc = fut.result()
+            self._fp.write(comp)
+            self._csize += len(comp)
+            if crc is None:
+                self._crc = zlib.crc32(block, self._crc)
+            elif self._usize:
+                self._crc = _zlib_fast.crc32_combine(self._crc, crc, len(block))
+            else:
+                self._crc = crc
+            self._usize += len(block)
+
+    def _abort(self) -> None:
+        self._closed = True
+        for fut, _block in self._pending:
+            fut.cancel()
+        self._pending.clear()
+        self._pool.shutdown(wait=True)
+        if not self._fp.closed:
+            self._fp.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            if self._buf:
+                self._submit(bytes(self._buf))
+                self._buf = bytearray()
+            self._drain(0)
+            # Bloque final vacío con la marca de último bloque del flujo deflate.
+            self._fp.write(b"\x03\x00")
+            self._csize += 2
+            data_end = self._fp.tell()
+            self._fp.seek(14)
+            self._fp.write(struct.pack("<I", self._crc))
+            self._fp.seek(30 + len(self._name) + 4)
+            self._fp.write(struct.pack("<QQ", self._usize, self._csize))
+            self._fp.seek(data_end)
+            extra = struct.pack("<HHQQQ", 1, 24, self._usize, self._csize, 0)
+            central = (
+                struct.pack(
+                    "<IHHHHHHIIIHHHHHII", 0x02014B50, 45, 45, 0x800, 8, self._dos_time, self._dos_date,
+                    self._crc, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra), 0, 0, 0, 0, 0xFFFFFFFF,
+                )
+                + self._name
+                + extra
+            )
+            self._fp.write(central)
+            central_end = self._fp.tell()
+            self._fp.write(struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 1, 1, len(central), data_end))
+            self._fp.write(struct.pack("<IIQI", 0x07064B50, 0, central_end, 1))
+            self._fp.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(central), 0xFFFFFFFF, 0))
+        finally:
+            self._abort()
+
+
+class _CsvWriterBundle:
+    """Administra en streaming el CSVWriter de PyArrow junto a su stream comprimido o ZIP."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        inner_csv_name: str,
+        schema: pa.Schema,
+        csv_sep: str,
+        csv_compression: str,
+        csv_quoting: str,
+        zip_threads: int = 1,
+    ) -> None:
+        delim = normalize_csv_delimiter(csv_sep)
+        comp = csv_compression.lower()
+        quoting = csv_quoting.lower()
+        if quoting not in VALID_CSV_QUOTING:
+            raise ValueError(f"Estilo de comillas CSV inválido: {csv_quoting}")
+        opts = pacsv.WriteOptions(
+            include_header=True,
+            delimiter=delim,
+            quoting_style=quoting,
+        )
+        self._zf: Optional[zipfile.ZipFile] = None
+        self._stream: Any = None
+        try:
+            if comp == "none":
+                self._stream = pa.OSFile(str(tmp_path), "wb")
+            elif comp in ("gzip", "zstd"):
+                self._stream = pa.CompressedOutputStream(str(tmp_path), comp)
+            elif comp == "zip":
+                # ZIP64 admite CSV de más de 4 GB; los bloques se comprimen en `zip_threads` hilos.
+                self._stream = ParallelZipStream(tmp_path, inner_csv_name, threads=zip_threads)
+            else:
+                raise ValueError(f"Compresión CSV no soportada: {csv_compression}")
+            # Marca UTF-8 (BOM): sin ella, Excel abre el CSV con doble clic y muestra mal tildes y eñes.
+            self._stream.write(UTF8_BOM)
+            self._writer = pacsv.CSVWriter(self._stream, schema, write_options=opts)
+        except Exception:
+            self.close()
+            raise
+
+    def write_batch(self, batch: pa.RecordBatch) -> None:
+        self._writer.write_batch(batch)
+
+    def close(self) -> None:
+        if getattr(self, "_writer", None) is not None:
+            try:
+                self._writer.close()
+            finally:
+                self._writer = None
+        if self._stream is not None:
+            try:
+                self._stream.close()
+            finally:
+                self._stream = None
+        if self._zf is not None:
+            try:
+                self._zf.close()
+            finally:
+                self._zf = None
+
+
+def open_writer(
+    path: Path,
+    schema: pa.Schema,
+    output_format: str,
+    compression: str = "zstd",
+    inner_csv_name: str = "",
+    csv_sep: str = ";",
+    csv_compression: str = "none",
+    csv_quoting: str = "needed",
+    zip_threads: int = 1,
+) -> Any:
+    """Abre la salida. Lo que devuelve tiene `write_batch(lote)` y `close()`."""
+    if output_format == "parquet":
+        return pq.ParquetWriter(path, schema, compression=None if compression == "none" else compression)
+    return _CsvWriterBundle(
+        tmp_path=path,
+        inner_csv_name=inner_csv_name,
+        schema=schema,
+        csv_sep=csv_sep,
+        csv_compression=csv_compression,
+        csv_quoting=csv_quoting,
+        zip_threads=zip_threads,
+    )

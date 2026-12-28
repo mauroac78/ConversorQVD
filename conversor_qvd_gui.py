@@ -632,7 +632,8 @@ class HelpDialog(QDialog):
             consulta en GitHub si hay una versión nueva.
             Si la hay, muestra las novedades y pregunta antes de instalarla. Al aceptar, descarga la versión,
             comprueba que el archivo sea el publicado, cierra la aplicación, la actualiza con su guía y la
-            vuelve a abrir. Si algo falla, vuelve a la versión anterior. La aplicación no se conecta a
+            vuelve a abrir. Si algo falla, vuelve a la versión anterior. Además, conserva la versión anterior
+            en una carpeta al lado, terminada en <code>.anterior</code>. La aplicación no se conecta a
             internet salvo que aprietes ese botón.</p>
 
             <h3 style="color:#14211B; margin-bottom:4px;">Portabilidad</h3>
@@ -1191,6 +1192,7 @@ class BatchWorker(QThread):
                         skip_verify=self.options["skip_verify"],
                         skip_profile=self.options["skip_profile"],
                         verify_samples=self.options["verify_samples"],
+                        verify_full=self.options["verify_full"],
                         save_report=self.options["save_report"],
                         clean_html_auto=False,
                         clean_html_cols=clean_cols,
@@ -2248,11 +2250,21 @@ class MainWindow(QMainWindow):
         self.chk_skip_existing = QCheckBox("Omitir si la salida ya existe")
         self.chk_verify = QCheckBox("Verificar integridad contra QVD")
         self.chk_verify.setChecked(True)
+        self.chk_verify.setToolTip(
+            "Compara una muestra de hasta 1.000 filas de la salida con el QVD. Los archivos chicos se comparan enteros."
+        )
+        self.chk_verify_full = QCheckBox("Verificar todas las filas")
+        self.chk_verify_full.setToolTip(
+            "Relee la salida completa y compara todas las filas y todos los campos con el QVD.\n"
+            "Es la verificación más segura. En archivos grandes tarda más."
+        )
+        self.chk_verify.toggled.connect(self.chk_verify_full.setEnabled)
         self.chk_profile = QCheckBox("Perfilar tipos y nulos")
         self.chk_profile.setChecked(True)
         self.chk_save_report = QCheckBox("Guardar reporte JSON")
         row3.addWidget(self.chk_skip_existing)
         row3.addWidget(self.chk_verify)
+        row3.addWidget(self.chk_verify_full)
         row3.addWidget(self.chk_profile)
         row3.addWidget(self.chk_save_report)
         row3.addStretch(1)
@@ -2297,6 +2309,7 @@ class MainWindow(QMainWindow):
         ico = KpiIcon(icon)
         ico.setObjectName(f"kpi_icon_{icon}")
         t_lbl = QLabel(title)
+        t_lbl.setObjectName(f"kpi_titulo_{icon}")
         t_lbl.setProperty("class", "KpiTitle")
         v_lbl = QLabel(initial_val)
         v_lbl.setProperty("class", "KpiValue")
@@ -2360,6 +2373,7 @@ class MainWindow(QMainWindow):
         c1, self.kpi_rows, self.kpi_rows_sub = self._build_kpi_card("Filas totales", "filas")
         c2, self.kpi_size, self.kpi_size_sub = self._build_kpi_card("Tamaño salida", "tamano")
         c3, self.kpi_verify, self.kpi_verify_sub = self._build_kpi_card("Verificación", "verificacion")
+        self.lbl_verify_title = c3.findChild(QLabel, "kpi_titulo_verificacion")
         c4, self.kpi_time, self.kpi_time_sub = self._build_kpi_card("Tiempo", "tiempo")
         c5, self.kpi_clean, self.kpi_clean_sub = self._build_kpi_card("Campos _LIMPIO", "limpio")
         for card in (c1, c2, c3, c4, c5):
@@ -3903,10 +3917,12 @@ class MainWindow(QMainWindow):
             self.txt_out_dir,
             self.chk_skip_existing,
             self.chk_verify,
+            self.chk_verify_full,
             self.chk_profile,
             self.chk_save_report,
         ):
             w_ctrl.setEnabled(not busy)
+        self.chk_verify_full.setEnabled(not busy and self.chk_verify.isChecked())
         it = self._current_item()
         self.btn_calc_stats.setEnabled(not busy and it is not None)
         self._show_filter_status()
@@ -4076,6 +4092,7 @@ class MainWindow(QMainWindow):
             "inspect_only": inspect_only,
             "skip_existing": skip_existing,
             "skip_verify": not self.chk_verify.isChecked(),
+            "verify_full": self.chk_verify_full.isChecked(),
             "skip_profile": not self.chk_profile.isChecked(),
             "verify_samples": 1000,
             "save_report": self.chk_save_report.isChecked(),
@@ -4247,7 +4264,7 @@ class MainWindow(QMainWindow):
             label = STATUS_TEXT.get(status, STATUS_TEXT["ERROR"])[0]
             if status == "OK" and res.get("inspect_only"):
                 label = "Inspeccionado"
-            elif status == "OK" and res.get("clean_html_skipped"):
+            elif status == "OK" and (res.get("clean_html_skipped") or res.get("dual_text_columns")):
                 label = "Convertido con avisos"
             out_sz, qvd_sz = res.get("output_size_bytes"), int(res.get("qvd_size_bytes", 0))
             rows, ver = res.get("no_of_records"), res.get("verification")
@@ -4260,7 +4277,7 @@ class MainWindow(QMainWindow):
                 "—" if rows is None else cqvd.format_number(rows),
                 "—" if out_sz is None else cqvd._format_size(out_sz),
                 change,
-                cqvd.format_number(ver["mismatches"]) if ver else "—",
+                f"{cqvd.format_number(ver['mismatches'])} ({_level(ver)})" if ver else "—",
                 _format_hms(float(res.get("elapsed_seconds", 0.0))),
             ]
             for c, txt in enumerate(vals):
@@ -4272,7 +4289,7 @@ class MainWindow(QMainWindow):
                     cell.setFont(QFont("Segoe UI", 9, QFont.Bold))
                 elif c == 1 and status in ("ERROR", "PERMISSION_ERROR", "VERIFY_FAIL"):
                     cell.setForeground(QColor("#A32018"))
-                elif c == 1 and res.get("clean_html_skipped"):
+                elif c == 1 and label == "Convertido con avisos":
                     cell.setForeground(QColor("#8A4B00"))
                 self.tbl_batch.setItem(r, c, cell)
         self.tbl_batch.selectRow(max(0, self.cmb_result_file.currentIndex()))
@@ -4386,7 +4403,10 @@ class MainWindow(QMainWindow):
             key = "verify" if stage == "verifying" else "profile"
             self._close_write_steps(task)
             message = str(payload.get("message", ""))
-            task.start_step(key, detail=message.split(": ", 1)[1] if stage == "profiling" and ": " in message else "")
+            detail = message.split(": ", 1)[1] if stage == "profiling" and ": " in message else ""
+            if stage == "verifying" and payload.get("total_rows"):
+                detail = f"{cqvd.format_number(payload['rows_done'])} de {cqvd.format_number(payload['total_rows'])} filas"
+            task.start_step(key, detail=detail)
 
     @staticmethod
     def _close_write_steps(task: "registro.Task") -> None:
@@ -4438,7 +4458,7 @@ class MainWindow(QMainWindow):
                     step.detail = ""
             if ver:
                 n_diff = int(ver.get("mismatches", 0))
-                checked = f"{cqvd.format_number(ver.get('checked_rows', 0))} filas comparadas"
+                checked = f"{cqvd.format_number(ver.get('checked_rows', 0))} filas comparadas ({_level(ver)})"
                 failed = status == "VERIFY_FAIL"
                 task.end_step(
                     "verify",
@@ -4554,6 +4574,7 @@ class MainWindow(QMainWindow):
             self.kpi_size_sub.setToolTip("")
 
         ver = res.get("verification")
+        self.lbl_verify_title.setText("Verificación" + (f" ({_level(ver)})" if ver else ""))
         if ver:
             ok_v = ver.get("mismatches", 0) == 0
             n_diff = int(ver.get("mismatches", 0))
@@ -4564,7 +4585,12 @@ class MainWindow(QMainWindow):
             self.kpi_verify_sub.setText(
                 _plural("{n} diferencia(s) en ", n_diff) + _plural("{n} fila(s)", int(ver.get("checked_rows", 0)))
             )
-            self.kpi_verify_sub.setToolTip("Filas de la salida comparadas con los datos originales del QVD.")
+            self.kpi_verify_sub.setToolTip(
+                "Se comparó toda la salida con el QVD."
+                if _level(ver) == cqvd.VERIFY_ALL
+                else "Se comparó una muestra de filas con el QVD. Para comparar todas, tildá «Verificar todas las "
+                "filas» y volvé a convertir."
+            )
         elif res.get("inspect_only"):
             self.kpi_verify.setText("Inspección")
             self.kpi_verify.setStyleSheet("color: #52605A; font-size: 13pt; font-weight: 600;")
@@ -4889,10 +4915,22 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
     return 0
 
 
+def _level(ver: dict[str, Any]) -> str:
+    """Nivel de verificación, siempre a la vista: «muestra» o «todas las filas»."""
+    return str(ver.get("level") or cqvd.verification_level(ver))
+
+
 def _show_update_result(win: QWidget, result: dict) -> None:
     """Al volver a abrirse después de actualizar, cuenta cómo salió."""
     if result.get("status") == "ok":
-        QMessageBox.information(win, "Actualización", f"ConversorQVD se actualizó a la versión {cqvd.__version__}.")
+        backup = result.get("detail", "")
+        text = f"ConversorQVD se actualizó a la versión {cqvd.__version__}."
+        if backup:
+            text += (
+                f"\n\nLa versión anterior quedó en:\n{backup}\n\nSi algo no funciona, podés abrirla desde ahí. "
+                "Se reemplaza en la próxima actualización; si no la necesitás, podés borrar esa carpeta."
+            )
+        QMessageBox.information(win, "Actualización", text)
     else:
         QMessageBox.warning(
             win,

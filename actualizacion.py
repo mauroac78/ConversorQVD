@@ -204,9 +204,9 @@ try {
         & robocopy $backup $AppDir /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
         throw "No se pudieron copiar los archivos nuevos (robocopy $code). Se restauró la versión anterior."
     }
-    Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
-    Save-Result 'ok' ''
-    Write-Log 'Actualización terminada.'
+    # La copia no se borra: permite volver a la versión anterior. La reemplaza la próxima actualización.
+    Save-Result 'ok' $backup
+    Write-Log "Actualización terminada. La versión anterior quedó en $backup."
 } catch {
     Write-Log "Error: $($_.Exception.Message)"
     Save-Result 'error' $_.Exception.Message

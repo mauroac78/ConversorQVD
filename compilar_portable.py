@@ -18,8 +18,25 @@ import tempfile
 import venv
 from pathlib import Path
 
-PAQUETES = ["pyinstaller==6.22.3", "PyQt5==5.15.11", "pyarrow==26.0.1", "duckdb==2.0.1", "numpy==2.4.6", "zlib-ng==1.1.0"]
+BIBLIOTECAS = ["PyQt5==5.15.11", "pyarrow==26.0.1", "duckdb==2.0.1", "numpy==2.4.6", "zlib-ng==1.1.0"]
+PAQUETES = ["pyinstaller==6.22.3", *BIBLIOTECAS]
 RAIZ = Path(__file__).resolve().parent
+
+PESO_AVISO_MB, PESO_MAXIMO_MB = 300, 500
+
+# Lo que PyInstaller copia y la aplicación no usa. Cada patrón tiene que encontrar algo: si una biblioteca
+# cambia de estructura, la compilación se detiene en lugar de volver a engordar sin aviso.
+SOBRANTES = (
+    # PyArrow: servidores, nube y planes de otros motores.
+    "pyarrow/*flight*", "pyarrow/*substrait*", "pyarrow/arrow_s3.dll", "pyarrow/_s3fs*",
+    # PyArrow: archivos para programar y sus propias pruebas.
+    "pyarrow/include", "pyarrow/includes", "pyarrow/src", "pyarrow/tests",
+    "pyarrow/*.lib", "pyarrow/*.pxd", "pyarrow/*.pyx", "pyarrow/*.pxi",
+    # Qt: gráficos 3D, QML y traducciones. La interfaz usa solo Qt Widgets.
+    "PyQt5/Qt5/bin/opengl32sw.dll", "PyQt5/Qt5/bin/d3dcompiler_47.dll", "PyQt5/Qt5/bin/libGLESv2.dll",
+    "PyQt5/Qt5/bin/libEGL.dll", "PyQt5/Qt5/bin/Qt5Quick.dll", "PyQt5/Qt5/bin/Qt5Qml*.dll",
+    "PyQt5/Qt5/translations", "PyQt5/Qt5/plugins/platforms/qwebgl.dll",
+)
 
 INFO_VERSION = """VSVersionInfo(
   ffi=FixedFileInfo(filevers={t}, prodvers={t}, mask=0x3F, flags=0x0, OS=0x40004, fileType=0x1),
@@ -35,6 +52,31 @@ INFO_VERSION = """VSVersionInfo(
   ]
 )
 """
+
+
+def peso_mb(carpeta: Path) -> float:
+    return sum(p.stat().st_size for p in carpeta.rglob("*") if p.is_file()) / 1e6
+
+
+def aligerar(interno: Path, sobrantes: tuple[str, ...] = SOBRANTES) -> None:
+    """Quita de `_internal` lo que no se usa."""
+    for patron in sobrantes:
+        hallados = list(interno.glob(patron))
+        if not hallados:
+            raise SystemExit(f"No se encontró {patron} en el portable: revisá SOBRANTES en compilar_portable.py.")
+        for p in hallados:
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+
+
+def controlar_peso(carpeta: Path, aviso: float = PESO_AVISO_MB, maximo: float = PESO_MAXIMO_MB) -> float:
+    """Informa el peso; avisa si es alto y se detiene si supera el máximo."""
+    peso = peso_mb(carpeta)
+    print(f"Peso del portable: {peso:.0f} MB (máximo {maximo:.0f} MB).")
+    if peso > maximo:
+        raise SystemExit("El portable supera el peso máximo: no se entrega.")
+    if peso > aviso:
+        print(f"[AVISO] El portable supera los {aviso:.0f} MB: revisá qué biblioteca creció.")
+    return peso
 
 
 def main() -> int:
@@ -76,6 +118,8 @@ def main() -> int:
         print(f"Falta {guia.name} en {RAIZ}: el portable tiene que llevar la guía de uso.", file=sys.stderr)
         return 1
     shutil.copy2(guia, exe.parent / guia.name)
+    aligerar(exe.parent / "_internal")
+    controlar_peso(exe.parent)
     if args.prueba:
         subprocess.run([exe, "--smoke-test", args.prueba.resolve()], check=True, timeout=120)
         print("Prueba integrada: OK")

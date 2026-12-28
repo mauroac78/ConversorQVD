@@ -8,6 +8,7 @@ Corre sin mostrar ventanas. Para verlas: QT_QPA_PLATFORM=windows.
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import re
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 import traceback
+import zlib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -27,6 +29,8 @@ from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 import analisis  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
 import conversor_qvd_gui as gui  # noqa: E402
+
+os.environ["PYTHONIOENCODING"] = "utf-8"  # los programas que lanzan las pruebas escriben en UTF-8
 
 app = QApplication.instance() or QApplication(["test"])
 mensajes: list[tuple[str, str]] = []
@@ -807,6 +811,52 @@ def test_actualizacion_motor(tmp: Path, chico: Path, grande: Path) -> None:
         assert gui.GUIDE_NAME in str(exc), exc
 
 
+def test_actualizacion_conserva_anterior(tmp: Path, chico: Path, grande: Path) -> None:
+    """Corre el reemplazo real sobre carpetas de prueba: instala la nueva y deja la anterior al lado."""
+    act = gui.actualizacion
+    app_dir, anterior = tmp / "Mi programa", tmp / "Mi programa.anterior"
+    app_dir.mkdir()
+    (app_dir / "propio.txt").write_text("mío")
+    trabajo = tmp / "trabajo"
+    trabajo.mkdir()
+    previo = None
+    for version in ("8.0.0", "9.0.0"):
+        nueva = act.prepare_update(zip_portable(tmp, version), trabajo)
+        act.launch_updater(app_dir, nueva, version, 0x7FFFFFFC, trabajo, relaunch=False).wait(60)
+        r = json.loads(act.RESULT_FILE.read_text(encoding="utf-8-sig"))
+        assert r["status"] == "ok" and Path(r["detail"]) == anterior, r
+        assert (app_dir / "ConversorQVD.exe").read_text() == f"exe {version}"
+        if previo is None:
+            assert [p.name for p in anterior.iterdir()] == ["propio.txt"], "conserva también lo ajeno al programa"
+        else:
+            assert (anterior / "ConversorQVD.exe").read_text() == f"exe {previo}" and not (anterior / "propio.txt").exists()
+        previo = version
+    mensajes.clear()
+    gui._show_update_result(None, r)
+    assert str(anterior) in mensajes[-1][1], mensajes
+    # Si no se puede instalar, vuelve a la que estaba.
+    act.launch_updater(app_dir, tmp / "no existe", "10.0.0", 0x7FFFFFFC, trabajo, relaunch=False).wait(60)
+    r = json.loads(act.RESULT_FILE.read_text(encoding="utf-8-sig"))
+    assert r["status"] == "error" and (app_dir / "ConversorQVD.exe").read_text() == "exe 9.0.0", r
+
+
+def test_portable_liviano(tmp: Path, chico: Path, grande: Path) -> None:
+    import compilar_portable as cp
+
+    (tmp / "lib" / "sobra").mkdir(parents=True)
+    for n in ("sobra/a.h", "b.lib", "queda.dll"):
+        (tmp / "lib" / n).write_bytes(b"x" * 1_000_000)
+    cp.aligerar(tmp, ("lib/sobra", "lib/*.lib"))
+    assert [p.name for p in (tmp / "lib").iterdir()] == ["queda.dll"]
+    assert cp.controlar_peso(tmp, 2, 3) == 1.0
+    for fn in (lambda: cp.aligerar(tmp, ("lib/*.lib",)), lambda: cp.controlar_peso(tmp, 0.1, 0.5)):
+        try:
+            fn()
+        except SystemExit:
+            continue
+        raise AssertionError("tenía que detenerse")
+
+
 def test_actualizacion_ventana(tmp: Path, chico: Path, grande: Path) -> None:
     act = gui.actualizacion
     original_fetch, original_launch, original_quit = act.fetch_latest, act.launch_updater, gui.QApplication.quit
@@ -884,11 +934,11 @@ def test_zip_paralelo(tmp: Path, chico: Path, grande: Path) -> None:
 
     rnd = random.Random(5)
     datos = "".join(f"{i};{rnd.random()};texto ñandú {rnd.randint(0, 10**9)}\n" for i in range(140_000)).encode()
-    assert len(datos) > 3 * cqvd._ZIP_BLOCK_BYTES
-    rapido_original = cqvd._zlib_fast
+    assert len(datos) > 3 * cqvd.escritores._ZIP_BLOCK_BYTES
+    rapido_original = cqvd.escritores._zlib_fast
     try:
         for con_ng in ((True, False) if rapido_original is not None else (False,)):
-            cqvd._zlib_fast = rapido_original if con_ng else None
+            cqvd.escritores._zlib_fast = rapido_original if con_ng else None
             for hilos in (1, 4):
                 destino = tmp / f"p_{con_ng}_{hilos}.zip"
                 z = cqvd.ParallelZipStream(destino, "datos.csv", threads=hilos)
@@ -898,13 +948,13 @@ def test_zip_paralelo(tmp: Path, chico: Path, grande: Path) -> None:
                 nombres, leido = _csv_de_zip(destino)
                 assert nombres == ["datos.csv"] and leido == datos, (con_ng, hilos)
                 info = zipfile.ZipFile(destino).infolist()[0]
-                assert info.file_size == len(datos) and info.CRC == cqvd.zlib.crc32(datos)
+                assert info.file_size == len(datos) and info.CRC == zlib.crc32(datos)
         vacio = tmp / "vacio.zip"
         z = cqvd.ParallelZipStream(vacio, "nada.csv", threads=2)
         z.close()
         assert _csv_de_zip(vacio) == (["nada.csv"], b"")
     finally:
-        cqvd._zlib_fast = rapido_original
+        cqvd.escritores._zlib_fast = rapido_original
 
 
 def test_limpieza_en_procesos(tmp: Path, chico: Path, grande: Path) -> None:
@@ -1677,6 +1727,147 @@ def test_version_en_documentos(tmp: Path, chico: Path, grande: Path) -> None:
     assert f"**Versión {cqvd.__version__}**" in (raiz / "README.md").read_text(encoding="utf-8")
     cambios = re.findall(r"^## (\S+)", (raiz / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
     assert cambios[0] == cqvd.__version__, cambios[0]
+
+
+def raro(tmp: Path) -> Path:
+    """QVD con los valores que más fácil se rompen: nulos, vacíos, saltos de línea, comillas, NaN y duales."""
+    return crear_qvd(tmp / "raro.qvd", {
+        "N": ("UNKNOWN", [1, None, 3, 4]),
+        "T": ("UNKNOWN", ['a\n"b";c', "", "<b>ñ</b>&amp;", None]),
+        "F": ("REAL", [1.5, float("nan"), None, 1e300]),
+        "M": ("UNKNOWN", [5, "x", (6, "seis"), (1.5, "1,5")]),
+        "D": ("DATE", [45000, 45001, None, 45003]),
+        "H": ("TIMESTAMP", [45000.123456, 45001.5, None, 2.0]),
+        "V": ("UNKNOWN", [None] * 4),
+    })
+
+
+def test_lector_por_lotes(tmp: Path, chico: Path, grande: Path) -> None:
+    """El lector sirve solo, sin el conversor: elige campos y filas, y entrega lo mismo con cualquier lote."""
+    import subprocess
+
+    import duckdb
+    import numpy as np
+    from lector import QvdReader
+
+    codigo = "import sys, lector; print(sorted({'conversor_qvd', 'duckdb', 'PyQt5'} & set(sys.modules)))"
+    r = subprocess.run([sys.executable, "-B", "-c", codigo], cwd=Path(cqvd.__file__).parent, capture_output=True, text=True)
+    assert r.stdout.strip() == "[]", r.stdout + r.stderr
+
+    tabla = cqvd.pq.read_table(procesar(chico, tmp)["output_path"])
+    with QvdReader(chico) as q:
+        for lote in (1, 7, 500, 5000, None):
+            partes = list(q.batches(chunk_rows=lote))
+            assert lote is None or max(b.num_rows for b in partes) <= lote
+            assert cqvd.pa.Table.from_batches(partes).equals(tabla), lote
+        filas = np.array([5, 6, 1199])
+        assert cqvd.pa.Table.from_batches(list(q.batches(filas, 2))).equals(tabla.take(filas))
+        assert [b.num_rows for b in q.batches(filas[:0])] == [0]
+    with QvdReader(chico, ["VIGENTE", "COD_PRODUCTO"]) as q:
+        assert q.schema.names == ["COD_PRODUCTO", "VIGENTE"], "respeta el orden del archivo"
+        flujo = cqvd.pa.RecordBatchReader.from_batches(q.schema, q.batches(chunk_rows=100))
+        assert duckdb.sql("select count(*), min(COD_PRODUCTO) from flujo").fetchall()[0] == (
+            1200, cqvd.pc.min(tabla["COD_PRODUCTO"]).as_py())
+        q.drop(["VIGENTE"])
+        assert next(q.batches()).schema.names == ["COD_PRODUCTO"]
+
+    # Al terminar mal también suelta el archivo: en Windows, si quedara tomado, no se podría borrar.
+    def cortar(i, n, nombre):
+        if i == 2:
+            raise RuntimeError("cortado")
+
+    copia = tmp / "copia.qvd"
+    copia.write_bytes(chico.read_bytes())
+    for abrir, error in ((lambda: QvdReader(copia, on_field=cortar), RuntimeError), (lambda: QvdReader(copia, ["NO"]), KeyError)):
+        try:
+            abrir()
+        except error:
+            pass
+        else:
+            raise AssertionError("tenía que fallar")
+    with QvdReader(copia) as q:
+        a_medias = q.batches(chunk_rows=10)
+        next(a_medias)
+        a_medias.close()
+    copia.unlink()
+
+
+def test_verificacion_completa(tmp: Path, chico: Path, grande: Path) -> None:
+    """Compara toda la salida: ve lo que la muestra no alcanza, y no da falsas alarmas."""
+    formatos = (("parquet", "none"), ("csv", "none"), ("csv", "zip"), ("csv", "gzip"), ("csv", "zstd"))
+    vacio = crear_qvd(tmp / "vacio.qvd", {"A": ("UNKNOWN", []), "B": ("FIX", [])})
+    for fmt, comp in formatos:
+        for q, kw in ((raro(tmp), {"clean_html_cols": ["T"]}), (raro(tmp), {"export_cols": ["T"]}),
+                      (raro(tmp), {"export_cols": ["V"]}), (vacio, {}), (chico, {"clean_html_cols": ["DESCRIPCION"]})):
+            v = procesar(q, tmp, fmt, comp, verify_full=True, **kw)["verification"]
+            assert v["status"] == "OK" and v["level"] == "todas las filas", (fmt, comp, q.name, kw, v)
+
+    n = 20_000
+    q = crear_qvd(tmp / "largo.qvd", {"ID": ("FIX", list(range(n))), "TXT": ("UNKNOWN", [f"t{i % 50}" for i in range(n)])})
+    fila = next(i for i in range(9000, n) if i not in set(cqvd._sample_indices(n, 1000)))
+    original = cqvd.open_writer
+
+    def con_error(*a, **k):
+        escritor = original(*a, **k)
+
+        class Roto:
+            visto = 0
+
+            def write_batch(self, b):
+                i = fila - self.visto
+                if 0 <= i < b.num_rows:
+                    ids = b.column(0).to_pylist()
+                    ids[i] = -1
+                    b = cqvd.pa.RecordBatch.from_arrays([cqvd.pa.array(ids, b.schema[0].type), b.column(1)], schema=b.schema)
+                self.visto += b.num_rows
+                escritor.write_batch(b)
+
+            def close(self):
+                escritor.close()
+
+        return Roto()
+
+    cqvd.open_writer = con_error
+    try:
+        for fmt, comp in formatos[:3]:
+            r = procesar(q, tmp / "muestra", fmt, comp)
+            assert r["status"] == "OK" and r["verification"]["level"] == "muestra", (fmt, r["verification"])
+            r = procesar(q, tmp / "todo", fmt, comp, verify_full=True)
+            v = r["verification"]
+            assert r["status"] == "VERIFY_FAIL" and v["mismatches"] == 1 and v["checked_rows"] == n, (fmt, v)
+            assert v["details"][0].startswith(f"Fila {fila}, col 'ID': QVD={fila} vs "), v["details"]
+    finally:
+        cqvd.open_writer = original
+
+    # Filas de más, de menos y cortes de lote distintos.
+    t = cqvd.pa.table({"a": list(range(10))})
+    uno, otro = t.to_batches(max_chunksize=3), t.to_batches(max_chunksize=4)
+    assert cqvd.compare_all_rows(uno, otro, "X")["checked_rows"] == 10
+    for a, b in ((uno, otro[:-1]), (uno[:-1], otro)):
+        try:
+            cqvd.compare_all_rows(a, b, "X")
+        except AssertionError as exc:
+            assert "filas" in str(exc), exc
+        else:
+            raise RuntimeError("tenía que fallar")
+
+
+def test_nivel_de_verificacion_visible(tmp: Path, chico: Path, grande: Path) -> None:
+    q = crear_qvd(tmp / "l.qvd", {"ID": ("FIX", list(range(8000)))})
+    w = ventana(tmp / "out", q, chico)
+    assert not w.chk_verify_full.isChecked() and w.chk_verify_full.isEnabled()
+    for completa, nivel in ((False, "muestra"), (True, "todas las filas")):
+        w.chk_verify_full.setChecked(completa)
+        convertir(w)
+        w.cmb_result_file.setCurrentIndex(0)
+        assert nivel in w.lbl_verify_title.text(), w.lbl_verify_title.text()
+        assert w.tbl_batch.item(0, 5).text() == f"0 ({nivel})", w.tbl_batch.item(0, 5).text()
+        assert w.tbl_batch.item(1, 5).text() == "0 (todas las filas)", "un archivo chico se compara entero"
+        assert f"filas comparadas ({nivel})" in w.txt_log.toPlainText()
+    w.chk_verify.setChecked(False)
+    assert not w.chk_verify_full.isEnabled()
+    convertir(w)
+    assert w.lbl_verify_title.text() == "Verificación" and w.kpi_verify.text() == "Sin verificar"
 
 
 def main() -> int:

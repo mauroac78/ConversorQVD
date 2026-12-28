@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 0.7.1** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 0.8.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -18,7 +18,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 
 ## Características principales
 
-- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), marcar columnas `<COL>_LIMPIO` por archivo, alternar salida Parquet o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú `? Ayuda`). El botón **Actualizar**, junto a **Ayuda**, consulta los releases de GitHub y, si la persona acepta, descarga la versión nueva, comprueba su SHA-256 y reemplaza la carpeta del programa, con copia de seguridad.
+- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), marcar columnas `<COL>_LIMPIO` por archivo, alternar salida Parquet o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú `? Ayuda`). El botón **Actualizar**, junto a **Ayuda**, consulta los releases de GitHub y, si la persona acepta, descarga la versión nueva, comprueba su SHA-256 y reemplaza la carpeta del programa. La versión anterior queda al lado, en una carpeta terminada en `.anterior`, hasta la próxima actualización.
 - **Salida dual Parquet o CSV en streaming:**
   - **Parquet (`--format parquet`):** compresión `zstd`, `snappy`, `gzip` o sin compresión, respetando `int32`, `float64`, `date32`, `timestamp[us]` y `string`.
   - **CSV (`--format csv`):** permite elegir delimitador (`;`, `,`, `TAB`, `|` o personalizado), encierra texto entre comillas dobles RFC-4180 para que los saltos de línea o separadores dentro de un texto **no rompan filas ni columnas**, agrega la marca UTF-8 (BOM) para que Excel muestre bien tildes y eñes al abrirlo con doble clic, y soporta compresión directa a `.zip` (compatible con archivos > 4 GB vía Zip64), `.csv.gz` o `.csv.zst`.
@@ -28,7 +28,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Exportar solo una parte:** elegí campos y filtrá filas con condiciones sobre fechas, números y textos, combinadas con Y, O, NO y paréntesis (`--columns`, `--exclude-columns`, `--filter`, `--filter-combine`). La salida termina en `_filtrado`.
 - **Estadísticas y vista previa sin convertir:** distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada campo, con exportación a CSV o HTML, y las primeras 100 filas. También estima el tamaño de la salida y avisa si puede no entrar en el disco.
 - **Registro de ejecución:** pasos, tiempos, avisos y errores de cada tarea, con avance en vivo; se puede copiar o guardar.
-- **Verificación automática contra QVD y resumen de campos:** valida encabezados, filas y valores contra los bytes crudos del QVD, y muestra la tabla completa de columnas, nulos y recomendaciones.
+- **Verificación automática contra QVD y resumen de campos:** valida encabezados y una muestra de filas contra los bytes crudos del QVD, o todas las filas y campos con `--verify-full` (en la ventana, **Verificar todas las filas**). El resultado siempre indica qué nivel se usó. También muestra la tabla completa de columnas, nulos y recomendaciones.
 
 ---
 
@@ -113,6 +113,7 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 | `--skip-existing` | Omitir si la salida ya existe. | Desactivado |
 | `--inspect-only` | Solo inspecciona sin escribir salida. | Desactivado |
 | `--skip-verify` | Omitir verificación QVD vs archivo de salida. | Desactivado |
+| `--verify-full` | Comparar todas las filas y campos de la salida, en lugar de una muestra. | Desactivado |
 | `--skip-profile` | Omitir resumen/perfilado de campos. | Desactivado |
 | `--version` | Muestra la versión. | |
 | `--save-report` | Guardar `<nombre>.report.json` junto a cada salida. | Desactivado |
@@ -152,7 +153,7 @@ Desde la carpeta `ConversorQVD`, con CPython 3.11 de 64 bits (no Anaconda, para 
 py -3.11 compilar_portable.py --prueba C:\ruta\EJEMPLO.qvd
 ```
 
-El resultado queda en `%TEMP%\cqvd_build\dist\ConversorQVD`. Para publicarlo, cerrá ConversorQVD y reemplazá con él el contenido de `Portable\ConversorQVD`.
+El resultado queda en `%TEMP%\cqvd_build\dist\ConversorQVD`. El script quita los componentes que la aplicación no usa, informa el peso, avisa desde 300 MB y se detiene si supera los 500 MB. Para publicarlo, cerrá ConversorQVD y reemplazá con él el contenido de `Portable\ConversorQVD`.
 
 Para cambiar el número de versión, editá `__version__` en `conversor_qvd.py` antes de compilar, y actualizá `CHANGELOG.md` y este archivo.
 

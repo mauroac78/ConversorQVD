@@ -219,7 +219,8 @@ CUERPO = f"""
       "minuto y medio), pero podés seguir eligiendo opciones mientras tanto.",
       "<b>Omitir si la salida ya existe:</b> si ya hay un archivo convertido con el mismo nombre, lo deja como "
       "está y no lo vuelve a generar.",
-      "<b>Verificar integridad contra QVD:</b> compara el resultado con el original. Dejala siempre tildada.",
+      "<b>Verificar integridad contra QVD:</b> compara el resultado con el original. Dejala siempre tildada. "
+      "Normalmente revisa una muestra de filas; con <b>Verificar todas las filas</b> compara el archivo entero, y tarda más.",
       "<b>Salida estimada</b> y espacio libre en el disco. Es una aproximación, con una diferencia de alrededor del "
       "25 %. Si el resultado puede no entrar, la aplicación pregunta antes de convertir.",
   )}
@@ -309,7 +310,7 @@ CUERPO = f"""
   {leyenda(
       "<b>Tamaño salida:</b> cuánto ocupa el archivo nuevo y cuánto se redujo respecto del original.",
       "<b>Verificación:</b> <i>Correcta</i> significa que la copia coincide con el original. Debajo dice cuántas "
-      "filas se compararon.",
+      "filas se compararon, y el título, si fue una <b>muestra</b> o <b>todas las filas</b>.",
       "<b>Campos _LIMPIO:</b> cuántas columnas de texto se limpiaron de HTML.",
       "<b>Filtro:</b> escribí parte de un nombre o de un tipo para encontrar columnas rápido.",
       "<b>Tipo salida:</b> cómo quedó guardada cada columna en el archivo nuevo.",
@@ -418,13 +419,14 @@ CUERPO = f"""
   solo se conecta a internet cuando lo apretás.</p>
   {img("12_actualizar", "Pregunta antes de instalar una versión nueva.", "520px")}
   <ul>
-    <li><b>Actualizar ahora:</b> descarga la versión nueva (unos 90 MB), comprueba que sea la publicada, cierra la
+    <li><b>Actualizar ahora:</b> descarga la versión nueva (unos 70 MB), comprueba que sea la publicada, cierra la
     aplicación, la actualiza con su guía y la vuelve a abrir. Al volver, te avisa cómo salió.</li>
     <li><b>Ver en GitHub:</b> abre la página de la versión, con todas las novedades.</li>
     <li><b>Ahora no:</b> no cambia nada.</li>
   </ul>
   <p>Antes de reemplazar los archivos, la aplicación guarda una copia. Si algo falla, vuelve a la versión anterior.
-  Tus opciones (carpeta de salida, formato, separador) se conservan.</p>
+  Si todo sale bien, la conserva en una carpeta al lado, terminada en <i>.anterior</i>: podés abrirla desde ahí o
+  borrarla si no la necesitás. Tus opciones (carpeta de salida, formato, separador) se conservan.</p>
   <div class="nota">Si la carpeta del programa no se puede modificar (por ejemplo, en una unidad compartida de solo
   lectura), la aplicación ofrece abrir la página de descarga. Copiá la carpeta a Documentos para que pueda
   actualizarse sola.</div>
@@ -449,6 +451,14 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">0.8.0</span><time>28 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Verificar todas las filas:</b> una casilla nueva compara el archivo entero con el original, y no solo
+        una muestra. En archivos grandes tarda más.</li>
+        <li>Los resultados dicen siempre si se comparó una muestra o todas las filas.</li>
+        <li>Al actualizar, la versión anterior queda guardada en una carpeta al lado, por si necesitás volver.</li>
+        <li>La aplicación ocupa menos espacio y se descarga más rápido.</li>
+      </ul></article>
     <article><header><span class="ver">0.7.1</span><time>28 de diciembre de 2026</time></header>
       <ul>
         <li><b>Más seguro:</b> si el resultado no coincide con el original, se guarda aparte y no reemplaza al
@@ -661,13 +671,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet o CSV, paso a paso.</p>
-  <span class="version">Versión 0.7.1</span>
+  <span class="version">Versión 0.8.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 0.7.1 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 0.8.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

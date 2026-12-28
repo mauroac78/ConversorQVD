@@ -31,13 +31,12 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 
 import argparse
 import csv
 import datetime
 import errno
-import gc
 import gzip
 import html
 import io
@@ -50,15 +49,12 @@ import struct
 import sys
 import threading
 import time
-import xml.etree.ElementTree as ET
 import zipfile
-import zlib
-from collections import deque
-from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 import duckdb
 import numpy as np
@@ -67,24 +63,20 @@ import pyarrow.compute as pc
 import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
-try:
-    # zlib-ng comprime deflate unas 2,5 veces más rápido que zlib, con el mismo formato y casi el mismo tamaño.
-    from zlib_ng import zlib_ng as _zlib_fast
-except Exception:  # noqa: BLE001 - sin zlib-ng se usa el zlib estándar, más lento pero igual de correcto
-    _zlib_fast = None
-
-# QlikView mide fechas/horas como días transcurridos desde 1899-12-30 (época OLE/Excel).
-# Arrow/Parquet usan la época Unix (1970-01-01): la diferencia exacta es 25.569 días.
-QLIK_EPOCH_DATE = datetime.date(1899, 12, 30)
-QLIK_EPOCH_DT = datetime.datetime(1899, 12, 30)
-QLIK_EPOCH_OFFSET_DAYS = (datetime.date(1970, 1, 1) - QLIK_EPOCH_DATE).days  # 25569
-US_PER_DAY = 86_400_000_000
+import escritores
+from escritores import (  # noqa: F401 - también se usan desde afuera como conversor_qvd.X
+    UTF8_BOM, VALID_CSV_QUOTING, ParallelZipStream, normalize_csv_delimiter, open_writer,
+)
+from lector import (  # noqa: F401 - también se usan desde afuera como conversor_qvd.X
+    QLIK_EPOCH_DATE, QLIK_EPOCH_DT, QLIK_EPOCH_OFFSET_DAYS, US_PER_DAY, PreparedColumn, QvdCorruptError,
+    QvdFieldHeader, QvdHeader, QvdReader, _decode_utf8, _format_tag_counts, _materialize_str_slice, _serial_days_to_date,
+    _serial_days_to_datetime, choose_chunk_rows, materialize_column_chunk, parse_qvd_header, prepare_symbol_column,
+    release_prepared_columns, unpack_field_indices,
+)
 
 VALID_FORMATS = ("parquet", "csv")
 VALID_COMPRESSIONS = ("zstd", "snappy", "gzip", "none")
 VALID_CSV_COMPRESSIONS = ("none", "zip", "gzip", "zstd")
-VALID_CSV_QUOTING = ("needed", "all_valid")
-UTF8_BOM = b"\xef\xbb\xbf"
 
 
 # ============================================================================
@@ -136,10 +128,6 @@ class SelectionError(ValueError):
     """Campos o filtro de filas mal elegidos. El mensaje ya está escrito para la persona."""
 
 
-class QvdCorruptError(ValueError):
-    """El QVD está dañado o incompleto."""
-
-
 def describe_error(exc: BaseException) -> str:
     """Explica un error en palabras del usuario; el detalle técnico queda en el registro."""
     if isinstance(exc, (QvdCorruptError, IndexError, struct.error)):
@@ -165,65 +153,8 @@ def describe_error(exc: BaseException) -> str:
 
 
 # ============================================================================
-# 1. Modelos de datos (metadatos QVD, columnas preparadas e informe)
+# 1. Informe por columna (la lectura del QVD está en lector.py)
 # ============================================================================
-
-
-@dataclass
-class QvdFieldHeader:
-    """Metadatos XML de una columna dentro de <QvdFieldHeader>."""
-
-    name: str
-    bit_offset: int          # Desplazamiento en bits dentro de cada registro de fila
-    bit_width: int           # Cantidad de bits usados para el índice de símbolo (0 = constante)
-    bias: int                # Desplazamiento sumado al índice leído (< 0 tras sumar => NULL)
-    number_format_type: str  # Formato declarado por Qlik: FIX, REAL, DATE, TIMESTAMP, UNKNOWN...
-    n_dec: int               # Decimales declarados en NumberFormat
-    no_of_symbols: int       # Cantidad total de símbolos únicos en la tabla de la columna
-    offset: int              # Offset relativo al inicio de la sección de símbolos
-    length: int              # Largo en bytes de la tabla de símbolos de esta columna
-    tags: list[str]          # Etiquetas opcionales Qlik ($integer, $numeric, etc.)
-
-
-@dataclass
-class QvdHeader:
-    """Metadatos generales del archivo QVD extraídos de <QvdTableHeader>."""
-
-    path: Path
-    file_size: int
-    table_name: str
-    compression: str              # Vacío si no está comprimido
-    record_byte_size: int         # Largo fijo en bytes de cada fila en la tabla de bits
-    no_of_records: int            # Cantidad total de filas
-    record_offset: int            # Offset absoluto donde comienza la tabla de registros
-    symbol_base_offset: int       # Offset absoluto donde comienzan las tablas de símbolos
-    fields: list[QvdFieldHeader]
-
-
-@dataclass
-class PreparedColumn:
-    """Representación en memoria / mmap de una columna lista para materializar en Parquet."""
-
-    header: QvdFieldHeader
-    arrow_type: pa.DataType
-    # Estrategia de lectura elegida según los símbolos reales:
-    # 'empty' | 'int32' | 'float64' | 'large_binary_str' | 'fallback_list'
-    storage_kind: str
-    sym_tag_counts: dict[int, int]
-    is_dual: bool = False
-    is_mixed: bool = False
-    loses_number: bool = False  # se exporta el texto de un dual y con él no se recupera el número
-    xml_mismatch: Optional[str] = None
-    warnings: list[str] = field(default_factory=list)
-    avg_bytes_per_symbol: float = 0.0
-    # Buffers internos según storage_kind (deben liberarse explícitamente antes de cerrar mmap)
-    numeric_values: Optional[np.ndarray] = None
-    str_offsets: Optional[np.ndarray] = None
-    str_tags: Optional[np.ndarray] = None
-    str_mv: Optional[memoryview] = None
-    str_pa_buf: Optional[pa.Buffer] = None
-    str_array: Optional[pa.LargeBinaryArray] = None
-    fallback_values: Optional[list[Any]] = None
 
 
 @dataclass
@@ -241,763 +172,7 @@ class ColumnProfile:
 
 
 # ============================================================================
-# 2. Lectura de cabecera XML y utilidades de conversión de valores
-# ============================================================================
-
-
-def _xml_text(parent: ET.Element, tag: str, default: str = "") -> str:
-    """Devuelve el texto recortado de un subelemento XML o un valor por defecto."""
-    node = parent.find(tag)
-    if node is None or node.text is None:
-        return default
-    return node.text.strip()
-
-
-def parse_qvd_header(path: Path) -> QvdHeader:
-    """Lee la cabecera XML terminada en byte NUL (\x00) del archivo QVD.
-
-    Args:
-        path: Ruta al archivo .qvd de origen.
-
-    Returns:
-        Instancia QvdHeader con los offsets absolutos de símbolos/registros y los campos.
-    """
-    file_size = path.stat().st_size
-    hdr_bytes = bytearray()
-    with path.open("rb") as fp:
-        # Leemos en bloques de 64 KiB hasta hallar el \x00 que separa el XML de los símbolos.
-        while True:
-            chunk = fp.read(65536)
-            if not chunk:
-                raise QvdCorruptError(f"No se encontró terminador NUL de cabecera XML en {path}")
-            nul_idx = chunk.find(b"\x00")
-            if nul_idx != -1:
-                hdr_bytes.extend(chunk[:nul_idx])
-                break
-            hdr_bytes.extend(chunk)
-            if len(hdr_bytes) > 64 * 1024 * 1024:
-                raise QvdCorruptError(f"Cabecera XML inesperadamente grande (>64 MiB) en {path}")
-
-    # Inmediatamente después del \x00 comienzan las tablas de símbolos (offset base 0 en XML).
-    symbol_base_offset = len(hdr_bytes) + 1
-    try:
-        root = ET.fromstring(hdr_bytes.decode("utf-8", errors="replace"))
-    except ET.ParseError as exc:
-        raise QvdCorruptError(f"Cabecera XML inválida en {path}: {exc}") from exc
-
-    # Si <Compression> trae algún método, abortamos de forma explícita para no leer basura.
-    compression = _xml_text(root, "Compression", "")
-    if compression:
-        raise NotImplementedError(
-            f"El QVD {path.name} usa compresión '{compression}', no soportada por este lector."
-        )
-
-    record_byte_size = int(_xml_text(root, "RecordByteSize", "0"))
-    no_of_records = int(_xml_text(root, "NoOfRecords", "0"))
-    rel_record_offset = int(_xml_text(root, "Offset", "0"))
-    table_name = _xml_text(root, "TableName", path.stem)
-
-    fields: list[QvdFieldHeader] = []
-    for fh in root.findall(".//QvdFieldHeader"):
-        nf = fh.find("NumberFormat")
-        nf_type = _xml_text(nf, "Type", "UNKNOWN") if nf is not None else "UNKNOWN"
-        n_dec_raw = _xml_text(nf, "nDec", "0") if nf is not None else "0"
-        n_dec = int(n_dec_raw) if n_dec_raw.lstrip("-").isdigit() else 0
-        tags = [t.text.strip() for t in fh.findall(".//Tags/String") if t.text and t.text.strip()]
-        fields.append(
-            QvdFieldHeader(
-                name=_xml_text(fh, "FieldName"),
-                bit_offset=int(_xml_text(fh, "BitOffset", "0")),
-                bit_width=int(_xml_text(fh, "BitWidth", "0")),
-                bias=int(_xml_text(fh, "Bias", "0")),
-                number_format_type=nf_type.upper(),
-                n_dec=n_dec,
-                no_of_symbols=int(_xml_text(fh, "NoOfSymbols", "0")),
-                offset=int(_xml_text(fh, "Offset", "0")),
-                length=int(_xml_text(fh, "Length", "0")),
-                tags=tags,
-            )
-        )
-
-    # Un archivo a medio copiar conserva la cabecera: comparamos lo que declara con su tamaño real.
-    symbols_end = max((symbol_base_offset + f.offset + f.length for f in fields), default=0)
-    records_end = symbol_base_offset + rel_record_offset + no_of_records * record_byte_size
-    expected_size = max(symbols_end, records_end)
-    if file_size < expected_size:
-        raise QvdCorruptError(
-            f"{path.name} está incompleto: mide {file_size} bytes y la cabecera declara al menos {expected_size}."
-        )
-
-    return QvdHeader(
-        path=path,
-        file_size=file_size,
-        table_name=table_name,
-        compression=compression,
-        record_byte_size=record_byte_size,
-        no_of_records=no_of_records,
-        record_offset=symbol_base_offset + rel_record_offset,
-        symbol_base_offset=symbol_base_offset,
-        fields=fields,
-    )
-
-
-def _format_tag_counts(tag_counts: dict[int, int]) -> str:
-    """Formatea un diccionario {tag_id: cantidad} en texto legible para los informes."""
-    names = {1: "int32", 2: "float64", 4: "str", 5: "dual_int", 6: "dual_flt"}
-    if not tag_counts:
-        return "vacío"
-    parts = [f"{names.get(k, f'tag{k}')}:{v}" for k, v in sorted(tag_counts.items())]
-    return ", ".join(parts)
-
-
-def _decode_utf8(raw: bytes) -> tuple[str, bool]:
-    """Decodifica bytes UTF-8; si hay secuencias inválidas reemplaza y marca had_error=True."""
-    try:
-        return raw.decode("utf-8"), False
-    except UnicodeDecodeError:
-        return raw.decode("utf-8", errors="replace"), True
-
-
-def _serial_days_to_date(val: float) -> Optional[datetime.date]:
-    """Convierte días seriales desde la época Qlik (1899-12-30) a datetime.date."""
-    if not np.isfinite(val):
-        return None
-    return QLIK_EPOCH_DATE + datetime.timedelta(days=int(round(val)))
-
-
-def _serial_days_to_datetime(val: float) -> Optional[datetime.datetime]:
-    """Convierte días seriales Qlik (enteros o con fracción) a datetime redondeado a µs."""
-    if not np.isfinite(val):
-        return None
-    # Redondear a microsegundos evita errores de ±1 µs por representación binaria IEEE-754.
-    us = int(round((float(val) - QLIK_EPOCH_OFFSET_DAYS) * US_PER_DAY))
-    return datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=us)
-
-
-def _format_num_for_str(val: int | float) -> str:
-    """Formatea un número para promoverlo sin pérdida a string en columnas heterogéneas."""
-    if isinstance(val, int):
-        return str(val)
-    if not np.isfinite(val):
-        return ""
-    if val == int(val) and abs(val) < 1e15:
-        return str(int(val))
-    return repr(val)
-
-
-# ============================================================================
-# 3. Inspección e indexación de tablas de símbolos (fast paths + fallback)
-# ============================================================================
-
-
-def _try_uniform_int32(
-    mm: mmap.mmap, sym_start: int, sym_len: int, nsym: int
-) -> Optional[np.ndarray]:
-    """Intenta leer en bloque una tabla compuesta 100% por símbolos int32 (tag 1, 5 bytes c/u).
-
-    Returns:
-        Array NumPy <i4 contiguo si todos los símbolos son tag 1, o None en caso contrario.
-    """
-    if nsym <= 0 or sym_len != 5 * nsym:
-        return None
-    view = np.frombuffer(mm, dtype=np.uint8, count=sym_len, offset=sym_start).reshape(nsym, 5)
-    is_all_int32 = bool(np.all(view[:, 0] == 1))
-    if not is_all_int32:
-        del view
-        return None
-    # Copiar la porción numérica contigua libera la vista sobre mmap de inmediato.
-    vals = np.ascontiguousarray(view[:, 1:5]).view("<i4").ravel().copy()
-    del view
-    return vals
-
-
-def _try_uniform_float64(
-    mm: mmap.mmap, sym_start: int, sym_len: int, nsym: int
-) -> Optional[np.ndarray]:
-    """Intenta leer en bloque una tabla compuesta 100% por símbolos float64 (tag 2, 9 bytes c/u).
-
-    Returns:
-        Array NumPy <f8 contiguo si todos los símbolos son tag 2, o None en caso contrario.
-    """
-    if nsym <= 0 or sym_len != 9 * nsym:
-        return None
-    view = np.frombuffer(mm, dtype=np.uint8, count=sym_len, offset=sym_start).reshape(nsym, 9)
-    is_all_f64 = bool(np.all(view[:, 0] == 2))
-    if not is_all_f64:
-        del view
-        return None
-    vals = np.ascontiguousarray(view[:, 1:9]).view("<f8").ravel().copy()
-    del view
-    return vals
-
-
-def _try_mixed_numeric(
-    mm: mmap.mmap, sym_start: int, sym_len: int, nsym: int
-) -> Optional[tuple[np.ndarray, dict[int, int]]]:
-    """Lee corridas de símbolos int32 (1) y float64 (2) en bloque sin objetos Python.
-
-    Es clave en columnas TIMESTAMP grandes (como FECHA_INGRESO) que combinan float64
-    para fechas con hora e int32 para fechas exactas a las 00:00:00.
-    """
-    # Ecuación de longitud: sym_len = 5*n1 + 9*n2 = 5*nsym + 4*n2 => (sym_len - 5*nsym) debe ser múltiplo de 4.
-    if (
-        nsym <= 0
-        or sym_len < 5 * nsym
-        or sym_len > 9 * nsym
-        or (sym_len - 5 * nsym) % 4 != 0
-        or mm[sym_start] not in (1, 2)
-    ):
-        return None
-
-    vals = np.empty(nsym, dtype=np.float64)
-    raw_u8 = np.frombuffer(mm, dtype=np.uint8, count=sym_len, offset=sym_start)
-    pos = 0
-    sym_i = 0
-    n1 = 0
-    n2 = 0
-    try:
-        while sym_i < nsym and pos < sym_len:
-            tag = int(raw_u8[pos])
-            if tag == 2:
-                # Procesamos corridas contiguas de hasta 4096 símbolos tag=2 vectorizadamente.
-                max_run = min(4096, nsym - sym_i, (sym_len - pos) // 9)
-                if max_run <= 0:
-                    return None
-                blk = raw_u8[pos : pos + max_run * 9].reshape(max_run, 9)
-                tags = blk[:, 0]
-                k = max_run if bool(np.all(tags == 2)) else int(np.argmax(tags != 2))
-                f_vals = np.ascontiguousarray(blk[:k, 1:9]).view("<f8").ravel()
-                vals[sym_i : sym_i + k] = f_vals
-                del blk
-                pos += k * 9
-                sym_i += k
-                n2 += k
-            elif tag == 1:
-                # Procesamos corridas contiguas de hasta 4096 símbolos tag=1 y promovemos a float64.
-                max_run = min(4096, nsym - sym_i, (sym_len - pos) // 5)
-                if max_run <= 0:
-                    return None
-                blk = raw_u8[pos : pos + max_run * 5].reshape(max_run, 5)
-                tags = blk[:, 0]
-                k = max_run if bool(np.all(tags == 1)) else int(np.argmax(tags != 1))
-                i_vals = np.ascontiguousarray(blk[:k, 1:5]).view("<i4").ravel()
-                vals[sym_i : sym_i + k] = i_vals.astype(np.float64)
-                del blk
-                pos += k * 5
-                sym_i += k
-                n1 += k
-            else:
-                return None
-    finally:
-        # Liberar la vista antes de devolver/abortar evita retener punteros sobre mmap.
-        del raw_u8
-
-    if sym_i != nsym or pos != sym_len:
-        return None
-
-    tag_counts: dict[int, int] = {}
-    if n1:
-        tag_counts[1] = n1
-    if n2:
-        tag_counts[2] = n2
-    return vals, tag_counts
-
-
-def _try_str_or_dual(
-    mm: mmap.mmap, sym_start: int, sym_len: int, nsym: int
-) -> Optional[
-    tuple[np.ndarray, Optional[np.ndarray], dict[int, int], memoryview, pa.Buffer, pa.LargeBinaryArray]
-]:
-    """Indexa tablas de strings (4) o mezcla con duales (5, 6) de forma zero-copy sobre mmap.
-
-    Evita decodificar millones de strings en objetos Python (fundamental en tablas de varios GB
-    como DETALLE o URL_NOVEDAD): solo construye el índice de offsets y expone el buffer mmap
-    como un pa.LargeBinaryArray para recortarlo por lotes al escribir Parquet.
-    """
-    if nsym <= 0 or sym_len < 2 * nsym or mm[sym_start] not in (4, 5, 6):
-        return None
-    if mm[sym_start + sym_len - 1] != 0:
-        return None
-
-    # Paso A: encontrar todos los bytes NUL (\x00) en bloques de 64 MiB con NumPy en C.
-    nul_parts: list[np.ndarray] = []
-    pos = 0
-    block_size = 64 * 1024 * 1024
-    while pos < sym_len:
-        end = min(pos + block_size, sym_len)
-        blk = np.frombuffer(mm, dtype=np.uint8, count=end - pos, offset=sym_start + pos)
-        hits = np.flatnonzero(blk == 0)
-        if hits.size:
-            nul_parts.append(hits.astype(np.int64) + pos)
-        del blk
-        pos = end
-
-    if not nul_parts:
-        return None
-
-    nul_positions = nul_parts[0] if len(nul_parts) == 1 else np.concatenate(nul_parts)
-    n_nuls = int(nul_positions.size)
-    if n_nuls < nsym or int(nul_positions[-1]) != sym_len - 1:
-        return None
-
-    raw_u8 = np.frombuffer(mm, dtype=np.uint8, count=sym_len, offset=sym_start)
-    str_tags: Optional[np.ndarray] = None
-    tag_counts: dict[int, int] = {}
-    offsets: Optional[np.ndarray] = None
-
-    try:
-        # Paso B (atajo uniforme tag=4): si hay exactamente nsym ceros y cada símbolo arranca en 4,
-        # no hace falta guardar str_tags por símbolo ni recorrer corridas.
-        if n_nuls == nsym and raw_u8[0] == 4:
-            all_tag4 = True
-            if nsym > 1:
-                next_starts = nul_positions[:-1] + 1
-                step = 2_000_000
-                for s in range(0, next_starts.size, step):
-                    if not bool(np.all(raw_u8[next_starts[s : s + step]] == 4)):
-                        all_tag4 = False
-                        break
-            if all_tag4:
-                offsets = np.empty(nsym + 1, dtype=np.int64)
-                offsets[0] = 0
-                offsets[1:] = nul_positions + 1
-                tag_counts = {4: nsym}
-
-        # Paso C (corridas mixtas {4, 5, 6}): indexa offsets y guarda el tag de cada símbolo.
-        if offsets is None:
-            offsets = np.empty(nsym + 1, dtype=np.int64)
-            offsets[0] = 0
-            str_tags = np.empty(nsym, dtype=np.uint8)
-            sym_i = 0
-            pos = 0
-            nul_cursor = 0
-
-            while sym_i < nsym and pos < sym_len:
-                tag = int(raw_u8[pos])
-                if tag == 4:
-                    # En tag=4 copiamos de golpe toda la racha consecutiva de strings puros.
-                    block = min(4096, nsym - sym_i, n_nuls - nul_cursor)
-                    if block <= 0:
-                        return None
-                    check_len = min(block - 1, n_nuls - 1 - nul_cursor)
-                    if check_len <= 0:
-                        k = 1
-                    else:
-                        next_tags = raw_u8[nul_positions[nul_cursor : nul_cursor + check_len] + 1]
-                        is_t4 = next_tags == 4
-                        m = check_len if bool(np.all(is_t4)) else int(np.argmax(~is_t4))
-                        k = 1 + m
-                    str_tags[sym_i : sym_i + k] = 4
-                    offsets[sym_i + 1 : sym_i + 1 + k] = (
-                        nul_positions[nul_cursor : nul_cursor + k] + 1
-                    )
-                    pos = int(offsets[sym_i + k])
-                    nul_cursor += k
-                    sym_i += k
-                elif tag == 5:
-                    # dual_int: [tag(1)] + [int32(4)] + [texto + \x00].
-                    # Saltamos cualquier byte \x00 interno del int32 buscando >= pos + 5.
-                    str_start = pos + 5
-                    if str_start >= sym_len:
-                        return None
-                    while nul_cursor < n_nuls and int(nul_positions[nul_cursor]) < str_start:
-                        nul_cursor += 1
-                    if nul_cursor >= n_nuls:
-                        return None
-                    end_pos = int(nul_positions[nul_cursor]) + 1
-                    str_tags[sym_i] = 5
-                    offsets[sym_i + 1] = end_pos
-                    pos = end_pos
-                    nul_cursor += 1
-                    sym_i += 1
-                elif tag == 6:
-                    # dual_flt: [tag(1)] + [float64(8)] + [texto + \x00].
-                    # Saltamos los posibles bytes \x00 dentro del IEEE float64 buscando >= pos + 9.
-                    str_start = pos + 9
-                    if str_start >= sym_len:
-                        return None
-                    while nul_cursor < n_nuls and int(nul_positions[nul_cursor]) < str_start:
-                        nul_cursor += 1
-                    if nul_cursor >= n_nuls:
-                        return None
-                    end_pos = int(nul_positions[nul_cursor]) + 1
-                    str_tags[sym_i] = 6
-                    offsets[sym_i + 1] = end_pos
-                    pos = end_pos
-                    nul_cursor += 1
-                    sym_i += 1
-                else:
-                    return None
-
-            if sym_i != nsym or pos != sym_len:
-                return None
-
-            counts = np.bincount(str_tags, minlength=7)
-            for t_id in (4, 5, 6):
-                if counts[t_id]:
-                    tag_counts[t_id] = int(counts[t_id])
-    finally:
-        del raw_u8
-
-    # Construimos LargeBinaryArray directamente sobre el slice de mmap (sin copiar datos de texto).
-    mv = memoryview(mm)[sym_start : sym_start + sym_len]
-    pa_buf = pa.py_buffer(mv)
-    offsets_buf = pa.py_buffer(offsets)
-    str_arr = pa.LargeBinaryArray.from_buffers(
-        pa.large_binary(), nsym, [None, offsets_buf, pa_buf]
-    )
-    return offsets, str_tags, tag_counts, mv, pa_buf, str_arr
-
-
-def _text_is_number(text: str, number: float) -> bool:
-    """True si el texto de un dual, leído como número, da el mismo valor ('007' y 7, pero no '1,5' y 1.5)."""
-    try:
-        return float(text) == float(number)
-    except ValueError:
-        return False
-
-
-def _dual_loses_number(
-    mv: memoryview, offsets: np.ndarray, str_tags: Optional[np.ndarray], max_samples: int = 1000
-) -> bool:
-    """Revisa una muestra repartida de los duales: ¿alguno tiene un texto del que no se recupera su número?
-
-    Si la mayoría de los valores es solo texto, el campo es de texto: Qlik guarda como dual cualquier texto que
-    parezca un número o una fecha, y perder ese número no importa.
-    """
-    if str_tags is None:
-        return False
-    duals = np.flatnonzero(str_tags != 4)
-    if duals.size * 2 < str_tags.size:
-        return False
-    for i in duals[:: max(1, duals.size // max_samples)]:
-        start, end = int(offsets[i]), int(offsets[i + 1]) - 1
-        fmt, size = ("<i", 5) if str_tags[i] == 5 else ("<d", 9)
-        number = struct.unpack_from(fmt, mv, start + 1)[0]
-        if not _text_is_number(_decode_utf8(bytes(mv[start + size : end]))[0], number):
-            return True
-    return False
-
-
-def _parse_mixed_symbols(
-    mm: mmap.mmap, sym_start: int, sym_len: int, nsym: int, field_name: str
-) -> tuple[list[Any], dict[int, int]]:
-    """Parser secuencial de respaldo para tablas heterogéneas (ej. números + texto) o duales de fecha."""
-    buf = memoryview(mm)[sym_start : sym_start + sym_len]
-    pos = 0
-    tag_counts: dict[int, int] = {}
-    items: list[tuple[int, Any]] = []
-    bad_utf8 = False
-    try:
-        for _ in range(nsym):
-            if pos >= sym_len:
-                raise ValueError(
-                    f"Tabla de símbolos truncada en campo '{field_name}' ({len(items)}/{nsym})"
-                )
-            tag = buf[pos]
-            pos += 1
-            tag_counts[tag] = tag_counts.get(tag, 0) + 1
-            if tag == 1:
-                val = struct.unpack_from("<i", buf, pos)[0]
-                pos += 4
-                items.append((1, val))
-            elif tag == 2:
-                val = struct.unpack_from("<d", buf, pos)[0]
-                pos += 8
-                items.append((2, val))
-            elif tag == 4:
-                end = mm.find(b"\x00", sym_start + pos, sym_start + sym_len)
-                if end == -1:
-                    raise ValueError(f"String sin terminador NUL en campo '{field_name}'")
-                rel_end = end - sym_start
-                s, had_err = _decode_utf8(bytes(buf[pos:rel_end]))
-                bad_utf8 = bad_utf8 or had_err
-                pos = rel_end + 1
-                items.append((4, s))
-            elif tag == 5:
-                vi = struct.unpack_from("<i", buf, pos)[0]
-                pos += 4
-                end = mm.find(b"\x00", sym_start + pos, sym_start + sym_len)
-                if end == -1:
-                    raise ValueError(f"Dual int sin terminador NUL en campo '{field_name}'")
-                rel_end = end - sym_start
-                s, had_err = _decode_utf8(bytes(buf[pos:rel_end]))
-                bad_utf8 = bad_utf8 or had_err
-                pos = rel_end + 1
-                items.append((5, (vi, s)))
-            elif tag == 6:
-                vf = struct.unpack_from("<d", buf, pos)[0]
-                pos += 8
-                end = mm.find(b"\x00", sym_start + pos, sym_start + sym_len)
-                if end == -1:
-                    raise ValueError(f"Dual float sin terminador NUL en campo '{field_name}'")
-                rel_end = end - sym_start
-                s, had_err = _decode_utf8(bytes(buf[pos:rel_end]))
-                bad_utf8 = bad_utf8 or had_err
-                pos = rel_end + 1
-                items.append((6, (vf, s)))
-            else:
-                raise ValueError(f"Tag QVD desconocido ({tag}) en campo '{field_name}'")
-    finally:
-        buf.release()
-    return items, tag_counts
-
-
-def prepare_symbol_column(mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader) -> PreparedColumn:
-    """Inspecciona los símbolos binarios reales de un campo y elige la estrategia óptima.
-
-    Orden de resolución:
-    1. Sin símbolos (`nsym == 0`) -> columna vacía tipada según NumberFormat.
-    2. `_try_uniform_int32` -> `int32` (o `date32`/`timestamp[us]` si el formato es fecha/hora).
-    3. `_try_uniform_float64` -> `float64` (o `date32`/`timestamp[us]`).
-    4. `_try_mixed_numeric` -> mezcla `{1, 2}` en `float64` / `date32` / `timestamp[us]`.
-    5. `_try_str_or_dual` -> mezcla `{4, 5, 6}` zero-copy sobre `mmap` (se omite en DATE/TIMESTAMP
-       para que los duales de fecha sigan conservando su parte numérica en el fallback).
-    6. `_parse_mixed_symbols` -> respaldo general cuando se mezclan números puros con texto.
-    """
-    sym_start = header.symbol_base_offset + fh.offset
-    sym_len = fh.length
-    nsym = fh.no_of_symbols
-    avg_b = (sym_len / nsym) if nsym > 0 else 0.0
-    nf = fh.number_format_type
-
-    if nsym == 0:
-        if nf == "DATE":
-            at = pa.date32()
-        elif nf == "TIMESTAMP":
-            at = pa.timestamp("us")
-        elif nf == "FIX" and fh.n_dec == 0:
-            at = pa.int32()
-        elif nf in ("FIX", "REAL", "MONEY", "TIME", "INTERVAL"):
-            at = pa.float64()
-        else:
-            at = pa.string()
-        return PreparedColumn(
-            header=fh,
-            arrow_type=at,
-            storage_kind="empty",
-            sym_tag_counts={},
-            avg_bytes_per_symbol=0.0,
-        )
-
-    # Fast path 1: int32 uniforme
-    int_vals = _try_uniform_int32(mm, sym_start, sym_len, nsym)
-    if int_vals is not None:
-        if nf == "DATE":
-            at = pa.date32()
-        elif nf == "TIMESTAMP":
-            at = pa.timestamp("us")
-        else:
-            at = pa.int32()
-        return PreparedColumn(
-            header=fh,
-            arrow_type=at,
-            storage_kind="int32",
-            sym_tag_counts={1: nsym},
-            avg_bytes_per_symbol=avg_b,
-            numeric_values=int_vals,
-        )
-
-    # Fast path 2: float64 uniforme
-    flt_vals = _try_uniform_float64(mm, sym_start, sym_len, nsym)
-    if flt_vals is not None:
-        if nf == "TIMESTAMP":
-            at = pa.timestamp("us")
-        elif nf == "DATE":
-            finite = flt_vals[np.isfinite(flt_vals)]
-            if finite.size == 0 or bool(np.all(finite == np.trunc(finite))):
-                at = pa.date32()
-            else:
-                at = pa.timestamp("us")
-        else:
-            at = pa.float64()
-        return PreparedColumn(
-            header=fh,
-            arrow_type=at,
-            storage_kind="float64",
-            sym_tag_counts={2: nsym},
-            avg_bytes_per_symbol=avg_b,
-            numeric_values=flt_vals,
-        )
-
-    # Fast path 2b: numéricos mixtos {1, 2} (ej. TIMESTAMP con int32 + float64)
-    mixed_num = _try_mixed_numeric(mm, sym_start, sym_len, nsym)
-    if mixed_num is not None:
-        m_vals, m_tags = mixed_num
-        if nf == "TIMESTAMP":
-            at = pa.timestamp("us")
-        elif nf == "DATE":
-            finite = m_vals[np.isfinite(m_vals)]
-            if finite.size == 0 or bool(np.all(finite == np.trunc(finite))):
-                at = pa.date32()
-            else:
-                at = pa.timestamp("us")
-        else:
-            at = pa.float64()
-        return PreparedColumn(
-            header=fh,
-            arrow_type=at,
-            storage_kind="float64",
-            sym_tag_counts=m_tags,
-            avg_bytes_per_symbol=avg_b,
-            numeric_values=m_vals,
-        )
-
-    # Fast path 3: string uniforme o mezcla string/dual {4, 5, 6} (zero-copy)
-    if nf not in ("DATE", "TIMESTAMP"):
-        str_res = _try_str_or_dual(mm, sym_start, sym_len, nsym)
-        if str_res is not None:
-            offsets, str_tags, tag_counts, mv, pa_buf, str_arr = str_res
-            tags_set = set(tag_counts.keys())
-            is_dual = bool(tags_set & {5, 6})
-            is_mixed = len(tags_set) > 1
-            mismatch = None
-            if nf not in ("UNKNOWN", "ASCII", ""):
-                if is_mixed:
-                    mismatch = f"XML declara {nf}(nDec={fh.n_dec}) pero hay símbolos mixtos ({_format_tag_counts(tag_counts)})"
-                else:
-                    mismatch = f"XML declara {nf}(nDec={fh.n_dec}) pero los símbolos son 100% str"
-            warnings: list[str] = []
-            if is_mixed:
-                warnings.append(
-                    f"Columna con símbolos heterogéneos ({_format_tag_counts(tag_counts)}); promovida a string."
-                )
-            return PreparedColumn(
-                header=fh,
-                arrow_type=pa.string(),
-                storage_kind="large_binary_str",
-                sym_tag_counts=tag_counts,
-                is_dual=is_dual,
-                is_mixed=is_mixed,
-                loses_number=_dual_loses_number(mv, offsets, str_tags),
-                xml_mismatch=mismatch,
-                warnings=warnings,
-                avg_bytes_per_symbol=avg_b,
-                str_offsets=offsets,
-                str_tags=str_tags,
-                str_mv=mv,
-                str_pa_buf=pa_buf,
-                str_array=str_arr,
-            )
-
-    # Fallback general: tipos mixtos o duales de fecha
-    raw_items, tag_counts = _parse_mixed_symbols(mm, sym_start, sym_len, nsym, fh.name)
-    tags_set = set(tag_counts.keys())
-    warnings = []
-    mismatch = None
-
-    if tags_set <= {1, 2}:
-        if nf == "TIMESTAMP":
-            vals = [_serial_days_to_datetime(float(v)) for _, v in raw_items]
-            at = pa.timestamp("us")
-        elif nf == "DATE":
-            all_int = all(t == 1 or (np.isfinite(v) and v == int(v)) for t, v in raw_items)
-            if all_int:
-                vals = [_serial_days_to_date(float(v)) for _, v in raw_items]
-                at = pa.date32()
-            else:
-                vals = [_serial_days_to_datetime(float(v)) for _, v in raw_items]
-                at = pa.timestamp("us")
-        elif tags_set == {1}:
-            vals = [int(v) for _, v in raw_items]
-            at = pa.int32()
-        else:
-            vals = [float(v) for _, v in raw_items]
-            at = pa.float64()
-        return PreparedColumn(
-            header=fh,
-            arrow_type=at,
-            storage_kind="fallback_list",
-            sym_tag_counts=tag_counts,
-            avg_bytes_per_symbol=avg_b,
-            fallback_values=vals,
-        )
-
-    if tags_set <= {5, 6}:
-        # Duales: si el formato es fecha/hora usamos la parte numérica; si no, preservamos el texto.
-        if nf == "TIMESTAMP":
-            vals = [_serial_days_to_datetime(float(v[0])) for _, v in raw_items]
-            at = pa.timestamp("us")
-        elif nf == "DATE":
-            all_int = all(
-                t == 5 or (np.isfinite(v[0]) and v[0] == int(v[0])) for t, v in raw_items
-            )
-            if all_int:
-                vals = [_serial_days_to_date(float(v[0])) for _, v in raw_items]
-                at = pa.date32()
-            else:
-                vals = [_serial_days_to_datetime(float(v[0])) for _, v in raw_items]
-                at = pa.timestamp("us")
-        else:
-            vals = [v[1] for _, v in raw_items]
-            at = pa.string()
-        return PreparedColumn(
-            header=fh,
-            arrow_type=at,
-            storage_kind="fallback_list",
-            sym_tag_counts=tag_counts,
-            is_dual=True,
-            loses_number=pa.types.is_string(at) and not all(_text_is_number(v[1], v[0]) for _, v in raw_items),
-            avg_bytes_per_symbol=avg_b,
-            fallback_values=vals,
-        )
-
-    # Mezcla heterogénea (ej. int32/float64/dual + str): promover a string sin pérdida de valores
-    is_mixed = len(tags_set) > 1
-    if nf not in ("UNKNOWN", "ASCII", ""):
-        mismatch = f"XML declara {nf}(nDec={fh.n_dec}) pero hay símbolos mixtos ({_format_tag_counts(tag_counts)})"
-    if is_mixed:
-        warnings.append(
-            f"Columna con símbolos heterogéneos ({_format_tag_counts(tag_counts)}); promovida a string."
-        )
-    vals = []
-    for t, v in raw_items:
-        if t == 4:
-            vals.append(v)
-        elif t in (5, 6):
-            vals.append(v[1])
-        else:
-            vals.append(_format_num_for_str(v))
-    return PreparedColumn(
-        header=fh,
-        arrow_type=pa.string(),
-        storage_kind="fallback_list",
-        sym_tag_counts=tag_counts,
-        is_dual=bool(tags_set & {5, 6}),
-        is_mixed=is_mixed,
-        loses_number=tag_counts.get(4, 0) * 2 <= len(raw_items)
-        and any(t in (5, 6) and not _text_is_number(v[1], v[0]) for t, v in raw_items),
-        xml_mismatch=mismatch,
-        warnings=warnings,
-        avg_bytes_per_symbol=avg_b,
-        fallback_values=vals,
-    )
-
-
-def release_prepared_columns(cols: list[PreparedColumn]) -> None:
-    """Libera buffers/memoryviews sobre mmap antes de cerrarlo.
-
-    En Windows, `mmap.close()` lanza BufferError si aún existe algún buffer de PyArrow
-    o memoryview exportado apuntando al mapeo; por eso limpiamos referencias y forzamos GC.
-    """
-    for c in cols:
-        c.str_array = None
-        c.str_pa_buf = None
-        if c.str_mv is not None:
-            try:
-                c.str_mv.release()
-            except Exception:
-                pass
-            c.str_mv = None
-        c.str_offsets = None
-        c.str_tags = None
-        c.numeric_values = None
-        c.fallback_values = None
-    gc.collect()
-
-
-# ============================================================================
-# 3b. Limpieza opcional de HTML (<COL>_LIMPIO) y autodetección de columnas
+# 2. Limpieza opcional de HTML (<COL>_LIMPIO) y autodetección de columnas
 # ============================================================================
 
 _RE_HTML_STYLE_SCRIPT = re.compile(
@@ -1373,172 +548,8 @@ def resolve_clean_html_columns(
 
 
 # ============================================================================
-# 4. Desempaquetado de registros por bits y escritura streaming a Parquet
+# 3. Separador CSV y ruta de salida (la escritura está en escritores.py)
 # ============================================================================
-
-
-def unpack_field_indices(
-    rec_view: np.ndarray, fh: QvdFieldHeader
-) -> np.ndarray:
-    """Desempaqueta de forma vectorizada los índices de símbolos (int64, <0 => NULL).
-
-    Cada fila mide `RecordByteSize` bytes (little-endian). Para una columna leemos los
-    bytes cubiertos por `[bit_offset, bit_offset + bit_width)` en `uint64`, desplazamos
-    `bit_offset % 8` a la derecha, aplicamos máscara `(1 << bit_width) - 1` y sumamos `Bias`.
-    """
-    n_rows = rec_view.shape[0]
-    if fh.bit_width == 0:
-        # Columna constante (1 solo símbolo o todo NULL según Bias).
-        return np.full(n_rows, fh.bias, dtype=np.int64)
-
-    byte_start = fh.bit_offset // 8
-    bit_shift = fh.bit_offset % 8
-    num_bytes = (bit_shift + fh.bit_width + 7) // 8
-
-    if num_bytes <= 8:
-        # Reconstruimos el entero little-endian combinando byte a byte en uint64 vectorizado.
-        val = rec_view[:, byte_start].astype(np.uint64)
-        for k in range(1, num_bytes):
-            val |= rec_view[:, byte_start + k].astype(np.uint64) << np.uint64(8 * k)
-        if bit_shift:
-            val >>= np.uint64(bit_shift)
-        mask_u = (1 << fh.bit_width) - 1
-        val &= np.uint64(mask_u)
-        return val.astype(np.int64) + fh.bias
-
-    # Fallback improbable (>64 bits combinados)
-    out = np.empty(n_rows, dtype=np.int64)
-    mask_int = (1 << fh.bit_width) - 1
-    for i in range(n_rows):
-        raw_int = int.from_bytes(rec_view[i, byte_start : byte_start + num_bytes].tobytes(), "little")
-        out[i] = ((raw_int >> bit_shift) & mask_int) + fh.bias
-    return out
-
-
-def _materialize_str_slice(
-    str_array: pa.LargeBinaryArray,
-    pa_idx: pa.Array,
-    warn_state: list[bool],
-    chunk_tags: Optional[np.ndarray] = None,
-) -> pa.Array:
-    """Extrae strings desde LargeBinaryArray (tags 4/5/6 + texto + NUL) a pa.string()."""
-    # `pc.take` arma solo las referencias del lote actual sin copiar la tabla entera de símbolos.
-    taken = pc.take(str_array, pa_idx)
-    # Por defecto recortamos byte 0 (tag 4) y el último byte (\x00).
-    sliced = pc.binary_slice(taken, 1, -1)
-    if chunk_tags is not None:
-        # En duales (5 y 6) la parte de texto empieza tras el prefijo numérico (5 o 9 bytes).
-        if bool(np.any(chunk_tags == 5)):
-            sliced = pc.if_else(
-                pa.array(chunk_tags == 5), pc.binary_slice(taken, 5, -1), sliced
-            )
-        if bool(np.any(chunk_tags == 6)):
-            sliced = pc.if_else(
-                pa.array(chunk_tags == 6), pc.binary_slice(taken, 9, -1), sliced
-            )
-    try:
-        return sliced.cast(pa.string())
-    except pa.ArrowInvalid:
-        # Solo si existiera algún byte UTF-8 inválido en los datos reales
-        warn_state[0] = True
-        decoded = [
-            None if v is None else v.decode("utf-8", errors="replace")
-            for v in sliced.to_pylist()
-        ]
-        return pa.array(decoded, type=pa.string())
-
-
-def materialize_column_chunk(col: PreparedColumn, idx: np.ndarray) -> pa.Array:
-    """Materializa un pa.Array tipado a partir de los índices desempaquetados de un lote."""
-    n_rows = idx.shape[0]
-    if col.storage_kind == "empty":
-        return pa.nulls(n_rows, type=col.arrow_type)
-
-    # En QVD, cualquier índice < 0 tras sumar Bias significa NULL.
-    neg_mask = idx < 0
-    has_nulls = bool(np.any(neg_mask))
-    # Reemplazamos índices negativos por 0 antes de indexar y pasamos `mask` a PyArrow.
-    safe_idx = np.where(neg_mask, 0, idx) if has_nulls else idx
-
-    if safe_idx.size > 0:
-        max_idx = int(safe_idx.max())
-        if max_idx >= col.header.no_of_symbols:
-            raise QvdCorruptError(
-                f"Índice fuera de rango en '{col.header.name}': {max_idx} >= {col.header.no_of_symbols}"
-            )
-
-    if col.storage_kind == "int32":
-        vals = col.numeric_values[safe_idx]
-        if pa.types.is_date32(col.arrow_type):
-            d_vals = vals.astype(np.int32) - np.int32(QLIK_EPOCH_OFFSET_DAYS)
-            return pa.array(d_vals, mask=neg_mask if has_nulls else None, type=pa.date32())
-        if pa.types.is_timestamp(col.arrow_type):
-            us_vals = (vals.astype(np.int64) - QLIK_EPOCH_OFFSET_DAYS) * US_PER_DAY
-            return pa.array(us_vals, mask=neg_mask if has_nulls else None, type=pa.timestamp("us"))
-        return pa.array(vals, mask=neg_mask if has_nulls else None, type=pa.int32())
-
-    if col.storage_kind == "float64":
-        vals = col.numeric_values[safe_idx]
-        if pa.types.is_timestamp(col.arrow_type):
-            finite_mask = np.isfinite(vals)
-            full_null_mask = neg_mask | (~finite_mask)
-            safe_vals = np.where(finite_mask, vals, float(QLIK_EPOCH_OFFSET_DAYS))
-            us_vals = np.round((safe_vals - float(QLIK_EPOCH_OFFSET_DAYS)) * float(US_PER_DAY)).astype(
-                np.int64
-            )
-            has_any_null = bool(np.any(full_null_mask))
-            return pa.array(
-                us_vals, mask=full_null_mask if has_any_null else None, type=pa.timestamp("us")
-            )
-        if pa.types.is_date32(col.arrow_type):
-            finite_mask = np.isfinite(vals)
-            full_null_mask = neg_mask | (~finite_mask)
-            safe_vals = np.where(finite_mask, vals, float(QLIK_EPOCH_OFFSET_DAYS))
-            d_vals = np.round(safe_vals).astype(np.int32) - np.int32(QLIK_EPOCH_OFFSET_DAYS)
-            has_any_null = bool(np.any(full_null_mask))
-            return pa.array(
-                d_vals, mask=full_null_mask if has_any_null else None, type=pa.date32()
-            )
-        return pa.array(vals, mask=neg_mask if has_nulls else None, type=pa.float64())
-
-    if col.storage_kind == "large_binary_str":
-        pa_idx = pa.array(safe_idx, mask=neg_mask if has_nulls else None, type=pa.int64())
-        chunk_tags = None
-        if col.str_tags is not None:
-            chunk_tags = col.str_tags[safe_idx]
-            if has_nulls:
-                chunk_tags = np.where(neg_mask, np.uint8(0), chunk_tags)
-        warn_state = [False]
-        arr = _materialize_str_slice(col.str_array, pa_idx, warn_state, chunk_tags=chunk_tags)
-        if warn_state[0] and "UTF-8 inválido normalizado con reemplazo" not in col.warnings:
-            col.warnings.append("UTF-8 inválido normalizado con reemplazo")
-        return arr
-
-    # fallback_list
-    fb = col.fallback_values
-    assert fb is not None
-    if has_nulls:
-        out = [None if bool(neg_mask[i]) else fb[int(safe_idx[i])] for i in range(n_rows)]
-    else:
-        out = [fb[int(i)] for i in safe_idx]
-    return pa.array(out, type=col.arrow_type)
-
-
-def normalize_csv_delimiter(sep: str) -> str:
-    """Normaliza el separador CSV y rechaza los que generarían un archivo ilegible o ambiguo."""
-    if sep in ("\\t", "\t", "tab", "TAB"):
-        return "\t"
-    if len(sep) != 1:
-        raise ValueError("Escribí un solo carácter como separador (por ejemplo # o ~).")
-    if not sep.isascii() or not sep.isprintable():
-        raise ValueError("El separador no puede ser una letra con tilde, ñ ni un símbolo especial.")
-    if sep == " " or sep.isalnum():
-        raise ValueError("El separador no puede ser una letra, un número ni un espacio.")
-    if sep in "\"'":
-        raise ValueError("El separador no puede ser una comilla: se usa para encerrar textos.")
-    if sep in ".+-:":
-        raise ValueError(f"El separador no puede ser '{sep}': aparece en números y fechas.")
-    return sep
 
 
 # Separadores que se pueden sugerir, en orden de preferencia. Todos pasan `normalize_csv_delimiter`.
@@ -1719,285 +730,120 @@ def resolve_output_path(
     raise ValueError(f"Formato de salida no soportado: {output_format}")
 
 
-_ZIP_BLOCK_BYTES = 1 << 20
-_DEFLATE_WINDOW = 32768
+# ============================================================================
+# 4. Verificación de integridad valor-a-valor (QVD vs Parquet)
+# ============================================================================
 
 
-def _deflate_block(data: bytes, previous: bytes, level: int, use_fast: bool) -> tuple[bytes, Optional[int]]:
-    """Comprime un bloque como deflate crudo. `previous` (los últimos 32 KB del bloque anterior) se usa
-    como diccionario para que la compresión sea casi igual a la de un único flujo."""
-    mod: Any = _zlib_fast if use_fast else zlib
-    if previous:
-        z = mod.compressobj(level, mod.DEFLATED, -15, zdict=previous)
-    else:
-        z = mod.compressobj(level, mod.DEFLATED, -15)
-    # Z_SYNC_FLUSH cierra el bloque en un límite de byte: los bloques se pueden concatenar.
-    comp = z.compress(data) + z.flush(mod.Z_SYNC_FLUSH)
-    return comp, (_zlib_fast.crc32(data) if use_fast else None)
+VERIFY_SAMPLE, VERIFY_ALL, VERIFY_NONE = "muestra", "todas las filas", "sin verificar"
 
 
-class ParallelZipStream:
-    """Escribe un ZIP (ZIP64) con un único archivo, comprimiendo bloques de 1 MiB en varios hilos.
-
-    Es la técnica de pigz: cada bloque se comprime por separado y se concatenan en orden. El resultado es
-    un deflate estándar que abren Windows, Excel, 7-Zip y Python. Con 1 hilo funciona igual, sin paralelismo.
-    Se usa como archivo de salida: write(), flush() y close().
-    """
-
-    def __init__(self, path: Path, inner_name: str, threads: int = 1, level: int = 6) -> None:
-        self._name = inner_name.encode("utf-8")
-        self._level = level
-        self._fast = _zlib_fast is not None
-        self._threads = max(1, int(threads))
-        self._pool = ThreadPoolExecutor(self._threads, thread_name_prefix="zip")
-        self._pending: deque[tuple[Future, bytes]] = deque()
-        self._max_pending = self._threads * 3
-        self._buf = bytearray()
-        self._previous = b""
-        self._crc = 0
-        self._usize = 0
-        self._csize = 0
-        self._closed = False
-        lt = time.localtime()
-        self._dos_date = ((max(lt.tm_year, 1980) - 1980) << 9) | (lt.tm_mon << 5) | lt.tm_mday
-        self._dos_time = (lt.tm_hour << 11) | (lt.tm_min << 5) | (lt.tm_sec // 2)
-        self._fp = open(path, "wb")
-        try:
-            # Encabezado local con tamaños en ZIP64; CRC y tamaños reales se completan al cerrar.
-            extra = struct.pack("<HHQQ", 1, 16, 0, 0)
-            self._fp.write(
-                struct.pack(
-                    "<IHHHHHIIIHH", 0x04034B50, 45, 0x800, 8, self._dos_time, self._dos_date,
-                    0, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra),
-                )
-                + self._name
-                + extra
-            )
-        except BaseException:
-            self._abort()
-            raise
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
-
-    def writable(self) -> bool:
-        return True
-
-    def flush(self) -> None:
-        pass
-
-    def write(self, data: Any) -> int:
-        self._buf += data
-        while len(self._buf) >= _ZIP_BLOCK_BYTES:
-            self._submit(bytes(self._buf[:_ZIP_BLOCK_BYTES]))
-            del self._buf[:_ZIP_BLOCK_BYTES]
-        return len(data)
-
-    def _submit(self, block: bytes) -> None:
-        fut = self._pool.submit(_deflate_block, block, self._previous, self._level, self._fast)
-        self._pending.append((fut, block))
-        self._previous = block[-_DEFLATE_WINDOW:]
-        self._drain(self._max_pending)
-
-    def _drain(self, keep: int) -> None:
-        while len(self._pending) > keep:
-            fut, block = self._pending.popleft()
-            comp, crc = fut.result()
-            self._fp.write(comp)
-            self._csize += len(comp)
-            if crc is None:
-                self._crc = zlib.crc32(block, self._crc)
-            elif self._usize:
-                self._crc = _zlib_fast.crc32_combine(self._crc, crc, len(block))
-            else:
-                self._crc = crc
-            self._usize += len(block)
-
-    def _abort(self) -> None:
-        self._closed = True
-        for fut, _block in self._pending:
-            fut.cancel()
-        self._pending.clear()
-        self._pool.shutdown(wait=True)
-        if not self._fp.closed:
-            self._fp.close()
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        try:
-            if self._buf:
-                self._submit(bytes(self._buf))
-                self._buf = bytearray()
-            self._drain(0)
-            # Bloque final vacío con la marca de último bloque del flujo deflate.
-            self._fp.write(b"\x03\x00")
-            self._csize += 2
-            data_end = self._fp.tell()
-            self._fp.seek(14)
-            self._fp.write(struct.pack("<I", self._crc))
-            self._fp.seek(30 + len(self._name) + 4)
-            self._fp.write(struct.pack("<QQ", self._usize, self._csize))
-            self._fp.seek(data_end)
-            extra = struct.pack("<HHQQQ", 1, 24, self._usize, self._csize, 0)
-            central = (
-                struct.pack(
-                    "<IHHHHHHIIIHHHHHII", 0x02014B50, 45, 45, 0x800, 8, self._dos_time, self._dos_date,
-                    self._crc, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra), 0, 0, 0, 0, 0xFFFFFFFF,
-                )
-                + self._name
-                + extra
-            )
-            self._fp.write(central)
-            central_end = self._fp.tell()
-            self._fp.write(struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 1, 1, len(central), data_end))
-            self._fp.write(struct.pack("<IIQI", 0x07064B50, 0, central_end, 1))
-            self._fp.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(central), 0xFFFFFFFF, 0))
-        finally:
-            self._abort()
+def verification_level(verification: Optional[dict[str, Any]]) -> str:
+    """Qué tanto se comparó de la salida. En un archivo chico, la muestra ya abarca todas las filas."""
+    if not verification:
+        return VERIFY_NONE
+    return VERIFY_ALL if verification["checked_rows"] >= verification["output_rows"] else VERIFY_SAMPLE
 
 
-class _CsvWriterBundle:
-    """Administra en streaming el CSVWriter de PyArrow junto a su stream comprimido o ZIP."""
-
-    def __init__(
-        self,
-        tmp_path: Path,
-        inner_csv_name: str,
-        schema: pa.Schema,
-        csv_sep: str,
-        csv_compression: str,
-        csv_quoting: str,
-        zip_threads: int = 1,
-    ) -> None:
-        delim = normalize_csv_delimiter(csv_sep)
-        comp = csv_compression.lower()
-        quoting = csv_quoting.lower()
-        if quoting not in VALID_CSV_QUOTING:
-            raise ValueError(f"Estilo de comillas CSV inválido: {csv_quoting}")
-        opts = pacsv.WriteOptions(
-            include_header=True,
-            delimiter=delim,
-            quoting_style=quoting,
-        )
-        self._zf: Optional[zipfile.ZipFile] = None
-        self._stream: Any = None
-        try:
-            if comp == "none":
-                self._stream = pa.OSFile(str(tmp_path), "wb")
-            elif comp in ("gzip", "zstd"):
-                self._stream = pa.CompressedOutputStream(str(tmp_path), comp)
-            elif comp == "zip":
-                # ZIP64 admite CSV de más de 4 GB; los bloques se comprimen en `zip_threads` hilos.
-                self._stream = ParallelZipStream(tmp_path, inner_csv_name, threads=zip_threads)
-            else:
-                raise ValueError(f"Compresión CSV no soportada: {csv_compression}")
-            # Marca UTF-8 (BOM): sin ella, Excel abre el CSV con doble clic y muestra mal tildes y eñes.
-            self._stream.write(UTF8_BOM)
-            self._writer = pacsv.CSVWriter(self._stream, schema, write_options=opts)
-        except Exception:
-            self.close()
-            raise
-
-    def write_batch(self, batch: pa.RecordBatch) -> None:
-        self._writer.write_batch(batch)
-
-    def close(self) -> None:
-        if getattr(self, "_writer", None) is not None:
-            try:
-                self._writer.close()
-            finally:
-                self._writer = None
-        if self._stream is not None:
-            try:
-                self._stream.close()
-            finally:
-                self._stream = None
-        if self._zf is not None:
-            try:
-                self._zf.close()
-            finally:
-                self._zf = None
+def merge_verifications(sample: dict[str, Any], full: dict[str, Any]) -> dict[str, Any]:
+    """Une la muestra (decodificación independiente) con la comparación de todas las filas."""
+    return {
+        **sample,
+        "status": "OK" if sample["status"] == full["status"] == "OK" else "FAIL",
+        "output_rows": full["checked_rows"],
+        "checked_rows": full["checked_rows"],
+        "mismatches": max(sample["mismatches"], full["mismatches"]),
+        "details": full["details"] or sample["details"],
+    }
 
 
-def _write_range_with_split(
-    writer: Any,
-    schema: pa.Schema,
-    rec_view: np.ndarray,
-    cols: list[PreparedColumn],
-    start: int,
-    end: int,
-    clean_html_set: set[str] | frozenset[str] = frozenset(),
-    clean_caches: Optional[dict[str, dict[int, str]]] = None,
-    null_counts: Optional[dict[str, int]] = None,
-    cleaner: Optional[HtmlCleanPool] = None,
-    timings: Optional[dict[str, float]] = None,
-    hidden: frozenset[str] = frozenset(),
-) -> None:
-    """Escribe un subrango al writer (Parquet o CSV); si un lote excede 2 GiB, lo parte en dos."""
-    sub_view = rec_view[start:end]
+def read_output_batches(
+    path: Path, schema: pa.Schema, output_format: str, csv_sep: str, csv_compression: str, inner_csv_name: str
+) -> Iterator[pa.RecordBatch]:
+    """Relee la salida ya escrita, en lotes y con los tipos con los que se escribió."""
+    if output_format == "parquet":
+        with pq.ParquetFile(path) as pf:
+            yield from pf.iter_batches(batch_size=65_536)
+        return
+    comp = csv_compression.lower()
+    zf = zipfile.ZipFile(path) if comp == "zip" else None
+    raw = None
+    stream = None
     try:
-        arrays: list[pa.Array] = []
-        col_names: list[str] = []
-        for col in cols:
-            idx = unpack_field_indices(sub_view, col.header)
-            arr = materialize_column_chunk(col, idx)
-            if col.header.name not in hidden:
-                arrays.append(arr)
-                col_names.append(col.header.name)
-            if col.header.name in clean_html_set:
-                col_cache = clean_caches.get(col.header.name) if clean_caches is not None else None
-                t_clean = time.perf_counter()
-                clean_arr = clean_html_chunk_from_indices(arr, idx, cache=col_cache, cleaner=cleaner)
-                if timings is not None:
-                    timings["clean"] = timings.get("clean", 0.0) + time.perf_counter() - t_clean
-                arrays.append(clean_arr)
-                col_names.append(f"{col.header.name}_LIMPIO")
-        batch = pa.RecordBatch.from_arrays(arrays, schema=schema)
-        writer.write_batch(batch)
-        if null_counts is not None:
-            for c_name, arr in zip(col_names, arrays):
-                null_counts[c_name] = null_counts.get(c_name, 0) + int(arr.null_count)
-    except pa.ArrowCapacityError:
-        # pa.string() usa offsets int32 (máx 2 GiB por batch); dividimos recursivamente si se supera.
-        if end - start <= 1:
-            raise
-        mid = (start + end) // 2
-        _write_range_with_split(
-            writer, schema, rec_view, cols, start, mid, clean_html_set, clean_caches, null_counts, cleaner, timings, hidden
-        )
-        _write_range_with_split(
-            writer, schema, rec_view, cols, mid, end, clean_html_set, clean_caches, null_counts, cleaner, timings, hidden
-        )
-
-
-def choose_chunk_rows(
-    cols: list[PreparedColumn],
-    target_chunk_mb: int,
-    clean_html_set: set[str] | frozenset[str] = frozenset(),
-) -> int:
-    """Calcula un tamaño de lote adaptativo (entre 5.000 y 250.000 filas) según el ancho estimado."""
-    est_bytes_per_row = 0.0
-    for c in cols:
-        if c.storage_kind == "large_binary_str":
-            col_bytes = max(4.0, c.avg_bytes_per_symbol - 2.0)
-        elif c.storage_kind == "fallback_list" and pa.types.is_string(c.arrow_type):
-            col_bytes = max(4.0, c.avg_bytes_per_symbol)
+        if zf is not None:
+            raw = zf.open(inner_csv_name)
+            stream = pa.PythonFile(raw, mode="r")
         else:
-            col_bytes = 8.0
-        est_bytes_per_row += col_bytes
-        if c.header.name in clean_html_set:
-            est_bytes_per_row += col_bytes
-    est_bytes_per_row = max(est_bytes_per_row, 16.0)
-    target_bytes = max(8, target_chunk_mb) * 1024 * 1024
-    chunk_rows = int(target_bytes / est_bytes_per_row)
-    return max(5_000, min(250_000, chunk_rows))
+            stream = pa.input_stream(str(path), compression=None if comp == "none" else comp)
+        with pacsv.open_csv(
+            stream,
+            # Cada bloque tiene que contener al menos una fila entera, por larga que sea.
+            read_options=pacsv.ReadOptions(block_size=64 * 1024 * 1024),
+            parse_options=pacsv.ParseOptions(
+                delimiter=normalize_csv_delimiter(csv_sep), newlines_in_values=True, ignore_empty_lines=False
+            ),
+            # Una celda vacía sin comillas es un nulo; con comillas, un texto vacío.
+            convert_options=pacsv.ConvertOptions(
+                column_types=schema, null_values=[""], strings_can_be_null=True, quoted_strings_can_be_null=False
+            ),
+        ) as reader:
+            yield from reader
+    finally:
+        for f in (stream, raw, zf):
+            if f is not None:
+                f.close()
 
 
-# ============================================================================
-# 5. Verificación de integridad valor-a-valor (QVD vs Parquet)
-# ============================================================================
+def _different_rows(expected: pa.Array, actual: pa.Array) -> np.ndarray:
+    """Posiciones donde dos columnas difieren. Dos nulos, o dos NaN, son iguales."""
+    if expected.equals(actual):
+        return np.empty(0, dtype=np.int64)
+    same = pc.fill_null(pc.equal(expected, actual), False)
+    same = pc.or_(same, pc.and_(pc.is_null(expected), pc.is_null(actual)))
+    if pa.types.is_floating(expected.type):
+        nan = pc.and_(pc.fill_null(pc.is_nan(expected), False), pc.fill_null(pc.is_nan(actual), False))
+        same = pc.or_(same, nan)
+    return np.flatnonzero(~same.to_numpy(zero_copy_only=False))
+
+
+def compare_all_rows(
+    expected: Iterable[pa.RecordBatch],
+    actual: Iterable[pa.RecordBatch],
+    label: str,
+    on_rows: Optional[Callable[[int], None]] = None,
+) -> dict[str, Any]:
+    """Compara fila por fila dos secuencias de lotes, aunque estén cortadas en lugares distintos."""
+    actual = iter(actual)
+    pending: Optional[pa.RecordBatch] = None
+    done = mismatches = 0
+    details: list[str] = []
+    for exp in expected:
+        start = 0
+        while start < exp.num_rows:
+            while pending is None or pending.num_rows == 0:
+                pending = next(actual, None)
+                if pending is None:
+                    raise AssertionError(f"A la salida le faltan filas: {label} tiene {done}.")
+                if pending.schema.names != exp.schema.names:
+                    raise AssertionError(f"Columnas distintas: {label}={pending.schema.names}")
+            n = min(exp.num_rows - start, pending.num_rows)
+            left, right = exp.slice(start, n), pending.slice(0, n)
+            for name, a, b in zip(exp.schema.names, left.columns, right.columns):
+                bad = _different_rows(a, b)
+                mismatches += len(bad)
+                for i in bad[: 10 - len(details)].tolist():
+                    details.append(f"Fila {done + i}, col '{name}': QVD={a[i].as_py()!r} vs {label}={b[i].as_py()!r}")
+            pending = pending.slice(n)
+            start += n
+            done += n
+            if on_rows is not None:
+                on_rows(done)
+    extra = (pending.num_rows if pending is not None else 0) + sum(b.num_rows for b in actual)
+    if extra:
+        raise AssertionError(f"La salida tiene {extra} filas de más: {label}={done + extra}, QVD={done}.")
+    return {
+        "status": "FAIL" if mismatches else "OK", "checked_rows": done, "mismatches": mismatches, "details": details
+    }
 
 
 def _output_names(
@@ -2305,6 +1151,8 @@ def verify_csv_vs_qvd(
             row_count += 1
             if idx_r in sample_set:
                 checked += 1
+                if not csv_row and len(expected_names) == 1:
+                    csv_row = [""]  # con un solo campo, un nulo es una línea vacía
                 if len(csv_row) != len(expected_names):
                     mismatches += 1
                     if len(details) < 10:
@@ -2370,7 +1218,7 @@ def verify_csv_vs_qvd(
 
 
 # ============================================================================
-# 6. Perfilado de tipos reales con DuckDB e inspección sin conversión
+# 5. Perfilado de tipos reales con DuckDB e inspección sin conversión
 # ============================================================================
 
 
@@ -3034,7 +1882,7 @@ def _print_profiles_table(profiles: list[ColumnProfile], inspect_mode: bool) -> 
 
 
 # ============================================================================
-# 7. Orquestación por archivo, resolución de entradas y CLI
+# 6. Orquestación por archivo, resolución de entradas y CLI
 # ============================================================================
 
 
@@ -3078,6 +1926,28 @@ def assign_output_stems(
     return stems
 
 
+def _output_columns(
+    clean_set: set[str],
+    hidden: frozenset[str],
+    caches: dict[str, dict[int, str]],
+    cleaner: Optional[HtmlCleanPool],
+    timings: Optional[dict[str, float]] = None,
+) -> Callable[[PreparedColumn, pa.Array, np.ndarray], list[pa.Array]]:
+    """Qué columnas de salida genera cada campo leído: el original, su versión `_LIMPIO` o ambas."""
+
+    def derive(col: PreparedColumn, arr: pa.Array, idx: np.ndarray) -> list[pa.Array]:
+        name = col.header.name
+        out = [] if name in hidden else [arr]
+        if name in clean_set:
+            t_clean = time.perf_counter()
+            out.append(clean_html_chunk_from_indices(arr, idx, cache=caches.get(name), cleaner=cleaner))
+            if timings is not None:
+                timings["clean"] = timings.get("clean", 0.0) + time.perf_counter() - t_clean
+        return out
+
+    return derive
+
+
 def describe_dual_text(names: list[str]) -> str:
     """Aviso para los campos que guardan un número y un texto distinto, de los que se exporta el texto."""
     return (
@@ -3109,6 +1979,7 @@ def process_qvd_file(
     workers: Optional[int] = None,
     export_cols: Optional[list[str]] = None,
     row_filter: Optional[Any] = None,
+    verify_full: bool = False,
 ) -> dict[str, Any]:
     """Orquesta el flujo completo de un archivo QVD: cabecera, conversión (Parquet o CSV), verificación e informe.
 
@@ -3116,6 +1987,9 @@ def process_qvd_file(
     `export_cols` son los campos a escribir (None: todos) y `row_filter`, un `filtros.RowFilter`. Un campo que no se
     exporta se puede limpiar (sale solo su `_LIMPIO`) o usar en el filtro. Si ninguna fila cumple, el estado es
     `NO_ROWS` y no se crea ni se modifica ningún archivo.
+
+    La verificación compara una muestra de filas (`verify_samples`) decodificándolas de forma independiente. Con
+    `verify_full`, además relee la salida y compara todas las filas y todos los campos.
 
     Si `inspect_only=True`, analiza únicamente cabeceras y símbolos sin escribir archivo de salida.
     Al escribir, usa un archivo temporal `.tmp` y lo renombra con `os.replace` recién después de
@@ -3228,21 +2102,14 @@ def process_qvd_file(
                 print(f"Campos que no se exportan: {', '.join(report['excluded_columns'])}")
         out_rows = header.no_of_records
 
-        with qvd_path.open("rb") as fp:
-            # Mapeamos el archivo en modo solo lectura para recorrer GBs con memoria acotada.
-            mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
-            try:
-                t_prep = time.perf_counter()
-                n_fields = max(1, len(fields))
-                for idx_f, fh in enumerate(fields):
-                    _check_cancel()
-                    _emit(
-                        "symbols",
-                        0.03 + 0.10 * (idx_f / n_fields),
-                        f"Leyendo símbolos ({idx_f + 1}/{n_fields}): {fh.name}",
-                    )
-                    cols.append(prepare_symbol_column(mm, header, fh))
+        def _on_field(i: int, n: int, name: str) -> None:
+            _check_cancel()
+            _emit("symbols", 0.03 + 0.10 * (i / n), f"Leyendo símbolos ({i + 1}/{n}): {name}")
 
+        t_prep = time.perf_counter()
+        with QvdReader(qvd_path, [fh.name for fh in fields], header=header, on_field=_on_field) as reader:
+            mm, cols = reader.mm, reader.columns
+            try:
                 _check_cancel()
                 if row_filter is not None and not inspect_only:
                     t_filter = time.perf_counter()
@@ -3281,8 +2148,8 @@ def process_qvd_file(
                     if filter_only:
                         # Ya no hacen falta: se libera su memoria antes de escribir.
                         by_name.clear()
-                        release_prepared_columns([c for c in cols if c.header.name in filter_only])
-                        cols = [c for c in cols if c.header.name not in filter_only]
+                        reader.drop(filter_only)
+                        cols = reader.columns
 
                 if clean_html_auto:
                     _emit("symbols", 0.14, "Detectando columnas HTML...")
@@ -3357,7 +2224,7 @@ def process_qvd_file(
                     "workers": plan.workers,
                     "zip_threads": plan.zip_threads if uses_zip else 0,
                     "clean_processes": plan.clean_processes if cleaner is not None else 0,
-                    "zlib_ng": _zlib_fast is not None,
+                    "zlib_ng": escritores._zlib_fast is not None,
                 }
 
                 timings: dict[str, float] = {}
@@ -3367,76 +2234,46 @@ def process_qvd_file(
                     tmp_output_path.unlink()
                 tmp_pending = True
 
-                if fmt == "parquet":
-                    comp_arg = None if compression == "none" else compression
-                    writer: Any = pq.ParquetWriter(tmp_output_path, schema, compression=comp_arg)
-                else:
-                    writer = _CsvWriterBundle(
-                        tmp_path=tmp_output_path,
-                        inner_csv_name=inner_csv_name,
-                        schema=schema,
-                        csv_sep=csv_sep,
-                        csv_compression=csv_compression,
-                        csv_quoting=csv_quoting,
-                        zip_threads=plan.zip_threads,
-                    )
+                writer = open_writer(
+                    tmp_output_path,
+                    schema,
+                    fmt,
+                    compression=compression,
+                    inner_csv_name=inner_csv_name,
+                    csv_sep=csv_sep,
+                    csv_compression=csv_compression,
+                    csv_quoting=csv_quoting,
+                    zip_threads=plan.zip_threads,
+                )
 
                 try:
-                    if header.no_of_records == 0:
-                        empty_arrays: list[pa.Array] = []
-                        for c in cols:
-                            if c.header.name not in hidden:
-                                empty_arrays.append(pa.array([], type=c.arrow_type))
-                            if c.header.name in clean_set:
-                                empty_arrays.append(pa.array([], type=pa.string()))
-                        empty_batch = pa.RecordBatch.from_arrays(empty_arrays, schema=schema)
-                        writer.write_batch(empty_batch)
-                        _emit("writing", 0.85, "Tabla vacía escrita (0 filas)", rows_done=0, total_rows=0)
-                    else:
-                        # Vista zero-copy (NoOfRecords, RecordByteSize) sobre la tabla de bits de registros.
-                        total_rec_bytes = header.no_of_records * header.record_byte_size
-                        rec_u8 = np.frombuffer(
-                            mm,
-                            dtype=np.uint8,
-                            count=total_rec_bytes,
-                            offset=header.record_offset,
-                        ).reshape(header.no_of_records, header.record_byte_size)
-                        total_chunks = max(1, (out_rows + chunk_rows - 1) // chunk_rows)
-                        try:
-                            for chunk_idx, start in enumerate(range(0, out_rows, chunk_rows), start=1):
-                                _check_cancel()
-                                end = min(start + chunk_rows, out_rows)
-                                # Con filtro, el lote se arma solo con las filas que cumplen.
-                                view, first = (rec_u8, start) if rows is None else (rec_u8[rows[start:end]], 0)
-                                _write_range_with_split(
-                                    writer,
-                                    schema,
-                                    view,
-                                    cols,
-                                    first,
-                                    first + end - start,
-                                    clean_html_set=clean_set,
-                                    clean_caches=clean_caches,
-                                    null_counts=null_counts if fmt == "csv" else None,
-                                    cleaner=cleaner,
-                                    timings=timings,
-                                    hidden=hidden,
-                                )
-                                del view
-                                frac = end / out_rows
-                                _emit(
-                                    "writing",
-                                    0.15 + 0.70 * frac,
-                                    f"{stage_verb} (lote {chunk_idx}/{total_chunks} · {format_number(end)}/{format_number(out_rows)} filas)",
-                                    rows_done=end,
-                                    total_rows=out_rows,
-                                    chunk_idx=chunk_idx,
-                                    total_chunks=total_chunks,
-                                    clean_seconds=timings.get("clean", 0.0),
-                                )
-                        finally:
-                            view = None
-                            del rec_u8
+                    total_chunks = max(1, (out_rows + chunk_rows - 1) // chunk_rows)
+                    done = 0
+                    derive = _output_columns(clean_set, hidden, clean_caches, cleaner, timings)
+                    with closing(reader.batches(rows, chunk_rows, schema, derive)) as batches:
+                        _check_cancel()
+                        for batch in batches:
+                            writer.write_batch(batch)
+                            if fmt == "csv":
+                                for name, arr in zip(schema.names, batch.columns):
+                                    null_counts[name] = null_counts.get(name, 0) + arr.null_count
+                            done += batch.num_rows
+                            del batch
+                            if out_rows == 0:
+                                _emit("writing", 0.85, "Tabla vacía escrita (0 filas)", rows_done=0, total_rows=0)
+                                continue
+                            chunk_idx = (done + chunk_rows - 1) // chunk_rows
+                            _emit(
+                                "writing",
+                                0.15 + 0.70 * done / out_rows,
+                                f"{stage_verb} (lote {chunk_idx}/{total_chunks} · {format_number(done)}/{format_number(out_rows)} filas)",
+                                rows_done=done,
+                                total_rows=out_rows,
+                                chunk_idx=chunk_idx,
+                                total_chunks=total_chunks,
+                                clean_seconds=timings.get("clean", 0.0),
+                            )
+                            _check_cancel()
                 except BaseException:
                     writer.close()
                     raise
@@ -3491,10 +2328,34 @@ def process_qvd_file(
                             hidden=hidden,
                             rows=rows,
                         )
+                    if verify_full:
+                        if active_clean_cols and plan.clean_processes:
+                            cleaner = HtmlCleanPool(plan.clean_processes)
+
+                        def _on_rows(n: int) -> None:
+                            _check_cancel()
+                            _emit(
+                                "verifying",
+                                0.86 + 0.07 * n / max(1, out_rows),
+                                f"Verificando todas las filas ({format_number(n)}/{format_number(out_rows)})...",
+                                rows_done=n,
+                                total_rows=out_rows,
+                            )
+
+                        derive = _output_columns(clean_set, hidden, {name: {} for name in active_clean_cols}, cleaner)
+                        with (
+                            closing(reader.batches(rows, chunk_rows, schema, derive)) as expected,
+                            closing(
+                                read_output_batches(tmp_output_path, schema, fmt, csv_sep, csv_compression, inner_csv_name)
+                            ) as actual,
+                        ):
+                            full = compare_all_rows(expected, actual, "Parquet" if fmt == "parquet" else "CSV", _on_rows)
+                        verification = merge_verifications(verification, full)
+                    verification["level"] = verification_level(verification)
                     ver_secs = time.perf_counter() - t_ver
                     print(
                         f"Verificación QVD vs {fmt.upper()}: {verification['status']} | "
-                        f"filas={format_number(verification['output_rows'])} | muestreadas={format_number(verification['checked_rows'])} | "
+                        f"filas={format_number(verification['output_rows'])} | nivel={verification['level']} | comparadas={format_number(verification['checked_rows'])} | "
                         f"diferencias={verification['mismatches']} ({format_number(ver_secs, 2)}s)"
                     )
                     for d in verification["details"]:
@@ -3518,10 +2379,7 @@ def process_qvd_file(
             finally:
                 if cleaner is not None:
                     cleaner.close()
-                # Siempre liberar memoryviews/arrays PyArrow antes de cerrar el mmap en Windows.
                 clean_caches.clear()
-                release_prepared_columns(cols)
-                mm.close()
 
         if not skip_profile and fmt == "parquet":
             _check_cancel()
@@ -3742,6 +2600,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Omitir el perfilado/resumen de tipos y nulos.",
     )
     parser.add_argument(
+        "--verify-full",
+        action="store_true",
+        help="Comparar todas las filas y campos de la salida con el QVD, en lugar de una muestra (tarda más).",
+    )
+    parser.add_argument(
         "--verify-samples",
         type=int,
         default=1000,
@@ -3913,6 +2776,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 inspect_only=args.inspect_only,
                 skip_existing=args.skip_existing,
                 skip_verify=args.skip_verify,
+                verify_full=args.verify_full,
                 skip_profile=args.skip_profile,
                 verify_samples=args.verify_samples,
                 save_report=args.save_report,
@@ -3949,7 +2813,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         clean_tag = f" | html_limpio={[f'{c}_LIMPIO' for c in clean_cols]}" if clean_cols else ""
         if status == "OK" and not r.get("inspect_only"):
             ver = r.get("verification")
-            ver_txt = f" | verify={ver['status']} ({ver['mismatches']} diff)" if ver else ""
+            ver_txt = (
+                f" | verify={ver['status']} ({ver['mismatches']} diff, {ver['level']})" if ver else f" | {VERIFY_NONE}"
+            )
             out_sz = r.get("output_size_bytes", r.get("parquet_size_bytes", 0))
             fmt_tag = str(r.get("output_format", "parquet")).upper()
             print(

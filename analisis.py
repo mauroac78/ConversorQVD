@@ -17,6 +17,7 @@ import mmap
 import os
 import shutil
 import threading
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -498,7 +499,7 @@ def estimate_output_size(
     data = buf.getvalue()
     size = len(data)
     if csv_compression in ("zip", "gzip"):
-        size = len(cqvd.zlib.compress(data, 6))
+        size = len(zlib.compress(data, 6))
     elif csv_compression == "zstd":
         size = pa.compress(data, codec="zstd", asbytes=True).__len__()
     return int(size * total / table.num_rows)

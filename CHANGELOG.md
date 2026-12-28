@@ -1,5 +1,15 @@
 # Cambios de ConversorQVD
 
+## 0.8.0 (28/12/2026)
+
+- **Verificación completa:** la casilla **Verificar todas las filas** (o `--verify-full`) relee la salida y compara todas las filas y todos los campos con el QVD. Sin ella, se compara una muestra, como hasta ahora.
+- **Nivel de verificación a la vista:** la tarjeta, el resumen del lote y el registro dicen si se comparó una muestra o todas las filas.
+- **Actualizar conserva la versión anterior** en una carpeta al lado, terminada en `.anterior`. Vale para las actualizaciones que se hagan desde esta versión.
+- **Portable más liviano:** se quitaron componentes que la aplicación no usa. La compilación controla el peso.
+- **Corregido:** al exportar un solo campo a CSV, si tenía nulos, la verificación avisaba diferencias que no existían.
+- **Para programar:** el lector de QVD por lotes (`lector.py`) y los escritores de Parquet y CSV (`escritores.py`) quedaron separados del motor. Las salidas son idénticas a las de la 0.7.1.
+- **Pruebas en GitHub:** se ejecutan en cada cambio, con las mismas bibliotecas del portable.
+
 ## 0.7.1 (28/12/2026)
 
 - **Salida con diferencias:** si la verificación encuentra diferencias con el QVD, la salida se guarda aparte, como `VENTAS.con_diferencias.parquet`. La anterior no se modifica; antes se reemplazaba.
