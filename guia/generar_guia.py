@@ -346,6 +346,8 @@ CUERPO = f"""
       "aparecen en rojo, con el motivo.",
       "<b>Copiar</b> copia el texto que ves.",
       "<b>Copiar detalle técnico</b> agrega los mensajes internos: es lo que conviene mandar a sistemas.",
+      "<b>Ocultar valores:</b> viene tildada. Quita los datos de lo que copiás o guardás: ejemplos, rangos, filtros "
+      "y diferencias. Los nombres de archivos, carpetas y campos se mantienen.",
       "<b>Guardar…</b> lo deja en un archivo de texto. El registro se pierde al cerrar la aplicación, así que "
       "guardalo si lo necesitás después.",
   )}
@@ -361,7 +363,7 @@ CUERPO = f"""
     <tr><td><span class="est">Verificando</span></td><td>Comparando el resultado con el original.</td></tr>
     <tr><td><span class="est ok">Completado</span></td><td>Todo terminó bien.</td></tr>
     <tr><td><span class="est aviso">Con avisos</span></td><td>Se convirtió, pero algo no se pudo hacer, por ejemplo
-      limpiar una columna que no era de texto. Elegí el archivo en Resultados para ver el aviso.</td></tr>
+      limpiar una columna que no era de texto, o un campo tenía número y texto y se exportó el texto. Elegí el archivo en Resultados para ver el aviso.</td></tr>
     <tr><td><span class="est error">Con errores</span></td><td>Al menos un archivo no se pudo convertir, o quedó con
       diferencias. Revisá el Resumen del lote.</td></tr>
     <tr><td><span class="est">Cancelado</span></td><td>Lo detuviste antes de terminar. No quedó ningún archivo a
@@ -369,7 +371,7 @@ CUERPO = f"""
   </table>
   <p>En el <b>Resumen del lote</b>, cada archivo puede aparecer como <i>Convertido</i>, <i>Convertido con avisos</i>,
   <i>Inspeccionado</i>, <i>Omitido</i> (ya existía y no se tocó), <i>Con diferencias</i> (no coincide con el
-  original: no uses ese archivo sin revisarlo), <i>Sin acceso</i>, <i>Error</i> o <i>Cancelado</i>.</p>
+  original: se guarda aparte, con <i>con_diferencias</i> en el nombre, y el archivo anterior no se toca), <i>Sin acceso</i>, <i>Error</i> o <i>Cancelado</i>.</p>
 </section>
 
 <section id="preguntas">
@@ -447,6 +449,14 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">0.7.1</span><time>28 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Más seguro:</b> si el resultado no coincide con el original, se guarda aparte y no reemplaza al
+        archivo que ya tenías.</li>
+        <li>Avisa cuando un campo guarda un número y un texto con otro formato, como <i>$ 1.234,50</i>, porque se
+        exporta el texto.</li>
+        <li><b>Ocultar valores:</b> al copiar o guardar el registro, los datos no se incluyen.</li>
+      </ul></article>
     <article><header><span class="ver">0.7.0</span><time>22 de diciembre de 2026</time></header>
       <ul>
         <li><b>Exportar solo una parte:</b> elegí qué columnas y qué filas van a la salida.</li>
@@ -651,13 +661,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet o CSV, paso a paso.</p>
-  <span class="version">Versión 0.6.0</span>
+  <span class="version">Versión 0.7.1</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 0.6.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 0.7.1 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

@@ -62,14 +62,20 @@ def is_newer(remote: str, local: str) -> bool:
 
 
 def release_from_json(data: dict) -> ReleaseInfo:
-    """Elige el ZIP portable del release y su SHA-256; falla si falta alguno de los dos."""
+    """Elige el ZIP portable del release y su SHA-256; falla si falta alguno de los dos o si el ZIP es de otra versión."""
     for asset in data.get("assets", []):
-        if ASSET_PATTERN.match(asset.get("name", "")):
+        name = ASSET_PATTERN.match(asset.get("name", ""))
+        if name:
+            announced = ".".join(map(str, parse_version(data.get("tag_name", ""))))
+            if name[1] != announced:
+                raise UpdateError(
+                    f"La versión publicada es la {announced}, pero su archivo es de la {name[1]}. No se instala nada."
+                )
             digest = asset.get("digest") or ""
             if not digest.startswith("sha256:"):
                 raise UpdateError("GitHub no informa el SHA-256 del archivo: no se puede comprobar la descarga.")
             return ReleaseInfo(
-                version=".".join(map(str, parse_version(data.get("tag_name", "")))),
+                version=announced,
                 notes=data.get("body") or "",
                 page_url=data.get("html_url") or RELEASES_PAGE,
                 asset_name=asset["name"],

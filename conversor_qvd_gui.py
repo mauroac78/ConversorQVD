@@ -2437,7 +2437,14 @@ class MainWindow(QMainWindow):
         self.btn_log_clear.setObjectName("GhostBtn")
         self.btn_log_clear.setToolTip("Borra las tareas terminadas del registro.")
         self.btn_log_clear.clicked.connect(self._clear_log)
+        self.chk_log_hide = QCheckBox("Ocultar valores")
+        self.chk_log_hide.setChecked(True)
+        self.chk_log_hide.setToolTip(
+            "Al copiar o guardar, quita los valores de los datos: ejemplos, rangos, filtros y diferencias.\n"
+            "Los nombres de archivos, carpetas y campos se mantienen."
+        )
         log_bar.addWidget(lbl_log, 1)
+        log_bar.addWidget(self.chk_log_hide)
         for btn in (self.btn_log_copy, self.btn_log_tech, self.btn_log_save, self.btn_log_clear):
             log_bar.addWidget(btn)
         lp_lay.addLayout(log_bar)
@@ -4188,7 +4195,9 @@ class MainWindow(QMainWindow):
         has_err = any(r.get("status") not in ("OK", "SKIPPED", "CANCELLED", "NO_ROWS") for r in results)
 
         summary = _summarize_batch([r for r in results if r.get("status") != "CANCELLED"])
-        warned = any(r.get("clean_html_skipped") or r.get("status") == "NO_ROWS" for r in results)
+        warned = any(
+            r.get("clean_html_skipped") or r.get("dual_text_columns") or r.get("status") == "NO_ROWS" for r in results
+        )
         self._set_state(self.progress_bar, "estado", "error" if has_err else "aviso" if warned else "")
         if not cancelled:
             self.progress_bar.setValue(1000)
@@ -4279,10 +4288,10 @@ class MainWindow(QMainWindow):
         self.txt_log.refresh()
 
     def _log_text(self) -> str:
-        return f"ConversorQVD {cqvd.__version__} · Registro de ejecución\n\n{self.log.to_text()}\n"
+        return f"ConversorQVD {cqvd.__version__} · Registro de ejecución\n\n{self.log.to_text(self.chk_log_hide.isChecked())}\n"
 
     def _log_full_text(self) -> str:
-        return f"{self._log_text()}\n{'=' * 30} Detalle técnico {'=' * 30}\n\n{self.log.technical_text()}\n"
+        return f"{self._log_text()}\n{'=' * 30} Detalle técnico {'=' * 30}\n\n{self.log.technical_text(self.chk_log_hide.isChecked())}\n"
 
     def _flash_button(self, button: QPushButton, text: str) -> None:
         original = button.property("texto") or button.text()
@@ -4349,8 +4358,9 @@ class MainWindow(QMainWindow):
         self._batch_task.start_step("read")
         rf = self._worker.tasks[idx].get("row_filter") if self._worker is not None else None
         if rf is not None and not opts.get("inspect_only"):
-            for line in filtros.describe(rf, self._worker.tasks[idx].get("kinds")):
-                self._batch_task.note(line, "info")
+            kinds = self._worker.tasks[idx].get("kinds")
+            for line, hidden in zip(filtros.describe(rf, kinds), filtros.describe(rf, kinds, values=False)):
+                self._batch_task.note(line, "info", without_values=hidden)
         self.txt_log.refresh()
 
     def _advance_file_task(self, payload: dict[str, Any]) -> None:
@@ -4436,7 +4446,7 @@ class MainWindow(QMainWindow):
                     _plural("{n} diferencia(s) en ", n_diff) + checked if failed else f"{checked}, sin diferencias",
                 )
                 if failed:
-                    state, summary = registro.ERROR, "La salida tiene diferencias con el QVD: revisala antes de usarla"
+                    state, summary = registro.ERROR, "La salida tiene diferencias con el QVD: se guardó aparte"
             # Con un paso en error, finish(ERROR) marcaría también los que terminaron bien.
             for step in task.steps:
                 if step.state == registro.RUNNING:
@@ -4476,8 +4486,9 @@ class MainWindow(QMainWindow):
             state = "error"
             n_diff = int((res.get("verification") or {}).get("mismatches", 0))
             parts.append(
-                _plural("La salida se guardó, pero tiene {n} diferencia(s) con el QVD. ", n_diff)
-                + "No la uses sin revisar el «Registro de ejecución»."
+                _plural("La salida tiene {n} diferencia(s) con el QVD. ", n_diff)
+                + f"Se guardó aparte, como «{Path(res['output_path']).name}»: no la uses sin revisar el «Registro de "
+                "ejecución»." + (" La salida anterior no se modificó." if res.get("previous_output_kept") else "")
             )
         elif status == "CANCELLED":
             parts.append("Se canceló antes de terminar. No se guardó una salida nueva.")
@@ -4493,6 +4504,9 @@ class MainWindow(QMainWindow):
                 f"No se limpió el HTML de: {', '.join(skipped)}. "
                 "La columna no es de texto o ya existe su versión _LIMPIO."
             )
+        if res.get("dual_text_columns"):
+            state = state or "aviso"
+            parts.append(cqvd.describe_dual_text(res["dual_text_columns"]))
         self.lbl_result_msg.setText("\n".join(parts))
         self.lbl_result_msg.setVisible(bool(parts))
         self._set_state(self.lbl_result_msg, "estado", state)

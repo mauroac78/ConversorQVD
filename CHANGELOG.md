@@ -1,5 +1,13 @@
 # Cambios de ConversorQVD
 
+## 0.7.1 (28/12/2026)
+
+- **Salida con diferencias:** si la verificación encuentra diferencias con el QVD, la salida se guarda aparte, como `VENTAS.con_diferencias.parquet`. La anterior no se modifica; antes se reemplazaba.
+- **Campos con número y texto:** avisa cuando un campo guarda un número y un texto con otro formato, como `1234,5` y `$ 1.234,50`, porque se exporta el texto y el número se pierde. También avisa al inspeccionar.
+- **Registro de ejecución:** al copiar o guardar, los valores de los datos salen ocultos (ejemplos, rangos, filtros y diferencias). Se puede destildar **Ocultar valores**.
+- **Actualizar:** no instala un ZIP cuya versión no coincide con la anunciada.
+- **Pruebas:** crean sus propios QVD con datos inventados y no necesitan ningún archivo.
+
 ## 0.7.0 (22/12/2026)
 
 - **Elegir campos:** la tabla de campos suma la columna **Exportar**. Lo que no se exporta no se escribe ni se perfila, así que la conversión tarda menos. Se puede exportar una columna `_LIMPIO` sin su original.

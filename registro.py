@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import html
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -41,6 +42,34 @@ def format_secs(secs: float) -> str:
     return f"{total // 3600} h {total % 3600 // 60:02d} min"
 
 
+HIDDEN = "(oculto)"
+_LISTED = re.compile(r"\b(valores|símbolos|rango)=\[.*\]")
+_DIFF = re.compile(r"^(\s*\[DIFF\] Fila \d+, col .*?': ).*")
+_FILTER = re.compile(r"^(Filtro de filas: ).*")
+_ERROR_LINE = re.compile(r"^\[ERROR|^Detalle técnico|(Error|Exception|ArrowInvalid)\b.*:")
+_DATA_ERROR = re.compile(r"\b(ConversionException|InvalidInputException|ArrowInvalid|UnicodeDecodeError|ValueError)\b")
+
+
+def _hide_quoted(line: str) -> str:
+    """Los mensajes citan entre «» el valor que no se pudo interpretar (un separador es un solo símbolo)."""
+    return re.sub(r"«[^»]{2,}»", HIDDEN, line)
+
+
+def hide_values(text: str) -> str:
+    """Quita de los mensajes del motor los valores de los datos; conserva archivos, campos, cantidades y tiempos."""
+    out = []
+    for line in text.split("\n"):
+        line = _LISTED.sub(rf"\1={HIDDEN}", line)
+        line = _DIFF.sub(rf"\1{HIDDEN}", line)
+        line = _FILTER.sub(rf"\1{HIDDEN}", line)
+        if _ERROR_LINE.search(line):
+            line = _hide_quoted(line)
+        if _DATA_ERROR.search(line):
+            line = re.sub(r"'[^']*'|\"[^\"]*\"", HIDDEN, line)
+        out.append(line)
+    return "\n".join(out)
+
+
 @dataclass
 class Step:
     key: str
@@ -68,6 +97,7 @@ class Task:
     pct: Optional[float] = None
     notes: list[tuple[str, str]] = field(default_factory=list)   # (estado o DIM, texto)
     summary: str = ""
+    without_values: dict[str, str] = field(default_factory=dict)  # nota con valores -> la misma, sin ellos
     batch: Optional[int] = None     # lote de conversión al que pertenece
 
     def step(self, key: str) -> Optional[Step]:
@@ -95,7 +125,10 @@ class Task:
             s.secs = time.perf_counter() - s.started
         s.state, s.detail = state, detail
 
-    def note(self, text: str, state: str = WARN) -> None:
+    def note(self, text: str, state: str = WARN, without_values: Optional[str] = None) -> None:
+        """Agrega una nota. `without_values` es la versión que se copia cuando se ocultan los valores."""
+        if without_values is not None:
+            self.without_values[text] = without_values
         if (state, text) not in self.notes:
             self.notes.append((state, text))
 
@@ -144,7 +177,7 @@ class Log:
 
     # ---- presentación, de la tarea más reciente a la más vieja: cada línea es una lista de tramos (texto, color, negrita)
 
-    def _lines(self, task: Task) -> list[list[tuple[str, str, bool]]]:
+    def _lines(self, task: Task, hide: bool = False) -> list[list[tuple[str, str, bool]]]:
         lines = [[(task.title, GREEN, True), (f"  {task.when:%d/%m/%Y %H:%M:%S}", DIM, False)]]
         if task.subtitle:
             lines.append([(task.subtitle, TEXT, False)])
@@ -171,6 +204,8 @@ class Log:
                 text = f"Quedan unos {format_secs(spent * (1 - task.pct) / task.pct)} · van {format_secs(spent)}"
             lines.append([(text, TEXT, False)])
         for state, text in task.notes:
+            if hide:
+                text = task.without_values.get(text) or hide_values(_hide_quoted(text) if state == ERROR else text)
             mark = f"{MARKS[state]} " if state in MARKS else "  "
             color = COLORS.get(state, DIM)
             lines.extend([(mark if i == 0 else "  ", color, True), (part, color, False)]
@@ -181,7 +216,7 @@ class Log:
             lines.append([(text, COLORS[task.state] if task.state != OK else TEXT, task.state == ERROR)])
         return lines
 
-    def _all_lines(self) -> list[list[tuple[str, str, bool]]]:
+    def _all_lines(self, hide: bool = False) -> list[list[tuple[str, str, bool]]]:
         """Todas las tareas. Una línea separa cada corrida: la conversión y lo que se hizo para prepararla."""
         out: list[list[tuple[str, str, bool]]] = []
         batch = None
@@ -191,11 +226,11 @@ class Log:
                 if task.batch is not None and task.batch != batch:
                     out.extend([[(RULE, RULE_COLOR, False)], []])
             batch = task.batch if task.batch is not None else batch
-            out.extend(self._lines(task))
+            out.extend(self._lines(task, hide))
         return out
 
-    def to_text(self) -> str:
-        return "\n".join("".join(t for t, _c, _b in line).rstrip() for line in self._all_lines())
+    def to_text(self, hide: bool = False) -> str:
+        return "\n".join("".join(t for t, _c, _b in line).rstrip() for line in self._all_lines(hide))
 
     def to_html(self) -> str:
         def span(text: str, color: str, bold: bool) -> str:
@@ -207,5 +242,6 @@ class Log:
             rows = [span("Todavía no se ejecutó ninguna tarea.", DIM, False)]
         return f'<div style="white-space:pre-wrap;">{"<br>".join(rows)}</div>'
 
-    def technical_text(self) -> str:
-        return "\n".join(self.technical)
+    def technical_text(self, hide: bool = False) -> str:
+        text = "\n".join(self.technical)
+        return hide_values(text) if hide else text

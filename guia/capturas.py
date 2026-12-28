@@ -263,7 +263,7 @@ guardar(w, "07_campos", [
 w.res_subtabs.setCurrentIndex(2)
 barra = w.res_subtabs.tabBar()
 guardar(w, "15_registro", [
-    (barra, barra.tabRect(2)), w.txt_log, w.btn_log_copy, w.btn_log_tech, w.btn_log_save,
+    (barra, barra.tabRect(2)), w.txt_log, w.btn_log_copy, w.btn_log_tech, w.chk_log_hide, w.btn_log_save,
 ], recorte=QRect(0, 270, 1260, 480))
 w.res_subtabs.setCurrentIndex(1)
 
@@ -295,7 +295,7 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="0.6.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="0.8.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 

@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 0.4.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 0.7.1** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -53,6 +53,7 @@ ConversorQVD/
 ├── convertir_qvd.bat          # Lanzador CLI para Windows (doble clic, arrastrar/soltar o consola)
 ├── lanzar_gui.bat             # Abre la interfaz gráfica (.exe portable o Python)
 ├── compilar_portable.py       # Genera la versión portable
+├── tests/                     # Pruebas de regresión
 ├── guia/                      # Scripts que regeneran la guía de uso con datos de ejemplo
 ├── requirements.txt           # Dependencias de Python
 ├── CHANGELOG.md               # Cambios por versión
@@ -60,13 +61,13 @@ ConversorQVD/
 └── README.md                  # Esta guía
 ```
 
+El portable no está incluido en el repositorio: se genera con `compilar_portable.py` (ver [Cómo regenerar el portable](#cómo-regenerar-el-portable)).
+
 ---
 
 ## Formas de ejecución
 
 ### 0. App de escritorio portable (`ConversorQVD.exe`, sin instalación)
-El portable no está incluido en el repositorio: se genera con `compilar_portable.py` (ver [Cómo regenerar el portable](#cómo-regenerar-el-portable)).
-
 Copiá la carpeta `Portable\ConversorQVD\` completa a cualquier computadora con Windows 64 bits y hacé doble clic en `ConversorQVD.exe` (o ejecutá `lanzar_gui.bat`).
 
 ### 1. Doble clic en CLI (`convertir_qvd.bat`, modo interactivo)
@@ -76,7 +77,7 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 
 ```powershell
 # Convertir un archivo QVD a Parquet (por defecto)
-.\ConversorQVD\convertir_qvd.bat EVENTO.qvd
+.\ConversorQVD\convertir_qvd.bat EJEMPLO.qvd
 
 # Convertir una carpeta limpiando HTML solo en NOTAS.DETALLE
 .\ConversorQVD\convertir_qvd.bat . --clean-html NOTAS:DETALLE
@@ -88,7 +89,7 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 .\ConversorQVD\convertir_qvd.bat EJEMPLO.qvd --exclude-columns DETALLE --filter "FECHA >= 2024-01-01" --filter "DETALLE contiene Finalizado" --filter-combine "1 AND NOT 2"
 
 # Solo inspeccionar estructura sin escribir archivo de salida
-.\ConversorQVD\convertir_qvd.bat EVENTO.qvd --inspect-only
+.\ConversorQVD\convertir_qvd.bat EJEMPLO.qvd --inspect-only
 ```
 
 ### Opciones CLI principales
@@ -120,7 +121,7 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 
 **Opciones recordadas:** al cerrar, la interfaz gráfica guarda la carpeta de salida, el formato con sus opciones y el tamaño de la ventana en `%APPDATA%\ConversorQVD`. Para volver a los valores iniciales, borrá esa carpeta.
 
-**Salidas existentes:** la interfaz gráfica pregunta si reemplazar u omitir. La línea de comandos las reemplaza, salvo que se use `--skip-existing`. Si se cancela una conversión, la salida anterior queda intacta.
+**Salidas existentes:** la interfaz gráfica pregunta si reemplazar u omitir. La línea de comandos las reemplaza, salvo que se use `--skip-existing`. Si se cancela una conversión, la salida anterior queda intacta. Si la verificación encuentra diferencias, la salida nueva se guarda aparte, con `.con_diferencias` en el nombre, y la anterior tampoco se toca.
 
 ---
 
@@ -154,6 +155,14 @@ py -3.11 compilar_portable.py --prueba C:\ruta\EJEMPLO.qvd
 El resultado queda en `%TEMP%\cqvd_build\dist\ConversorQVD`. Para publicarlo, cerrá ConversorQVD y reemplazá con él el contenido de `Portable\ConversorQVD`.
 
 Para cambiar el número de versión, editá `__version__` en `conversor_qvd.py` antes de compilar, y actualizá `CHANGELOG.md` y este archivo.
+
+Las pruebas de regresión no necesitan ningún archivo: crean sus propios QVD con datos inventados y corren sin mostrar ventanas.
+
+```bat
+python tests\test_regresiones_ui.py
+```
+
+Para terminar antes, se pueden lanzar por partes a la vez: `--parte=1/4`, `--parte=2/4`, etc.
 
 ---
 

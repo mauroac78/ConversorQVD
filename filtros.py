@@ -541,11 +541,13 @@ def _loose_kind(rf: RowFilter, name: str) -> str:
 _SYMBOLS = {"gt": ">", "ge": ">=", "lt": "<", "le": "<=", "eq": "=", "ne": "!="}
 
 
-def describe_condition(cond: Condition, kind: str = TEXTO) -> str:
+def describe_condition(cond: Condition, kind: str = TEXTO, values: bool = True) -> str:
     labels = {op: text for k in (TEXTO, NUMERO, FECHA, kind) for op, text in OPERATORS[k]}
     text = f"{cond.field} {labels.get(cond.op, cond.op)}"
     if cond.op in ("empty", "not_empty"):
         return text
+    if not values:
+        return f"{text} (valor oculto)"
     if cond.op == "in":
         try:
             values = split_list(cond.value)
@@ -558,9 +560,9 @@ def describe_condition(cond: Condition, kind: str = TEXTO) -> str:
     return text + (" (exacto)" if cond.exact else "")
 
 
-def describe(rf: RowFilter, kinds: Optional[dict[str, str]] = None) -> list[str]:
-    """Una línea por condición y, si hay varias, cómo se combinan."""
-    lines = [f"{i}. {describe_condition(c, (kinds or {}).get(c.field, TEXTO))}" for i, c in enumerate(rf.conditions, 1)]
+def describe(rf: RowFilter, kinds: Optional[dict[str, str]] = None, values: bool = True) -> list[str]:
+    """Una línea por condición y, si hay varias, cómo se combinan. Con `values=False`, sin los valores."""
+    lines = [f"{i}. {describe_condition(c, (kinds or {}).get(c.field, TEXTO), values)}" for i, c in enumerate(rf.conditions, 1)]
     if rf.mode == "formula":
         lines.append(f"Combinación: {rf.formula.strip()}")
     elif len(rf.conditions) > 1:

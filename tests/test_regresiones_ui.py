@@ -1,0 +1,1714 @@
+"""Pruebas de regresión de ConversorQVD.
+
+Uso:  python tests/test_regresiones_ui.py [--parte=1/4] [-v]
+`--parte=k/n` corre solo esa parte, para lanzar varias a la vez; `-v` muestra el detalle de cada falla.
+No necesita ningún archivo: los QVD tienen datos inventados y se crean en una carpeta temporal.
+Corre sin mostrar ventanas. Para verlas: QT_QPA_PLATFORM=windows.
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import re
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from PyQt5.QtCore import QSettings, Qt  # noqa: E402
+from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
+
+import analisis  # noqa: E402
+import conversor_qvd as cqvd  # noqa: E402
+import conversor_qvd_gui as gui  # noqa: E402
+
+app = QApplication.instance() or QApplication(["test"])
+mensajes: list[tuple[str, str]] = []
+
+
+def _fake(_parent, title, text, *_a, **_k):
+    mensajes.append((title, text))
+    return QMessageBox.Ok
+
+
+for _name in ("information", "warning", "critical"):
+    setattr(QMessageBox, _name, staticmethod(_fake))
+
+
+def agrandar(src: Path, dst: Path, veces: int) -> None:
+    """Crea un QVD válido repitiendo `veces` la tabla de filas de `src`."""
+    raw = src.read_bytes()
+    hdr = cqvd.parse_qvd_header(src)
+    size = hdr.no_of_records * hdr.record_byte_size
+    rows = raw[hdr.record_offset : hdr.record_offset + size]
+    xml_end = raw.index(b"</QvdTableHeader>")
+    xml, medio = raw[:xml_end], raw[xml_end : hdr.record_offset]
+    xml = re.sub(rb"<NoOfRecords>\d+<", b"<NoOfRecords>%d<" % (hdr.no_of_records * veces), xml)
+    pos = xml.rindex(b"<Length>")
+    xml = xml[:pos] + re.sub(rb"<Length>\d+<", b"<Length>%d<" % (size * veces), xml[pos:], count=1)
+    with dst.open("wb") as fp:
+        fp.write(xml + medio)
+        for _ in range(veces):
+            fp.write(rows)
+
+
+def crear_qvd(dst: Path, campos: dict[str, tuple[str, list]]) -> Path:
+    """QVD mínimo: por campo, tipo declarado y un valor por fila (int, float, str, None o (número, texto)).
+
+    Un campo sin vacíos usa Bias 0; con vacíos, Bias -2, como los que genera QlikView.
+    """
+    import struct
+
+    def simbolo(v) -> bytes:
+        if isinstance(v, tuple) and isinstance(v[0], int):
+            return b"\x05" + struct.pack("<i", v[0]) + v[1].encode() + b"\0"
+        if isinstance(v, tuple):
+            return b"\x06" + struct.pack("<d", v[0]) + v[1].encode() + b"\0"
+        if isinstance(v, int):
+            return b"\x01" + struct.pack("<i", v)
+        return b"\x02" + struct.pack("<d", v) if isinstance(v, float) else b"\x04" + v.encode() + b"\0"
+
+    filas = len(next(iter(campos.values()))[1])
+    tablas, xml, bit, registros = b"", "", 0, [0] * filas
+    for nombre, (tipo, valores) in campos.items():
+        unicos = list(dict.fromkeys(v for v in valores if v is not None))
+        bias = -2 if None in valores else 0
+        indice = {v: k - bias for k, v in enumerate(unicos)}
+        tabla, ancho = b"".join(map(simbolo, unicos)), max(1, (len(unicos) - 1 - bias).bit_length())
+        for i, v in enumerate(valores):
+            registros[i] |= (0 if v is None else indice[v]) << bit
+        xml += (f"<QvdFieldHeader><FieldName>{nombre}</FieldName><BitOffset>{bit}</BitOffset><BitWidth>{ancho}</BitWidth>"
+                f"<Bias>{bias}</Bias><NumberFormat><Type>{tipo}</Type><nDec>0</nDec></NumberFormat>"
+                f"<NoOfSymbols>{len(unicos)}</NoOfSymbols><Offset>{len(tablas)}</Offset><Length>{len(tabla)}</Length></QvdFieldHeader>")
+        tablas, bit = tablas + tabla, bit + ancho
+    ancho = (bit + 7) // 8
+    dst.write_bytes((f'<?xml version="1.0" encoding="UTF-8"?><QvdTableHeader><TableName>T</TableName><Fields>{xml}</Fields>'
+                     f"<Compression></Compression><RecordByteSize>{ancho}</RecordByteSize><NoOfRecords>{filas}</NoOfRecords>"
+                     f"<Offset>{len(tablas)}</Offset><Length>{ancho * filas}</Length></QvdTableHeader>\r\n").encode()
+                    + b"\0" + tablas + b"".join(r.to_bytes(ancho, "little") for r in registros))
+    return dst
+
+
+FILAS = 1_200
+TEXTOS = 640
+
+
+def crear_catalogo(dst: Path) -> Path:
+    """Catálogo de productos inventado: enteros, textos con tildes, fechas, un campo dual y uno con vacíos.
+
+    Hay comas en los textos para que el separador sugerido no sea la coma.
+    """
+    rnd = random.Random(7)
+    cosas = ["Agenda", "Alfajor", "Colección de sellos", "Edición ilustrada", "Lámpara", "Mate", "Ñandú de paño", "Té", "Yerba"]
+    detalles = ["clásico", "liviano", "reforzado", "de exhibición", "premium", "económico", "doble, con funda", "mini", "familiar"]
+    colores = ["rojo", "azul", "verde", "negro", "blanco", "gris", "natural", "marrón", "celeste"]
+    textos = [f"{c} {d} {k}" for c in cosas for d in detalles for k in colores]
+    rnd.shuffle(textos)
+    # Las primeras filas usan todos los textos: la cantidad de distintos no depende del azar.
+    descripciones = textos[:TEXTOS] + [rnd.choice(textos[:TEXTOS]) for _ in range(FILAS - TEXTOS)]
+    fechas = [43_466 + rnd.randrange(2_500) + rnd.randrange(86_400) / 86_400 for _ in range(313)]
+    return crear_qvd(dst, {
+        "COD_PRODUCTO": ("FIX", [10_001 + i for i in range(FILAS)]),
+        "DESCRIPCION": ("UNKNOWN", descripciones),
+        "FECHA_ALTA": ("TIMESTAMP", [rnd.choice(fechas) for _ in range(FILAS)]),
+        "VIGENTE": ("UNKNOWN", [rnd.choice([(1, "1"), (1, "1"), (0, "0")]) for _ in range(FILAS)]),
+        "COD_CATEGORIA": ("FIX", [rnd.choice([None, *range(1, 169)]) for _ in range(FILAS)]),
+        "ORDEN": ("FIX", [rnd.randrange(60) for _ in range(FILAS)]),
+        "COD_DEPOSITO": ("FIX", [rnd.randrange(1, 6) for _ in range(FILAS)]),
+    })
+
+
+def procesar(qvd: Path, out: Path, fmt: str = "parquet", comp: str = "none", **extra) -> dict:
+    return cqvd.process_qvd_file(qvd, out, "zstd", 128, False, False, False, False, 1000, False,
+                                 output_format=fmt, csv_compression=comp, **extra)
+
+
+preguntas_sep: list = []
+respuesta_sep = ["continue"]
+
+
+def ventana(out: Path, *qvds: Path) -> "gui.MainWindow":
+    mensajes.clear()
+    w = gui.MainWindow()
+    preguntas_sep.clear()
+    w._ask_delimiter_conflict = lambda texto, info, sug: (preguntas_sep.append((texto, info, sug)), respuesta_sep[0])[1]
+    w._ask_existing_outputs = lambda _rutas: "replace"  # sin esto, el aviso espera un clic que nadie hace
+    w.show()
+    w._add_input_paths([str(q) for q in qvds])
+    w.txt_out_dir.setText(str(out))
+    return w
+
+
+def esperar(cond, seg: float = 90.0) -> None:
+    fin = time.time() + seg
+    while not cond():
+        assert time.time() < fin, "tiempo de espera agotado"
+        app.processEvents()
+        time.sleep(0.005)
+
+
+def soltar(w) -> None:
+    """Oculta la ventana con todas sus tareas detenidas: destruirla con un hilo activo cierra el proceso."""
+    w._closing = True  # nada nuevo arranca al procesar las señales pendientes
+    w._delim_timer.stop()
+    w._stop_quick_workers()
+    for worker in (w._worker, w._detect_worker, w._scan_worker):
+        if worker is not None:
+            worker.cancel_event.set()
+            worker.wait()
+    w.hide()
+
+
+def convertir(w) -> None:
+    w.start_batch(inspect_only=False)
+    esperar(lambda: w._worker is None)
+
+
+def test_ui01_exportar_en_uso(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp, chico)
+    convertir(w)
+    destino = tmp / "campos.csv"
+    destino.mkdir()  # abrirlo para escribir da PermissionError, igual que un archivo en uso
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(destino), ""))
+    w._export_results_csv()
+    assert mensajes and "No se pudo guardar" in mensajes[-1][1], mensajes
+
+
+def test_ui02_homonimos(tmp: Path, chico: Path, grande: Path) -> None:
+    rutas = []
+    for carpeta in ("a", "b"):
+        (tmp / carpeta).mkdir()
+        q = tmp / carpeta / "MISMO.qvd"
+        q.write_bytes(chico.read_bytes())
+        rutas.append(q)
+    for fmt, comp, ext in (("parquet", "none", ".parquet"), ("csv", "zip", ".zip"), ("csv", "gzip", ".csv.gz")):
+        out = tmp / ("out" + ext)
+        w = ventana(out, *rutas)
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData(fmt))
+        w.cmb_csv_compression.setCurrentIndex(w.cmb_csv_compression.findData(comp))
+        w.chk_save_report.setChecked(True)
+        convertir(w)
+        assert [r["status"] for r in w.results] == ["OK", "OK"], w.results
+        assert sorted(p.name for p in out.glob("*" + ext)) == [f"MISMO__a{ext}", f"MISMO__b{ext}"]
+        assert len(list(out.glob("*.report.json"))) == 2
+
+
+def test_ui02_homonimos_cli(tmp: Path, chico: Path, grande: Path) -> None:
+    for carpeta in ("x/igual", "y/igual"):
+        (tmp / carpeta).mkdir(parents=True)
+        (tmp / carpeta / "MISMO.qvd").write_bytes(chico.read_bytes())
+    out = tmp / "out"
+    assert cqvd.main([str(tmp / "x/igual"), str(tmp / "y/igual"), "-o", str(out)]) == 0
+    assert len(list(out.glob("*.parquet"))) == 2
+
+
+def test_ui03_botones(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "out", grande)
+    w.start_batch(inspect_only=False)
+    bloqueados = (w.btn_convert, w.btn_inspect, w.btn_clear_files, w.btn_remove_file, w.btn_uncheck_cols,
+                  w.txt_out_dir, w.chk_verify, w.chk_skip_existing, w.tbl_files, w.tbl_fields)
+    cancelar, activos = w.btn_cancel.isEnabled(), [b for b in bloqueados if b.isEnabled()]
+    w._worker.request_cancel()
+    esperar(lambda: w._worker is None)
+    assert cancelar and not activos, (cancelar, activos)
+    assert not w.btn_cancel.isEnabled() and all(b.isEnabled() for b in bloqueados)
+
+
+def test_ui04_cerrar(tmp: Path, chico: Path, grande: Path) -> None:
+    out = tmp / "out"
+    w = ventana(out, grande)
+    w._confirm_close = lambda: False
+    w.start_batch(inspect_only=False)
+    esperar(lambda: any(out.glob("*.tmp")) if out.exists() else False)
+    w.close()
+    assert w.isVisible(), "debía seguir abierta al responder que no"
+    w._confirm_close = lambda: True
+    w.close()
+    esperar(lambda: not w.isVisible())
+    assert w._worker is None and not list(out.iterdir()), list(out.iterdir())
+
+
+def test_ui05_existentes(tmp: Path, chico: Path, grande: Path) -> None:
+    salida = tmp / f"{chico.stem}.parquet"
+    for respuesta, cambia, estado in (("cancel", False, None), ("skip", False, "SKIPPED"), ("replace", True, "OK")):
+        salida.write_bytes(b"PREVIO")
+        w = ventana(tmp, chico)
+        preguntas: list = []
+        w._ask_existing_outputs = lambda rutas, r=respuesta: (preguntas.append(rutas), r)[1]
+        convertir(w)
+        assert len(preguntas) == 1 and (salida.read_bytes() != b"PREVIO") == cambia, (respuesta, preguntas)
+        assert [r["status"] for r in w.results] == ([estado] if estado else [])
+
+
+def test_ui06_cancelar_no_reemplaza(tmp: Path, chico: Path, grande: Path) -> None:
+    salida = tmp / f"{grande.stem}.parquet"
+    for etapa in ("verifying", "profiling"):
+        salida.write_bytes(b"PREVIO")
+        w = ventana(tmp, grande)
+        w._ask_existing_outputs = lambda _r: "replace"
+        w.start_batch(inspect_only=False)
+        worker = w._worker
+        worker.file_progress.connect(
+            lambda _i, _t, p, e=etapa: worker.request_cancel() if p["stage"] == e else None, Qt.DirectConnection
+        )
+        esperar(lambda: w._worker is None)
+        assert w.results[0]["status"] == "CANCELLED", (etapa, w.results)
+        assert w.lbl_stage.text() == "Proceso cancelado." and w.lbl_header_badge.text() == "Cancelado", w.lbl_stage.text()
+        assert salida.read_bytes() == b"PREVIO", f"reemplazó la salida al cancelar en {etapa}"
+        assert not list(tmp.glob("*.tmp"))
+        assert "output_size_bytes" not in w.results[0] and "verification" not in w.results[0]
+
+
+def test_ui12_deshabilitados(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp, chico)
+    for boton in (w.btn_cancel, w.btn_autodetect):
+        boton.setEnabled(True)
+        app.processEvents()
+        activo = boton.grab().toImage()
+        boton.setEnabled(False)
+        app.processEvents()
+        nuevo = boton.grab().toImage()
+        assert activo.pixel(8, activo.height() // 2) != nuevo.pixel(8, nuevo.height() // 2), boton.text()
+
+
+def con_html(src: Path, dst: Path, renombrar: bool = False) -> None:
+    """Copia `src` con etiquetas HTML en DESCRIPCION; opcionalmente ORDEN pasa a llamarse DESCRIPCION_LIMPIO."""
+    raw = bytearray(src.read_bytes())
+    hdr = cqvd.parse_qvd_header(src)
+    fh = next(f for f in hdr.fields if f.name == "DESCRIPCION")
+    ini = hdr.symbol_base_offset + fh.offset
+    partes = []
+    for simbolo in bytes(raw[ini : ini + fh.length]).split(b"\x00")[:-1]:
+        tag, texto = simbolo[:1], simbolo[1:]
+        partes.append(tag + (b"<b>" + b"x" * (len(texto) - 7) + b"</b>" if len(texto) > 7 else texto))
+    raw[ini : ini + fh.length] = b"\x00".join(partes) + b"\x00"
+    xml_end = raw.index(b"\x00")
+    xml = bytes(raw[:xml_end])
+    if renombrar:
+        xml = xml.replace(b"<FieldName>ORDEN<", b"<FieldName>DESCRIPCION_LIMPIO<")
+    dst.write_bytes(xml + bytes(raw[xml_end:]))
+
+
+def fila_campo(w, nombre: str):
+    for r in range(w.tbl_fields.rowCount()):
+        if w.tbl_fields.item(r, 2).text() == nombre:
+            return w.tbl_fields.item(r, 1), w.tbl_fields.item(r, 5).text()
+    raise AssertionError(nombre)
+
+
+def test_ui07_separador(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp, chico)
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+    w.cmb_csv_sep.setCurrentIndex(w.cmb_csv_sep.findData("__custom__"))
+    for malo in ("", " ", '"', "ñ", "0", "a", ".", "-", ":", ";;"):
+        w.txt_csv_sep_custom.setText(malo)
+        assert w.lbl_sep_error.text(), repr(malo)
+        mensajes.clear()
+        w.start_batch(inspect_only=False)
+        assert w._worker is None and mensajes, repr(malo)
+    for i, bueno in enumerate(("#", "~", "/", "\\t", "\\")):
+        w.txt_csv_sep_custom.setText(bueno)
+        w.txt_out_dir.setText(str(tmp / str(i)))
+        assert not w.lbl_sep_error.text(), repr(bueno)
+        convertir(w)
+        assert w.results[0]["status"] == "OK", (bueno, w.results)
+
+
+def test_ui08_errores(tmp: Path, chico: Path, grande: Path) -> None:
+    truncado, vacio = tmp / "truncado.qvd", tmp / "vacio.qvd"
+    truncado.write_bytes(chico.read_bytes()[:-500])
+    vacio.write_bytes(b"")
+    w = ventana(tmp, truncado, vacio)
+    assert not w.items and mensajes[-1][1].count("dañado o incompleto") == 2, mensajes
+    # También si se daña después de agregarlo a la lista.
+    q = tmp / "luego.qvd"
+    q.write_bytes(chico.read_bytes())
+    w = ventana(tmp / "out", q)
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+    q.write_bytes(chico.read_bytes()[:-500])
+    convertir(w)
+    assert "dañado o incompleto" in w.lbl_result_msg.text() and w.lbl_result_msg.isVisibleTo(w)
+    assert "[Error]" in w.cmb_result_file.currentText(), w.cmb_result_file.currentText()
+    assert "QvdCorruptError" in w.txt_log.toPlainText()
+    assert w.progress_bar.property("estado") == "error" and "1 con error" in w.lbl_stage.text()
+
+
+def test_ui09_textos_completos(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp, chico)
+    w.resize(w.minimumSize())
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+    w.cmb_csv_sep.setCurrentIndex(w.cmb_csv_sep.findData("__custom__"))
+    app.processEvents()
+    for c in (w.cmb_format, w.cmb_csv_sep, w.cmb_csv_compression, w.cmb_csv_quoting):
+        assert c.width() >= c.sizeHint().width(), (c.objectName(), c.width(), c.sizeHint().width())
+    for tabla in (w.tbl_files, w.tbl_fields):
+        for c in range(tabla.columnCount()):
+            necesario = max(tabla.sizeHintForColumn(c), tabla.horizontalHeader().sectionSizeHint(c))
+            assert tabla.columnWidth(c) >= necesario, (tabla.objectName(), c, tabla.columnWidth(c), necesario)
+
+
+def test_ui10_atajos(tmp: Path, chico: Path, grande: Path) -> None:
+    claves = {s.key().toString() for s in gui.MainWindow().findChildren(gui.QShortcut)}
+    assert {"Ctrl+O", "Ctrl+Return", "Shift+Esc", "F1", "Del"} <= claves, claves
+
+
+def test_ui11_nombres_accesibles(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp, chico)
+    tipos = (gui.QLineEdit, gui.QComboBox, gui.QTableWidget, gui.LogView, gui.QProgressBar)
+    sin_nombre = [x for t in tipos for x in w.findChildren(t) if not x.accessibleName()]
+    assert not sin_nombre, sin_nombre
+
+
+def test_ui13_limpieza_no_disponible(tmp: Path, chico: Path, grande: Path) -> None:
+    q = tmp / "html.qvd"
+    con_html(chico, q, renombrar=True)
+    w = ventana(tmp / "out", q)
+    for campo, motivo in (("DESCRIPCION", "(ya existe)"), ("COD_CATEGORIA", "(no es texto)"), ("FECHA_ALTA", "(no es texto)")):
+        casilla, texto = fila_campo(w, campo)
+        assert not casilla.flags() & Qt.ItemIsUserCheckable and texto == motivo, (campo, texto)
+    assert fila_campo(w, "VIGENTE")[0].flags() & Qt.ItemIsUserCheckable
+    w.items[0].clean_cols = {"DESCRIPCION"}  # si igual llegara al motor, Resultados lo informa
+    convertir(w)
+    assert w.results[0]["clean_html_skipped"] == ["DESCRIPCION"]
+    assert "DESCRIPCION" in w.lbl_result_msg.text() and w.lbl_result_msg.isVisibleTo(w)
+
+
+def test_ui14_perfilado_equivalente(tmp: Path, chico: Path, grande: Path) -> None:
+    salida = tmp / "t.parquet"
+    valores = {
+        "enteros": ["1", "20", None, "300"], "ceros": ["007", "12", None, "0"], "si_no": ["s", "n", None, "S"],
+        "fechas": ["2024-01-02", "03/04/2024", None, "2024-05-06"], "decimales": ["1,5", "2.5", None, "3"],
+        "texto": ["hola", "", "ñandú", None], "nulos": [None] * 4,
+        "instantes": ["2024-01-02 10:00:00", None, "2024-01-03 11:30:00", "2024-01-02 10:00:00"],
+    }
+    cqvd.pq.write_table(cqvd.pa.table({k: cqvd.pa.array(v * 50, cqvd.pa.string()) for k, v in valores.items()}), salida)
+    con = cqvd.duckdb.connect()
+    for col in valores:
+        a, b = (cqvd._classify_varchar_column(con, cqvd._sql_str(salida), col, 200, g) for g in (False, True))
+        assert a == b, (col, a, b)
+    con.close()
+
+
+def test_ui15_autodetectar(tmp: Path, chico: Path, grande: Path) -> None:
+    q = tmp / "html.qvd"
+    con_html(chico, q)
+    w = ventana(tmp / "out", q)
+    w.items[0].clean_cols = {"VIGENTE"}
+    w._run_autodetect()
+    assert w.btn_cancel.isEnabled()
+    w.btn_cancel.click()
+    esperar(lambda: w._detect_worker is None)
+    assert w.items[0].clean_cols == {"VIGENTE"} and "cancelada" in w.lbl_stage.text(), w.lbl_stage.text()
+    w._run_autodetect()
+    esperar(lambda: w._detect_worker is None)
+    assert w.items[0].clean_cols == {"VIGENTE", "DESCRIPCION"}, w.items[0].clean_cols
+    assert not w.btn_cancel.isEnabled()
+
+
+def test_ui16_mensajes(tmp: Path, chico: Path, grande: Path) -> None:
+    otro = tmp / "otro.qvd"
+    otro.write_bytes(chico.read_bytes())
+    w = ventana(tmp / "out", chico, otro)
+    assert w.lbl_stage.text() == "2 archivos listos para convertir.", w.lbl_stage.text()
+    (tmp / "out").mkdir()
+    (tmp / "out" / "otro.parquet").write_bytes(b"PREVIO")
+    w.chk_skip_existing.setChecked(True)
+    convertir(w)
+    assert "1 convertido, 1 omitido" in w.lbl_stage.text(), w.lbl_stage.text()
+    for filtro, aviso in ((w.txt_res_filter, w.lbl_results_empty), (w.txt_field_filter, w.lbl_fields_empty)):
+        filtro.setText("zzz")
+        assert not aviso.isHidden() and "Ningún campo" in aviso.text()
+        filtro.setText("")
+        assert aviso.isHidden()
+
+
+def test_ui17_inspeccionar_no_crea_carpeta(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "no_existe" / "sub", chico)
+    w.start_batch(inspect_only=True)
+    esperar(lambda: w._worker is None)
+    assert w.results[0]["status"] == "OK" and not (tmp / "no_existe").exists()
+
+
+def test_ui19_formato_argentino(tmp: Path, chico: Path, grande: Path) -> None:
+    assert cqvd.format_number(1234567.891, 2) == "1.234.567,89" and cqvd._format_size(38154) == "37,26 KB"
+    w = ventana(tmp, chico)
+    convertir(w)
+    destino = tmp / "campos.csv"
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(destino), ""))
+    w._export_results_csv()
+    assert destino.read_text(encoding="utf-8-sig").startswith("Columna;QVD XML;")
+
+
+def test_version(tmp: Path, chico: Path, grande: Path) -> None:
+    assert cqvd.__version__ in gui.MainWindow().windowTitle()
+
+
+def test_encabezados_alineados(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp, chico)
+    convertir(w)
+    lados = int(Qt.AlignLeft | Qt.AlignRight | Qt.AlignHCenter)
+    for tabla in (w.tbl_files, w.tbl_fields, w.tbl_results):
+        for c in range(tabla.columnCount()):
+            titulo = tabla.horizontalHeaderItem(c).textAlignment() & lados
+            dato = tabla.item(0, c).textAlignment() & lados or int(Qt.AlignLeft)
+            assert titulo == dato, (tabla.objectName(), c, titulo, dato)
+
+
+def test_recomendaciones(tmp: Path, chico: Path, grande: Path) -> None:
+    casos = (
+        ("INTEGER (óptimo; opcional SMALLINT)", "rango=[-1, 3573]", "INTEGER", "Óptimo; opcional SMALLINT · rango -1 a 3573"),
+        ("VARCHAR (óptimo)", "len=3..84, ~652 distintos", "VARCHAR", "Óptimo · largo 3 a 84, unos 652 valores distintos"),
+        ("BOOLEAN (o TINYINT/INTEGER)", "valores=['0', '1']", "BOOLEAN", "También TINYINT/INTEGER · valores: '0', '1'"),
+        ("string (convertible a BOOLEAN)", "", "BOOLEAN", "Todos los valores son de tipo sí o no"),
+        ("string (CSV UTF-8)", "", "string", ""),
+        ("timestamp[us] (óptimo)", "", "timestamp[us]", "Óptimo"),
+        ("100% NULL", "", "100% NULL", ""),
+        ("DATE", "fechas en texto, len=8..10", "DATE", "Fechas en texto, largo 8 a 10"),
+    )
+    for rec, notas, tipo, detalle in casos:
+        assert gui._split_recommendation(rec, notas) == (tipo, detalle), gui._split_recommendation(rec, notas)
+    w = ventana(tmp, chico)
+    convertir(w)
+    etiquetas = {
+        w.tbl_results.item(r, 0).text(): tuple(w.tbl_results.item(r, c).data(gui.TAG_ROLE) for c in (3, 5))
+        for r in range(w.tbl_results.rowCount())
+    }
+    assert etiquetas["COD_PRODUCTO"] == ("123", "123") and etiquetas["VIGENTE"] == ("ABC", "S/N"), etiquetas
+    assert etiquetas["FECHA_ALTA"] == ("FECHA", "FECHA") and etiquetas["DESCRIPCION"] == ("ABC", "ABC"), etiquetas
+    assert w.kpi_size_sub.text().startswith("Reducción del ") and w.kpi_verify_sub.text() == "0 diferencias en 1.200 filas"
+
+
+def test_barra_inferior(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "out", chico)
+    app.processEvents()
+    ejecutar, cierre = (w.btn_inspect, w.btn_convert), (w.btn_back, w.btn_new_batch)
+    assert all(b.isVisible() for b in ejecutar) and not any(b.isVisible() for b in cierre)
+    assert not w.progress_bar.isVisible() and w.lbl_note.text() == f"1.200 filas · {cqvd._format_size(chico.stat().st_size)}", w.lbl_note.text()
+    w.start_batch(inspect_only=False)
+    assert w.progress_bar.isVisible() and w.btn_cancel.isVisible()
+    w.tabs.setCurrentWidget(w.tab_results)
+    assert w.btn_cancel.isVisible() and not w.btn_new_batch.isVisible()
+    esperar(lambda: w._worker is None)
+    assert all(b.isVisible() for b in cierre) and not any(b.isVisible() for b in (*ejecutar, w.btn_cancel, w.progress_bar))
+    assert w.lbl_header_badge.text() == "Completado" and str(tmp / "out") in w.lbl_note.text()
+    w.btn_back.click()
+    assert w.lbl_header_badge.text() == "Preparado" and "listo" in w.lbl_stage.text() and w.btn_convert.isVisible()
+    w.tabs.setCurrentWidget(w.tab_results)
+    assert w.lbl_stage.text() == "Finalizado: 1 convertido.", w.lbl_stage.text()
+    w.cmb_format.setCurrentIndex(1)
+    w.btn_new_batch.click()
+    assert not w.items and not w.results and w.tbl_results.rowCount() == 0 and w.kpi_rows.text() == "—"
+    assert w.tabs.currentWidget() is w.tab_setup and w.cmb_format.currentData() == "csv" and w.txt_out_dir.text()
+
+
+def test_atajo_no_relanza(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp, chico)
+    atajo = next(s for s in w.findChildren(gui.QShortcut) if s.key().toString() == "Ctrl+Return")
+    w.tabs.setCurrentWidget(w.tab_results)
+    atajo.activated.emit()
+    assert w._worker is None
+    w.tabs.setCurrentWidget(w.tab_setup)
+    atajo.activated.emit()
+    assert w._worker is not None
+    esperar(lambda: w._worker is None)
+
+
+def test_resumen_del_lote(tmp: Path, chico: Path, grande: Path) -> None:
+    otro = tmp / "otro.qvd"
+    otro.write_bytes(chico.read_bytes())
+    w = ventana(tmp / "out", chico, otro)
+    otro.write_bytes(chico.read_bytes()[:-500])
+    convertir(w)
+    barra = w.res_subtabs.tabBar()
+    assert barra.isTabVisible(0) and w.res_subtabs.currentIndex() == 0 and w.tbl_batch.rowCount() == 2
+    estados = {w.tbl_batch.item(r, 0).text(): w.tbl_batch.item(r, 1).text() for r in range(2)}
+    assert estados == {chico.name: "Convertido", "otro.qvd": "Error"}, estados
+    for fila in (1, 0):
+        w.tbl_batch.selectRow(fila)
+        assert w.cmb_result_file.currentIndex() == fila
+    w.cmb_result_file.setCurrentIndex(1)
+    assert w.tbl_batch.currentRow() == 1
+    w = ventana(tmp / "uno", chico)
+    convertir(w)
+    assert not w.res_subtabs.tabBar().isTabVisible(0) and w.res_subtabs.currentIndex() == 1
+
+
+def test_recuerda_opciones(tmp: Path, chico: Path, grande: Path) -> None:
+    def ajustes() -> QSettings:
+        return QSettings(str(tmp / "prefs.ini"), QSettings.IniFormat)
+
+    salida = tmp / "salida, con; signos"
+    salida.mkdir()
+    w = gui.MainWindow(ajustes())
+    w.show()
+    w.resize(1100, 720)
+    w.txt_out_dir.setText(str(salida))
+    w.cmb_format.setCurrentIndex(1)
+    w.cmb_csv_sep.setCurrentIndex(w.cmb_csv_sep.findData("__custom__"))
+    w.txt_csv_sep_custom.setText("#")
+    w.chk_verify.setChecked(False)
+    w.close()
+    n = gui.MainWindow(ajustes())
+    assert n.txt_out_dir.text() == str(salida) and n.cmb_format.currentData() == "csv"
+    assert n._resolve_selected_csv_sep() == "#" and n.size() == w.size(), (n.size(), w.size())
+    assert n.chk_verify.isChecked(), "la verificación siempre arranca activada"
+    salida.rmdir()
+    assert gui.MainWindow(ajustes()).txt_out_dir.text() == ""
+
+
+def test_tablas_a_la_par(tmp: Path, chico: Path, grande: Path) -> None:
+    def comparar(w, caso: str) -> None:
+        for _ in range(3):
+            app.processEvents()
+        izq, der = (t.mapTo(w, t.rect().topLeft()).y() for t in (w.tbl_files, w.tbl_fields))
+        assert izq == der, (caso, izq, der)
+        altos = {t.horizontalHeader().height() for t in (w.tbl_files, w.tbl_fields)}
+        assert len(altos) == 1, (caso, altos)
+
+    w = ventana(tmp)
+    comparar(w, "sin archivos")
+    w._add_input_paths([str(chico)])
+    comparar(w, "con archivo")
+    assert w.lbl_files_meta.text() == "1 archivo · 1 incluido", w.lbl_files_meta.text()
+    w.resize(w.minimumSize())
+    comparar(w, "tamaño mínimo")
+    w.txt_field_filter.setText("zzz")
+    assert w.lbl_fields_empty.isVisible()
+    comparar(w, "filtro sin coincidencias")
+
+
+def con_separadores(src: Path, dst: Path) -> None:
+    """Copia `src` poniendo punto y coma, comillas y saltos de línea dentro de los textos de DESCRIPCION."""
+    raw = bytearray(src.read_bytes())
+    hdr = cqvd.parse_qvd_header(src)
+    fh = next(f for f in hdr.fields if f.name == "DESCRIPCION")
+    ini = hdr.symbol_base_offset + fh.offset
+    partes = []
+    for simbolo in bytes(raw[ini : ini + fh.length]).split(b"\x00")[:-1]:
+        tag, texto = simbolo[:1], simbolo[1:]
+        if len(texto) > 4 and texto[:3].isascii() and not 0x80 <= texto[3] <= 0xBF:
+            texto = b';"\n' + texto[3:]
+        partes.append(tag + texto)
+    raw[ini : ini + fh.length] = b"\x00".join(partes) + b"\x00"
+    dst.write_bytes(bytes(raw))
+
+
+def test_csv_excel(tmp: Path, chico: Path, grande: Path) -> None:
+    import csv
+    import gzip
+    import io
+    import zipfile
+
+    import pyarrow as pa
+
+    raro = tmp / "raro.qvd"
+    con_separadores(chico, raro)
+    for comp in ("none", "zip", "gzip", "zstd"):
+        w = ventana(tmp / comp, raro)
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+        w.cmb_csv_sep.setCurrentIndex(w.cmb_csv_sep.findData(";"))
+        w.cmb_csv_compression.setCurrentIndex(w.cmb_csv_compression.findData(comp))
+        convertir(w)
+        res = w.results[0]
+        assert res["status"] == "OK" and res["verification"]["mismatches"] == 0, (comp, res.get("status"))
+        ruta = Path(res["output_path"])
+        if comp == "zip":
+            datos = zipfile.ZipFile(ruta).read(zipfile.ZipFile(ruta).namelist()[0])
+        elif comp == "gzip":
+            datos = gzip.decompress(ruta.read_bytes())
+        elif comp == "zstd":
+            datos = pa.CompressedInputStream(str(ruta), "zstd").read()
+        else:
+            datos = ruta.read_bytes()
+        assert datos.startswith(cqvd.UTF8_BOM), (comp, datos[:8])
+        filas = list(csv.reader(io.StringIO(datos.decode("utf-8-sig"), newline=""), delimiter=";"))
+        assert filas[0][0] == "COD_PRODUCTO" and len(filas) == FILAS + 1, (comp, filas[0][:2], len(filas))
+        assert {len(f) for f in filas} == {7}, (comp, {len(f) for f in filas})
+        assert any(f[1].startswith(';"\n') for f in filas[1:]), comp
+
+
+def a_csv(w, sep: str = ";") -> None:
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+    w._select_csv_sep(sep)
+
+
+def revisado(w) -> None:
+    esperar(lambda: w._delim_state()[0] != "pendiente" and w._scan_worker is None)
+
+
+def test_separador_en_los_datos(tmp: Path, chico: Path, grande: Path) -> None:
+    raro = tmp / "raro.qvd"
+    con_separadores(chico, raro)
+    # Parquet no revisa nada; al pasar a CSV se revisa en segundo plano.
+    w = ventana(tmp / "a", raro)
+    app.processEvents()
+    assert w._scan_worker is None and not w.w_csv_check.isVisibleTo(w)
+    a_csv(w)
+    revisado(w)
+    texto = w.lbl_sep_check.text()
+    assert "«;» aparece dentro de 429 textos distintos de DESCRIPCION" in texto, texto
+    assert "saltos de línea en DESCRIPCION" in texto, texto
+    assert w.btn_use_sep.isVisibleTo(w) and w.btn_use_sep.text() == "Usar TAB", w.btn_use_sep.text()
+    # Cambiar de separador no vuelve a leer el archivo.
+    w._select_csv_sep("~")
+    app.processEvents()
+    assert w._scan_worker is None and w.lbl_sep_check.text().startswith("✓ «~» no aparece"), w.lbl_sep_check.text()
+    w._select_csv_sep(";")
+    w.btn_use_sep.click()
+    assert w._resolve_selected_csv_sep() == "\t" and w.lbl_sep_check.text().startswith("✓ TAB"), w.lbl_sep_check.text()
+    w.close()
+
+    # Al convertir con un separador que aparece, pregunta; "Usar" convierte con el sugerido.
+    w = ventana(tmp / "b", raro)
+    a_csv(w)
+    revisado(w)
+    respuesta_sep[0] = "use"
+    try:
+        convertir(w)
+    finally:
+        respuesta_sep[0] = "continue"
+    assert len(preguntas_sep) == 1 and preguntas_sep[0][2] == "\t", preguntas_sep
+    salida = Path(w.results[0]["output_path"])
+    assert salida.read_bytes()[3:].split(b"\n")[0].count(b"\t") == 6, salida.read_bytes()[:80]
+    # Con un separador libre no pregunta.
+    w._select_csv_sep("~")
+    w.chk_skip_existing.setChecked(False)
+    w._ask_existing_outputs = lambda _r: "replace"
+    preguntas_sep.clear()
+    convertir(w)
+    assert not preguntas_sep and w.results[0]["status"] == "OK", preguntas_sep
+    # Cancelar en la pregunta no convierte.
+    w._select_csv_sep(";")
+    respuesta_sep[0] = "cancel"
+    try:
+        w.start_batch(inspect_only=False)
+    finally:
+        respuesta_sep[0] = "continue"
+    assert w._worker is None and len(preguntas_sep) == 1
+    w.close()
+
+    # Si la revisión no terminó, lo dice antes de convertir.
+    w = ventana(tmp / "c", raro)
+    a_csv(w)
+    respuesta_sep[0] = "cancel"
+    try:
+        w.start_batch(inspect_only=False)
+    finally:
+        respuesta_sep[0] = "continue"
+    assert w._worker is None and "no terminó" in preguntas_sep[0][0], preguntas_sep
+    revisado(w)
+    w.close()
+
+
+def test_separador_revision_detener_y_cerrar(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp, grande)
+    a_csv(w)
+    esperar(lambda: w._scan_worker is not None and w._delim_progress is not None)
+    assert w.btn_scan_ctl.isVisibleTo(w) and w.btn_scan_ctl.text() == "Detener revisión"
+    w.btn_scan_ctl.click()
+    esperar(lambda: w._scan_worker is None)
+    assert w._delim_state()[0] == "pendiente" and "detenida" in w.lbl_sep_check.text(), w.lbl_sep_check.text()
+    assert w.btn_scan_ctl.text() == "Revisar"
+    # Cerrar con la revisión en curso: la detiene y cierra cuando el hilo terminó.
+    w.btn_scan_ctl.click()
+    esperar(lambda: w._scan_worker is not None)
+    w.close()
+    esperar(lambda: not w.isVisible() and w._scan_worker is None, 30)
+
+
+def test_guia_desde_la_ayuda(tmp: Path, chico: Path, grande: Path) -> None:
+    from PyQt5.QtGui import QDesktopServices
+
+    abiertas = []
+    original = QDesktopServices.openUrl
+    QDesktopServices.openUrl = staticmethod(lambda url: abiertas.append(url.toLocalFile()) or True)
+    try:
+        assert gui._guide_path() is not None, "la guía tiene que estar junto al programa"
+        ayuda = gui.HelpDialog()
+        ayuda.btn_guide.click()
+        assert len(abiertas) == 1 and abiertas[0].endswith(gui.GUIDE_NAME), abiertas
+        ayuda.close()
+        # Sin guía al lado, el botón no aparece.
+        guardada, gui._guide_path = gui._guide_path, lambda: None
+        try:
+            assert not hasattr(gui.HelpDialog(), "btn_guide")
+        finally:
+            gui._guide_path = guardada
+    finally:
+        QDesktopServices.openUrl = original
+
+
+def zip_portable(tmp: Path, version: str, con_guia: bool = True) -> Path:
+    import zipfile
+
+    destino = tmp / f"ConversorQVD-{version}-portable-win64.zip"
+    with zipfile.ZipFile(destino, "w") as z:
+        z.writestr("ConversorQVD/ConversorQVD.exe", "exe " + version)
+        z.writestr("ConversorQVD/_internal/base_library.zip", "lib")
+        if con_guia:
+            z.writestr(f"ConversorQVD/{gui.GUIDE_NAME}", "guia")
+    return destino
+
+
+def info_local(zip_path: Path, version: str, sha: str = "") -> "gui.actualizacion.ReleaseInfo":
+    import hashlib
+
+    act = gui.actualizacion
+    return act.release_from_json({
+        "tag_name": f"v{version}", "html_url": "https://example.invalid/release", "body": "- **Novedad** de prueba",
+        "assets": [{
+            "name": zip_path.name, "browser_download_url": zip_path.as_uri(), "size": zip_path.stat().st_size,
+            "digest": "sha256:" + (sha or hashlib.sha256(zip_path.read_bytes()).hexdigest()),
+        }],
+    })
+
+
+def test_actualizacion_motor(tmp: Path, chico: Path, grande: Path) -> None:
+    import threading
+
+    act = gui.actualizacion
+    assert act.parse_version("v0.10.2") == (0, 10, 2) and act.is_newer("0.10.0", "0.9.9") and not act.is_newer("v0.3.1", "0.3.1")
+    for malo, motivo in (({"tag_name": "v1.0.0", "assets": []}, "no tiene el ZIP"),
+                         ({"tag_name": "v1.0.0", "assets": [{"name": "ConversorQVD-1.0.0-portable-win64.zip",
+                                                             "browser_download_url": "x"}]}, "SHA-256")):
+        try:
+            act.release_from_json(malo)
+            raise AssertionError("tenía que fallar")
+        except act.UpdateError as exc:
+            assert motivo in str(exc), exc
+    zp = zip_portable(tmp, "9.0.0")
+    avance = []
+    assert act.download_asset(info_local(zp, "9.0.0"), tmp / "bajado.zip", progress=lambda d, t: avance.append((d, t)))
+    assert (tmp / "bajado.zip").read_bytes() == zp.read_bytes() and avance[-1][0] == zp.stat().st_size
+    carpeta = act.prepare_update(tmp / "bajado.zip", tmp / "trabajo")
+    assert (carpeta / "ConversorQVD.exe").read_text() == "exe 9.0.0" and (carpeta / gui.GUIDE_NAME).exists()
+    # SHA distinto: no deja nada descargado.
+    try:
+        act.download_asset(info_local(zp, "9.0.0", sha="0" * 64), tmp / "malo.zip")
+        raise AssertionError("tenía que fallar")
+    except act.UpdateError as exc:
+        assert "SHA-256" in str(exc) and not (tmp / "malo.zip").exists() and not (tmp / "malo.zip.part").exists()
+    cancelar = threading.Event()
+    cancelar.set()
+    assert act.download_asset(info_local(zp, "9.0.0"), tmp / "cancelado.zip", cancel_event=cancelar) is False
+    # Un ZIP sin la guía no se instala.
+    (tmp / "sg").mkdir()
+    sin_guia = zip_portable(tmp / "sg", "9.0.0", con_guia=False)
+    try:
+        act.prepare_update(sin_guia, tmp / "trabajo2")
+        raise AssertionError("tenía que fallar")
+    except act.UpdateError as exc:
+        assert gui.GUIDE_NAME in str(exc), exc
+
+
+def test_actualizacion_ventana(tmp: Path, chico: Path, grande: Path) -> None:
+    act = gui.actualizacion
+    original_fetch, original_launch, original_quit = act.fetch_latest, act.launch_updater, gui.QApplication.quit
+    zp = zip_portable(tmp, "9.0.0")
+    w = ventana(tmp)
+    preguntas, lanzados = [], []
+    w._ask_update = lambda owner, info, puede: (preguntas.append((info.version, puede)), respuesta[0])[1]
+    try:
+        # Misma versión: lo dice y no pregunta.
+        igual = zip_portable(tmp, gui.cqvd.__version__)
+        act.fetch_latest = lambda timeout=15.0: info_local(igual, gui.cqvd.__version__)
+        assert w.btn_update.text().endswith("Actualizar") and not hasattr(gui.HelpDialog(w), "btn_update")
+        w.btn_update.click()
+        assert not preguntas and mensajes and "última versión" in mensajes[-1][1], mensajes
+        # Sin conexión: muestra el motivo.
+        def sin_red(timeout=15.0):
+            raise act.UpdateError("No se pudo consultar GitHub. Revisá la conexión a internet.")
+        act.fetch_latest = sin_red
+        w.check_for_updates()
+        assert "conexión" in mensajes[-1][1], mensajes
+        # Versión nueva desde el código fuente: no se puede instalar sola.
+        act.fetch_latest = lambda timeout=15.0: info_local(zp, "9.0.0")
+        respuesta = ["later"]
+        w.check_for_updates()
+        assert preguntas == [("9.0.0", False)], preguntas
+        # Desde el .exe y aceptando: descarga, comprueba y deja lanzado el reemplazo.
+        app_dir = tmp / "Portable"
+        app_dir.mkdir()
+        w._can_self_update = lambda: True
+        w._app_dir = lambda: app_dir
+        act.launch_updater = lambda *a, **k: lanzados.append(a)
+        gui.QApplication.quit = staticmethod(lambda: None)
+        respuesta = ["install"]
+        w.check_for_updates()
+        assert preguntas[-1] == ("9.0.0", True) and len(lanzados) == 1, (preguntas, lanzados)
+        destino, carpeta, version, pid = lanzados[0]
+        assert destino == app_dir and version == "9.0.0" and pid == gui.os.getpid()
+        assert (carpeta / "ConversorQVD.exe").read_text() == "exe 9.0.0" and not w.isVisible()
+    finally:
+        act.fetch_latest, act.launch_updater = original_fetch, original_launch
+        gui.QApplication.quit = original_quit
+        gui.shutil.rmtree(act.WORK_DIR, ignore_errors=True)
+
+
+def test_tarjetas_resumen(tmp: Path, chico: Path, grande: Path) -> None:
+    """Las cinco tarjetas del resumen tienen su ícono verde y los textos centrados."""
+    w = ventana(tmp, chico)
+    iconos = {i.kind for i in w.findChildren(gui.KpiIcon)}
+    assert iconos == set(gui.KpiIcon.KINDS), iconos
+    for lbl in (w.kpi_rows, w.kpi_size, w.kpi_verify, w.kpi_time, w.kpi_clean, w.kpi_rows_sub, w.kpi_clean_sub):
+        assert lbl.alignment() & Qt.AlignHCenter, lbl.text()
+    icono = w.findChild(gui.KpiIcon, "kpi_icon_verificacion")
+    img = icono.grab().toImage()
+    verde = sum(
+        1
+        for x in range(img.width())
+        for y in range(img.height())
+        if img.pixelColor(x, y).green() > img.pixelColor(x, y).red() + 40
+    )
+    assert verde > 20, verde  # el dibujo es verde, no solo el fondo claro
+
+
+def _csv_de_zip(ruta: Path) -> tuple[list[str], bytes]:
+    import zipfile
+
+    with zipfile.ZipFile(ruta) as z:
+        assert z.testzip() is None
+        return z.namelist(), z.read(z.namelist()[0])
+
+
+def test_zip_paralelo(tmp: Path, chico: Path, grande: Path) -> None:
+    """El ZIP por bloques tiene que dar el mismo CSV con 1 o varios hilos, con zlib-ng o con zlib."""
+    import random
+    import zipfile
+
+    rnd = random.Random(5)
+    datos = "".join(f"{i};{rnd.random()};texto ñandú {rnd.randint(0, 10**9)}\n" for i in range(140_000)).encode()
+    assert len(datos) > 3 * cqvd._ZIP_BLOCK_BYTES
+    rapido_original = cqvd._zlib_fast
+    try:
+        for con_ng in ((True, False) if rapido_original is not None else (False,)):
+            cqvd._zlib_fast = rapido_original if con_ng else None
+            for hilos in (1, 4):
+                destino = tmp / f"p_{con_ng}_{hilos}.zip"
+                z = cqvd.ParallelZipStream(destino, "datos.csv", threads=hilos)
+                for i in range(0, len(datos), 77_777):  # escrituras de tamaño irregular
+                    z.write(datos[i : i + 77_777])
+                z.close()
+                nombres, leido = _csv_de_zip(destino)
+                assert nombres == ["datos.csv"] and leido == datos, (con_ng, hilos)
+                info = zipfile.ZipFile(destino).infolist()[0]
+                assert info.file_size == len(datos) and info.CRC == cqvd.zlib.crc32(datos)
+        vacio = tmp / "vacio.zip"
+        z = cqvd.ParallelZipStream(vacio, "nada.csv", threads=2)
+        z.close()
+        assert _csv_de_zip(vacio) == (["nada.csv"], b"")
+    finally:
+        cqvd._zlib_fast = rapido_original
+
+
+def test_limpieza_en_procesos(tmp: Path, chico: Path, grande: Path) -> None:
+    """La limpieza repartida en procesos da lo mismo que en uno; si los procesos fallan, sigue en uno."""
+    textos = [f"<p>Nota {i} &amp; <b>más</b></p><br>línea  {i % 7}" for i in range(5000)] + [None, ""]
+    esperado = [cqvd.clean_html_text(v) for v in textos]
+    pool = cqvd.HtmlCleanPool(2)
+    try:
+        assert pool.clean(textos) == esperado and pool.used and pool.fallback_reason is None
+    finally:
+        pool.close()
+    roto = cqvd.HtmlCleanPool(2)
+    roto._pool = cqvd.ProcessPoolExecutor(1)
+    roto._pool.shutdown()  # un pool cerrado falla como uno que no pudo crear procesos
+    assert roto.clean(textos) == esperado and roto.fallback_reason and not roto.used
+    assert cqvd.HtmlCleanPool(0).clean(textos[:10]) == esperado[:10]
+
+
+def test_plan_de_nucleos(tmp: Path, chico: Path, grande: Path) -> None:
+    original = cqvd.os.cpu_count
+    try:
+        for cpus, procesos in ((1, 0), (2, 0), (3, 0), (4, 2), (8, 4), (32, 8)):
+            cqvd.os.cpu_count = lambda c=cpus: c
+            plan = cqvd.plan_parallelism()
+            assert (plan.cpus, plan.workers, plan.zip_threads, plan.clean_processes) == (cpus, cpus, cpus, procesos)
+        cqvd.os.cpu_count = lambda: None
+        assert cqvd.plan_parallelism().workers == 1
+        cqvd.os.cpu_count = lambda: 8
+        assert cqvd.plan_parallelism(1).clean_processes == 0 and cqvd.plan_parallelism(1).zip_threads == 1
+        assert cqvd.plan_parallelism(99).workers == 8 and cqvd.plan_parallelism(0).workers == 8
+    finally:
+        cqvd.os.cpu_count = original
+
+
+def test_un_nucleo_igual_que_todos(tmp: Path, chico: Path, grande: Path) -> None:
+    """Con --workers 1 y con todos los núcleos, el CSV ZIP con HTML limpio es idéntico."""
+    q = tmp / "html.qvd"
+    con_html(grande, q)
+    minimo = cqvd.PARALLEL_CLEAN_MIN_TEXTS
+    cqvd.PARALLEL_CLEAN_MIN_TEXTS = 1  # fuerza los procesos aunque el archivo de prueba es chico
+    try:
+        salidas = {}
+        for workers in (1, 0):
+            out = tmp / f"w{workers}"
+            rep = cqvd.process_qvd_file(
+                q, out, "snappy", 1, False, False, False, True, 1000, False,
+                clean_html_cols=["DESCRIPCION"], output_format="csv", csv_compression="zip", workers=workers,
+            )
+            assert rep["status"] == "OK" and rep["verification"]["mismatches"] == 0, rep.get("error")
+            salidas[workers] = _csv_de_zip(out / "html.zip")[1]
+            par = rep["parallel"]
+            if workers == 1:
+                assert par["zip_threads"] == 1 and par["clean_processes"] == 0
+            elif (cqvd.os.cpu_count() or 1) >= 4:
+                assert par["clean_processes"] >= 2 and "clean_fallback" not in par, par
+        assert salidas[1] == salidas[0] and b"DESCRIPCION_LIMPIO" in salidas[0][:500]
+    finally:
+        cqvd.PARALLEL_CLEAN_MIN_TEXTS = minimo
+
+
+def test_cli_workers(tmp: Path, chico: Path, grande: Path) -> None:
+    out = tmp / "out"
+    assert cqvd.main([str(chico), "-o", str(out), "--format", "csv", "--csv-compression", "zip", "--workers", "1"]) == 0
+    assert _csv_de_zip(out / f"{chico.stem}.zip")[0] == [f"{chico.stem}.csv"]
+
+
+def _duck(parquet: Path, sql: str):
+    import duckdb
+
+    return duckdb.connect().execute(sql.replace("@", f"read_parquet('{parquet.as_posix()}')")).fetchone()
+
+
+def _parquet(qvd: Path, out: Path, **kw) -> Path:
+    rep = cqvd.process_qvd_file(qvd, out, "zstd", 1, False, False, True, True, 0, False, **kw)
+    assert rep["status"] == "OK", rep.get("error")
+    return Path(rep["output_path"])
+
+
+def _qvd_sintetico(dst: Path) -> None:
+    """QVD de 6 filas con casos límite: nulos, vacío, constante, texto con tildes, duales y fechas."""
+    import struct
+
+    def i4(*v): return [b"\x01" + struct.pack("<i", x) for x in v]
+    def tx(*v): return [b"\x04" + x.encode() + b"\0" for x in v]
+    campos = [  # nombre, formato, símbolos, índice por fila (None = nulo)
+        ("NUM", "UNKNOWN", i4(-5, 0, 10, 20), [0, 1, 1, 2, 3, None]),
+        ("DEC", "UNKNOWN", [b"\x02" + struct.pack("<d", x) for x in (1.5, 2.5)], [0, 1, 1, 1, 0, 0]),
+        ("TXT", "UNKNOWN", tx("ñandú", "", "a\nb"), [0, 0, 1, 2, None, None]),
+        ("CTE", "UNKNOWN", i4(7), [0] * 6),
+        ("NADA", "UNKNOWN", [], [None] * 6),
+        ("FECHA", "DATE", i4(45000, 45010), [0, 1, 0, 1, 0, None]),
+        ("DUAL", "UNKNOWN", [b"\x05" + struct.pack("<i", 3) + b"tres\0", b"\x05" + struct.pack("<i", 0) + b"cero\0"], [0, 1, 0, 0, 0, 0]),
+        ("ID", "UNKNOWN", i4(*range(6)), list(range(6))),
+    ]
+    xml, simbolos = "", b""
+    for n, (nombre, fmt, sims, _ix) in enumerate(campos):
+        blob = b"".join(sims)
+        xml += (f"<QvdFieldHeader><FieldName>{nombre}</FieldName><BitOffset>{8 * n}</BitOffset><BitWidth>8</BitWidth>"
+                f"<Bias>-2</Bias><NumberFormat><Type>{fmt}</Type><nDec>0</nDec></NumberFormat>"
+                f"<NoOfSymbols>{len(sims)}</NoOfSymbols><Offset>{len(simbolos)}</Offset><Length>{len(blob)}</Length></QvdFieldHeader>")
+        simbolos += blob
+    filas = b"".join(bytes(0 if ix[r] is None else ix[r] + 2 for *_x, ix in campos) for r in range(6))
+    cab = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<QvdTableHeader><TableName>T</TableName>"
+           f"<Fields>{xml}</Fields><Compression></Compression><RecordByteSize>{len(campos)}</RecordByteSize>"
+           f"<NoOfRecords>6</NoOfRecords><Offset>{len(simbolos)}</Offset><Length>{len(filas)}</Length></QvdTableHeader>\r\n")
+    dst.write_bytes(cab.encode() + b"\0" + simbolos + filas)
+
+
+def test_estadisticas_casos_limite(tmp: Path, chico: Path, grande: Path) -> None:
+    q = tmp / "limite.qvd"
+    _qvd_sintetico(q)
+    s = {x.name: x for x in analisis.compute_field_stats(q)}
+    n = s["NUM"]
+    assert (n.nulls, n.distinct, n.minimum, n.maximum, n.median, n.mean, n.zeros, n.negatives) == (1, 4, -5, 20, 0, 5, 2, 1)
+    assert (n.top_value, n.top_count) == (0, 2)
+    assert (s["DEC"].median, s["DEC"].minimum) == (2.0, 1.5), "con cantidad par se promedian los dos centrales"
+    t = s["TXT"]
+    assert (t.kind, t.nulls, t.distinct, t.len_min, t.len_max, t.empties, t.len_mean) == ("texto", 2, 3, 0, 5, 1, 13 / 4)
+    assert (s["CTE"].notice, s["NADA"].notice, s["ID"].notice, n.notice) == ("Constante", "Vacío", "Posible clave", "")
+    assert s["NADA"].nulls == 6 and s["ID"].top_value is None
+    assert (str(s["FECHA"].minimum), str(s["FECHA"].maximum), s["FECHA"].kind) == ("2023-03-15", "2023-03-25", "fecha")
+    assert (s["DUAL"].kind, s["DUAL"].len_min, s["DUAL"].top_value) == ("texto", 4, "tres")
+    p = analisis.preview_rows(q)
+    assert p.rows == 6 and p.columns[0] == [-5, 0, 0, 10, 20, None] and p.columns[2] == ["ñandú", "ñandú", "", "a\nb", None, None]
+    assert p.columns[4] == [None] * 6 and p.columns[6][1] == "cero"
+    assert analisis.estimate_output_size(q, "csv") > 0
+
+
+def test_estadisticas_contra_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
+    for q in (chico, grande):
+        pq_out = _parquet(q, tmp / "out")
+        for s in analisis.compute_field_stats(q):
+            c = f'"{s.name}"'
+            ref = _duck(pq_out, f"SELECT count(*), count(*) - count({c}), count(DISTINCT {c}), min({c}), max({c}) FROM @")
+            assert (s.rows, s.nulls, s.distinct) == ref[:3], (s, ref)
+            if s.kind != "texto":
+                assert (s.minimum, s.maximum) == ref[3:], (s, ref)
+            if s.kind == "numero":
+                med, avg = _duck(pq_out, f"SELECT median({c}), avg({c}) FROM @")
+                assert s.median == med and abs(s.mean - avg) <= 1e-9 * max(1, abs(avg)), (s, med, avg)
+            if s.kind == "texto":
+                assert (s.len_min, s.len_max) == _duck(pq_out, f"SELECT min(length({c})), max(length({c})) FROM @")
+            if s.top_count:
+                assert s.top_count == _duck(pq_out, f"SELECT max(n) FROM (SELECT count(*) n FROM @ WHERE {c} IS NOT NULL GROUP BY {c})")[0]
+
+
+def test_estadisticas_cancelar(tmp: Path, chico: Path, grande: Path) -> None:
+    ev = cqvd.threading.Event()
+    ev.set()
+    assert analisis.compute_field_stats(grande, ev) is None and analisis.preview_rows(grande, cancel_event=ev) is None
+
+
+def test_vista_previa_tabla_grande(tmp: Path, chico: Path, grande: Path) -> None:
+    """Con tablas de símbolos grandes se leen solo los primeros: debe dar lo mismo que leerlas completas."""
+    completa = analisis.preview_rows(chico)
+    limite, analisis._BIG_TABLE_BYTES = analisis._BIG_TABLE_BYTES, 0
+    try:
+        assert analisis.preview_rows(chico) == completa and completa.rows == 100
+        assert analisis.estimate_output_size(chico, "csv") > 0
+    finally:
+        analisis._BIG_TABLE_BYTES = limite
+
+
+def test_estimacion(tmp: Path, chico: Path, grande: Path) -> None:
+    real = _parquet(chico, tmp / "pq").stat().st_size
+    assert 0.6 < analisis.estimate_output_size(chico, "parquet", "zstd") / real < 1.6
+    for comp in ("none", "zip", "gzip", "zstd"):
+        real = _parquet(chico, tmp / comp, output_format="csv", csv_compression=comp).stat().st_size
+        est = analisis.estimate_output_size(chico, "csv", csv_compression=comp)
+        assert 0.6 < est / real < 1.6, (comp, est, real)
+
+
+def _estimado(w) -> None:
+    esperar(lambda: w._estimated is not None and w._estimate_worker is None)
+
+
+def test_vistas_del_panel(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "out", chico, grande)
+    w.tbl_files.selectRow(0)
+    w.view_buttons[1].click()
+    assert w.lbl_stats_msg.isVisible() and w.btn_calc_stats.isVisible() and not w.btn_export_stats.isEnabled()
+    assert not w.btn_autodetect.isVisible()
+    w.btn_calc_stats.click()
+    assert w._is_busy() and w.btn_cancel.isEnabled() and not w.btn_convert.isEnabled()
+    esperar(lambda: w._detect_worker is None)
+    campos = len(w.items[0].header.fields)
+    assert w.tbl_stats.rowCount() == campos and not w.lbl_stats_msg.isVisible() and w.btn_export_stats.isEnabled()
+    w.txt_field_filter.setText(w.tbl_stats.verticalHeaderItem(0).text())
+    assert not w.tbl_stats.isRowHidden(0) and w.tbl_stats.isRowHidden(1)
+    w.txt_field_filter.clear()
+    w.tbl_files.selectRow(1)
+    assert w.tbl_stats.rowCount() == 0 and w.lbl_stats_msg.isVisible() and not w.btn_export_stats.isEnabled()
+    w.view_buttons[2].click()
+    esperar(lambda: w.tbl_preview.rowCount() == 100)
+    assert w.tbl_preview.columnCount() == campos
+    texto = next(f.name for f in w.items[1].header.fields if not w.items[1].clean_blocker(f))
+    w.items[1].clean_cols.add(texto)
+    w._refresh_fields_table(w.items[1])
+    assert w.tbl_preview.columnCount() == campos + 1
+    w.view_buttons[0].click()
+    assert w.btn_autodetect.isVisible() and w.fields_stack.currentWidget() is w.tbl_fields
+    w.close()
+
+
+def test_estadisticas_cancelar_desde_ventana(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "out", grande)
+    w.view_buttons[1].click()
+    w.btn_calc_stats.click()
+    w.btn_cancel.click()
+    esperar(lambda: w._detect_worker is None)
+    assert "cancelado" in w.lbl_stage.text() and w.tbl_stats.rowCount() == 0 and w.btn_convert.isEnabled()
+
+
+def test_exportar_estadisticas(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "out", chico)
+    w.view_buttons[1].click()
+    w.btn_calc_stats.click()
+    esperar(lambda: w._detect_worker is None)
+    for nombre, filtro in (("e.csv", "CSV para Excel (*.csv)"), ("e.html", "Página HTML (*.html)")):
+        QFileDialog.getSaveFileName = staticmethod(lambda *a, n=nombre, f=filtro, **k: (str(tmp / n), f))
+        w._export_stats()
+        assert mensajes[-1][0] == "Exportado", mensajes
+    lineas = (tmp / "e.csv").read_text(encoding="utf-8-sig").splitlines()
+    assert lineas[0].startswith("Campo;Tipo;Aviso;Filas;Distintos") and len(lineas) >= 1 + len(w.items[0].header.fields)
+    pagina = (tmp / "e.html").read_text(encoding="utf-8")
+    assert pagina.count("<tr>") == 1 + len(w.items[0].header.fields) and "http" not in pagina
+    (tmp / "ocupado.csv").mkdir()
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(tmp / "ocupado.csv"), "CSV para Excel (*.csv)"))
+    w._export_stats()
+    assert mensajes[-1][0] == "No se pudo exportar", mensajes
+
+
+def test_espacio_en_disco(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "out", chico)
+    _estimado(w)
+    assert "Salida estimada" in w.lbl_estimate.text() and "Libres en" in w.lbl_estimate.text()
+    assert not w.lbl_estimate.property("estado")
+    original, respuesta, preguntas = analisis.free_space, [QMessageBox.No], []
+    QMessageBox.question = staticmethod(lambda _p, titulo, texto, *a, **k: (preguntas.append(titulo), respuesta[0])[1])
+    analisis.free_space = lambda _c: ("X:", 10)
+    try:
+        w._schedule_estimate()
+        _estimado(w)
+        assert w.lbl_estimate.property("estado") == "aviso" and "no alcanzar" in w.lbl_estimate.text()
+        w.start_batch(inspect_only=False)
+        assert w._worker is None and preguntas == ["Puede faltar espacio"]
+        respuesta[0] = QMessageBox.Yes
+        convertir(w)
+        assert w.results[0]["status"] == "OK"
+    finally:
+        analisis.free_space = original
+
+
+def test_tareas_cortas_repetidas(tmp: Path, chico: Path, grande: Path) -> None:
+    """Antes la aplicación se cerraba sola cada tanto al terminar una vista previa o una estimación."""
+    w = ventana(tmp / "out", chico)
+    w.view_buttons[2].click()
+    w._estimate_timer.setInterval(0)
+    for _ in range(60):
+        w._previews.clear()
+        w._refresh_preview_view()
+        w._schedule_estimate()
+        esperar(lambda: w._preview_worker is None and w._estimated is not None and w._estimate_worker is None)
+        assert w.tbl_preview.rowCount() == 100
+    w._previews.clear()
+    w._refresh_preview_view()
+    w._schedule_estimate()
+    w.close()  # cerrar con las tareas en curso
+    assert not w.isVisible()
+
+
+def test_registro_conversion(tmp: Path, chico: Path, grande: Path) -> None:
+    html_qvd = tmp / "html.qvd"
+    _qvd_sintetico(html_qvd)
+    w = ventana(tmp / "out", html_qvd)
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+    w.cmb_csv_compression.setCurrentIndex(w.cmb_csv_compression.findData("zip"))
+    esperar(lambda: w._delim_state()[0] == "listo" and w._scan_worker is None)
+    w.items[0].clean_cols.add("TXT")
+    convertir(w)
+    tareas = {t.title: t for t in w.log.tasks}
+    assert set(tareas) == {"Revisión del separador CSV", "Conversión"}, list(tareas)
+    t = tareas["Conversión"]
+    assert [s.key for s in t.steps] == ["read", "clean", "write", "verify", "profile"]
+    assert all(s.state == "ok" and s.secs is not None for s in t.steps), t.steps
+    assert t.state == "aviso" and [e for e, n in t.notes if "número de: DUAL" in n] == ["aviso"], t.notes
+    assert sum(s.secs for s in t.steps) <= t.secs + 0.5
+    texto = w.txt_log.toPlainText()
+    for parte in ("✓ Limpieza de HTML", "✓ Escritura del CSV y compresión ZIP", "sin diferencias", "Tiempo total:", "TXT_LIMPIO"):
+        assert parte in texto, (parte, texto)
+    assert "RecordByteSize" not in texto and "RecordByteSize" in w.log.technical_text()
+    antes = len(w.log.tasks)
+    convertir(w)
+    assert len(w.log.tasks) > antes, "el registro conserva lo anterior"
+
+
+def test_tipo_sugerido_en_textos(tmp: Path, chico: Path, grande: Path) -> None:
+    """La muestra solo descarta: el tipo sugerido es el mismo que analizando todas las filas."""
+    import duckdb
+
+    n = 50_000  # más que la muestra
+    enteros = [str(i % 900 + 100) for i in range(n)]
+    columnas = {
+        "entero": (enteros, "INTEGER (int32)"),
+        "entero_salvo_el_ultimo": (enteros[:-1] + ["x"], "VARCHAR (óptimo)"),
+        "ceros": (["0" + v for v in enteros], "VARCHAR (mantener: tiene ceros a la izquierda)"),
+        "con_espacios": ([v + " " * 40 for v in enteros], "INTEGER (int32)"),
+        "largo_al_final": (enteros[:-1] + ["9" * 40], "VARCHAR (óptimo)"),
+        "decimal": ([v + ",5" for v in enteros], "DOUBLE / DECIMAL"),
+        "fecha": ([f"{i % 28 + 1:02d}/03/2024" for i in range(n)], "DATE"),
+        "fecha_hora": ([f"2024-03-{i % 28 + 1:02d} 10:20:30" for i in range(n)], "TIMESTAMP"),
+        "bandera": (["S", "N"] * (n // 2), "BOOLEAN (mapeando flags)"),
+        "nulos_y_entero": ([None] * (n - 5) + ["1234"] * 5, "INTEGER (int32)"),
+        "todo_nulo": ([None] * n, "100% NULL"),
+        "texto": ([f"nota número {i} con un texto largo cualquiera" for i in range(n)], "VARCHAR (óptimo)"),
+    }
+    ruta = tmp / "textos.parquet"
+    cqvd.pq.write_table(cqvd.pa.table({k: cqvd.pa.array(v, cqvd.pa.string()) for k, (v, _r) in columnas.items()}), ruta)
+    con, muestra = duckdb.connect(), cqvd._VARCHAR_SAMPLE_ROWS
+    try:
+        for nombre, (valores, esperado) in columnas.items():
+            for agrupar in (False, True):
+                cqvd._VARCHAR_SAMPLE_ROWS = muestra
+                rapido = cqvd._classify_varchar_column(con, cqvd._sql_str(ruta), nombre, n, group_values=agrupar)
+                cqvd._VARCHAR_SAMPLE_ROWS = n
+                completo = cqvd._classify_varchar_column(con, cqvd._sql_str(ruta), nombre, n, group_values=agrupar)
+                assert rapido[1] == esperado and rapido[0] == valores.count(None), (nombre, rapido)
+                assert rapido == completo, (nombre, rapido, completo)
+    finally:
+        cqvd._VARCHAR_SAMPLE_ROWS = muestra
+        con.close()
+
+
+def test_registro_separa_corridas(tmp: Path, chico: Path, grande: Path) -> None:
+    import registro
+
+    log = registro.Log()
+    for titulo, lote in (("Detección de HTML", None), ("Conversión", 1), ("Conversión", 1), ("Estadísticas", None), ("Conversión", 2)):
+        t = log.begin(titulo)
+        t.batch = lote
+        t.finish()
+    partes = log.to_text().split(registro.RULE)
+    # De la más nueva a la más vieja: cada corrida con su preparación, y los archivos de un lote juntos.
+    assert [[l.split("  ")[0] for l in p.splitlines() if l] for p in partes] == [
+        ["Conversión", "Estadísticas"], ["Conversión", "Conversión", "Detección de HTML"]]
+    assert log.to_html().count("─" * 20) >= 1
+    w = ventana(tmp / "out", chico)
+    convertir(w)
+    convertir(w)
+    assert w.txt_log.toPlainText().count(registro.RULE) == 1
+
+
+def test_registro_errores_y_botones(tmp: Path, chico: Path, grande: Path) -> None:
+    roto = tmp / "roto.qvd"
+    roto.write_bytes(chico.read_bytes())
+    w = ventana(tmp / "out", roto)
+    roto.write_bytes(chico.read_bytes()[:-500])
+    convertir(w)
+    t = next(t for t in w.log.tasks if t.title == "Conversión")
+    assert t.state == "error" and [s.state for s in t.steps][:2] == ["error", "pendiente"], t.steps
+    assert "#ff7b72" in w.txt_log.toHtml().lower() and "× Lectura del archivo" in w.txt_log.toPlainText()
+    w.btn_log_copy.click()
+    assert "Copiado" in w.btn_log_copy.text()
+    esperar(lambda: w.btn_log_copy.text() == "Copiar")
+    assert "×" in app.clipboard().text() and "Traceback" not in app.clipboard().text()
+    w.btn_log_tech.click()
+    assert "Traceback" in app.clipboard().text()
+    destino = tmp / "registro.txt"
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(destino), ""))
+    w._save_log()
+    assert "Traceback" in destino.read_text(encoding="utf-8-sig")
+    w._clear_log()
+    assert not w.log.tasks and "Todavía no" in w.txt_log.toPlainText()
+
+
+def test_registro_analisis(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "out", chico)
+    w._run_autodetect()
+    esperar(lambda: w._detect_worker is None)
+    w._run_stats()
+    esperar(lambda: w._detect_worker is None)
+    assert [(t.title, t.state) for t in w.log.tasks] == [("Detección de HTML", "ok"), ("Estadísticas", "ok")]
+    w.tbl_files.selectRow(0)
+    w._run_stats()
+    w._detect_worker.cancel_event.set()
+    esperar(lambda: w._detect_worker is None)
+    assert w.log.tasks[-1].state in ("cancelado", "ok") and not w.log.running
+    import registro
+    assert [registro.format_secs(x) for x in (0.01, 0.34, 42, 77, 7500)] == [
+        "menos de 0,1 s", "0,3 s", "42 s", "1 min 17 s", "2 h 05 min"]
+
+
+def test_texto_html_en_tooltip(tmp: Path, chico: Path, grande: Path) -> None:
+    assert "&lt;b&gt;" in gui._plain_tooltip("<b>x</b>", 100)
+
+
+def test_filtro_formula(tmp: Path, chico: Path, grande: Path) -> None:
+    import filtros as f
+
+    assert f.parse_formula("1 y no (2 O 3)", 3) == ("and", ("cond", 0), ("not", ("or", ("cond", 1), ("cond", 2))))
+    assert f.parse_formula("1 OR 2 AND NOT 3", 3) == ("or", ("cond", 0), ("and", ("cond", 1), ("not", ("cond", 2))))
+    for texto, parte in (("", "Escribí"), ("1 Y", "incompleta"), ("1 2", "falta Y u O"), ("(1 Y 2", "cerrar"),
+                         ("1 Y 2)", "Sobra"), ("1 Y 3", "no existe"), ("1", "no usa la condición 2"), ("1 X 2", "«X»"),
+                         ("Y 1", "antes de «Y»"), ("1 & 2", "«&»"), ("()", "falta una condición")):
+        try:
+            f.parse_formula(texto, 2)
+        except f.FilterError as exc:
+            assert parte in str(exc), (texto, str(exc))
+        else:
+            raise AssertionError(texto)
+    assert [f.parse_number(x) for x in ("1.234,5", "1234.5", "-3", "1.234.567", "0.125", ",5")] == [
+        1234.5, 1234.5, -3, 1234567, 0.125, 0.5]
+    for malo in ("1.234", "abc", "", "1,2,3"):
+        try:
+            f.parse_number(malo)
+        except f.FilterError:
+            continue
+        raise AssertionError(malo)
+    C, F = f.Condition, f.RowFilter
+    tipos = {"F": f.FECHA, "N": f.NUMERO, "T": f.TEXTO}
+    for cond in (C("F", "gt", "31/02/2024"), C("N", "gt", "x"), C("T", "contains", " "), C("Z", "eq", "1"),
+                 C("F", "between", "02/01/2024", "01/01/2024"), C("N", "contains", "1"), C("T", "in", " ; ")):
+        try:
+            f.validate(F((cond,)), tipos)
+        except f.FilterError as exc:
+            assert str(exc).startswith("Condición 1: "), exc
+        else:
+            raise AssertionError(cond)
+
+
+def test_filtro_textos_y_vacios(tmp: Path, chico: Path, grande: Path) -> None:
+    import filtros as f
+
+    textos = ["Finalizado", "FINALIZADO ayer", "<p>finaliz&oacute;</p>", "Finalizó", None, "", "año 50% (a) x.y", "ano",
+              "A&amp;B", "pendiente", " Finalizado ", "a.b"]
+    q = crear_qvd(tmp / "t.qvd", {"T": ("UNKNOWN", textos), "N": ("UNKNOWN", [1, 2.5, None, 4, 5, 6, 7, 8, 9, 10, 11, 12])})
+
+    def filas(*conds, **k) -> list[int]:
+        return f.count_rows(q, f.RowFilter(tuple(conds), **k)).tolist()
+
+    C = f.Condition
+    casos = [
+        (C("T", "contains", "finalizado"), [0, 1, 10]), (C("T", "contains", "finalizado", exact=True), []),
+        (C("T", "contains", "Finalizado", exact=True), [0, 10]), (C("T", "contains", "finalizo"), [2, 3]),
+        (C("T", "contains", "finalizó", exact=True), [2]), (C("T", "contains", "año"), [6]), (C("T", "contains", "ano"), [7]),
+        (C("T", "contains", "50%"), [6]), (C("T", "contains", "(a)"), [6]), (C("T", "contains", "x.y"), [6]),
+        (C("T", "contains", "a&b"), [8]), (C("T", "eq", "finalizado"), [0, 10]), (C("T", "starts", "fin"), [0, 1, 3, 10]),
+        (C("T", "ends", "AYER"), [1]), (C("T", "in", "Ano; PENDIENTE;finalizó"), [3, 7, 9]),
+        (C("T", "in", "ano\r\na&b\r\n"), [7, 8]), (C("T", "empty"), [4, 5]), (C("T", "not_empty"), [0, 1, 2, 3, 6, 7, 8, 9, 10, 11]),
+        (C("T", "ne", "finalizado"), [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]),
+        (C("N", "gt", "2,5"), [3, 4, 5, 6, 7, 8, 9, 10, 11]), (C("N", "eq", "2.5"), [1]), (C("N", "empty"), [2]),
+        (C("N", "ne", "4"), [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11]), (C("N", "in", "4; 2,5; 99"), [1, 3]),
+        (C("N", "in", "4, 5, 6"), [3, 4, 5]), (C("N", "between", "5", "7"), [4, 5, 6]),
+    ]
+    for cond, esperado in casos:
+        assert filas(cond) == esperado, (cond, filas(cond), esperado)
+    t, j = C("T", "contains", "finalizado"), C("N", "gt", "1")
+    assert filas(t, j) == [1, 10] and filas(t, j, mode="any") == [0, 1] + list(range(3, 12))
+    # Un vacío no cumple la condición, así que entra en su negación.
+    assert filas(t, j, mode="formula", formula="NO (1 Y 2)") == [0, 2, 3, 4, 5, 6, 7, 8, 9, 11]
+    try:
+        filas(C("T", "gt", "3"))
+    except f.FilterError as exc:
+        assert exc.field == "T" and exc.kind == f.TEXTO and "de texto" in str(exc), exc
+    else:
+        raise AssertionError("un operador de número sobre textos tiene que avisar")
+    assert f.field_kinds(cqvd.parse_qvd_header(q)) == {"T": f.TEXTO, "N": f.NUMERO}
+
+
+def test_filtro_contra_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
+    import duckdb
+    import filtros as f
+
+    C = f.Condition
+    procesar(chico, tmp)
+    todo = f"read_parquet('{(tmp / 'chico.parquet').as_posix()}')"
+    con = duckdb.connect()
+    fecha = str(con.execute(f"SELECT CAST(quantile_disc(FECHA_ALTA, 0.5) AS DATE) FROM {todo}").fetchone()[0])
+    casos = [
+        ([C("FECHA_ALTA", "gt", fecha)], "all", "", f"CAST(FECHA_ALTA AS DATE) > '{fecha}'"),
+        ([C("FECHA_ALTA", "le", fecha)], "all", "", f"CAST(FECHA_ALTA AS DATE) <= '{fecha}'"),
+        ([C("FECHA_ALTA", "eq", fecha)], "all", "", f"CAST(FECHA_ALTA AS DATE) = '{fecha}'"),
+        ([C("DESCRIPCION", "contains", "cion"), C("COD_CATEGORIA", "gt", "100")], "all", "",
+         "strip_accents(lower(DESCRIPCION)) LIKE '%cion%' AND COD_CATEGORIA > 100"),
+        ([C("DESCRIPCION", "starts", "a"), C("FECHA_ALTA", "ge", fecha), C("VIGENTE", "eq", "1")], "formula",
+         "NOT (1 AND 2) OR 3", f"NOT (coalesce(strip_accents(lower(DESCRIPCION)) LIKE 'a%', false) AND "
+         f"coalesce(CAST(FECHA_ALTA AS DATE) >= '{fecha}', false)) OR coalesce(VIGENTE = '1', false)"),
+    ]
+    for n, (conds, modo, formula, sql) in enumerate(casos):
+        rf = f.RowFilter(tuple(conds), modo, formula)
+        for fmt, comp, ext in (("parquet", "none", "parquet"), ("csv", "none", "csv"), ("csv", "zip", "zip")):
+            r = procesar(chico, tmp / str(n), fmt, comp, row_filter=rf)
+            esperado = con.execute(f"SELECT count(*) FROM {todo} WHERE {sql}").fetchone()[0]
+            assert 0 < esperado < r["source_rows"] and r["no_of_records"] == esperado, (sql, r["no_of_records"], esperado)
+            assert r["status"] == "OK" and r["verification"]["checked_rows"] > 0 and r["output_path"].endswith("chico_filtrado." + ext)
+            assert all(p["total_rows"] == esperado for p in r["profiles"]), r["profiles"]
+        # Mismas filas, mismos valores y mismo orden que la consulta.
+        a = con.execute(f"SELECT * FROM {todo} WHERE {sql}").fetchall()
+        assert a == con.execute(f"SELECT * FROM read_parquet('{(tmp / str(n) / 'chico_filtrado.parquet').as_posix()}')").fetchall()
+
+
+def test_elegir_campos(tmp: Path, chico: Path, grande: Path) -> None:
+    import filtros as f
+
+    completa = procesar(chico, tmp)["output_path"]
+    antes = Path(completa).read_bytes()
+    rf = f.RowFilter((f.Condition("COD_CATEGORIA", "gt", "0"),))
+    for fmt, ext in (("parquet", "parquet"), ("csv", "csv")):
+        r = procesar(chico, tmp, fmt, export_cols=["VIGENTE", "ORDEN"], clean_html_cols=["DESCRIPCION"], row_filter=rf)
+        nombres = ["DESCRIPCION_LIMPIO", "VIGENTE", "ORDEN"]
+        assert [p["name"] for p in r["profiles"]] == nombres and r["verification"]["mismatches"] == 0
+        salida = tmp / f"chico_filtrado.{ext}"
+        if fmt == "parquet":
+            assert cqvd.pq.read_schema(salida).names == nombres
+        else:
+            assert salida.read_text(encoding="utf-8-sig").splitlines()[0].replace('"', "") == ";".join(nombres)
+        assert "DESCRIPCION" in r["excluded_columns"] and "COD_CATEGORIA" in r["excluded_columns"]
+    assert Path(completa).read_bytes() == antes, "la salida completa no se toca"
+    # Sin resultados no se crea nada, ni se modifica una salida filtrada anterior.
+    previa = (tmp / "chico_filtrado.parquet").read_bytes()
+    r = procesar(chico, tmp, row_filter=f.RowFilter((f.Condition("COD_CATEGORIA", "gt", "99999999"),)))
+    assert r["status"] == "NO_ROWS" and (tmp / "chico_filtrado.parquet").read_bytes() == previa and not list(tmp.glob("*.tmp"))
+    for malo in ({"export_cols": []}, {"export_cols": ["NO_EXISTE"]}):
+        try:
+            procesar(chico, tmp / "x", **malo)
+        except ValueError as exc:
+            assert "campo" in str(exc)
+        else:
+            raise AssertionError(malo)
+
+
+def test_filtro_cli(tmp: Path, chico: Path, grande: Path) -> None:
+    import subprocess
+
+    base = [sys.executable, str(Path(cqvd.__file__)), str(chico), "-o", str(tmp)]
+    r = subprocess.run([*base, "--exclude-columns", "descripcion", "--filter", "DESCRIPCION contiene cion", "--filter",
+                        "COD_CATEGORIA > 100", "--filter-combine", "1 AND NOT 2"], capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0 and "Combinación: 1 AND NOT 2" in r.stdout, r.stdout + r.stderr
+    assert "DESCRIPCION" not in cqvd.pq.read_schema(tmp / "chico_filtrado.parquet").names
+    r = subprocess.run([*base, "--filter", "COD_CATEGORIA > 99999999"], capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0 and "SIN FILAS" in r.stdout, r.stdout + r.stderr
+    r = subprocess.run([*base, "--filter", "COD_CATEGORIA parecido a 3"], capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 1 and "No se entiende la condición" in r.stderr, r.stderr
+    assert not (tmp / "chico.parquet").exists()
+
+
+def condicion(w, campo: str, op: str, valor: str = "", valor2: str = "") -> None:
+    fila = w.filter_panel.add_condition()
+    fila.cmb_field.setCurrentText(campo)
+    fila.cmb_op.setCurrentIndex(fila.cmb_op.findData(op))
+    fila.set_list(valor) if op == "in" else fila.txt_value.setText(valor)
+    fila.txt_value2.setText(valor2)
+
+
+def test_vista_filtrar(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "out", chico)
+    w._set_fields_view(gui.FILTER_VIEW)
+    it, panel = w.items[0], w.filter_panel
+    assert panel.lbl_empty.isVisible() and not panel.w_combine.isVisible() and not w.btn_count.isEnabled()
+    condicion(w, "COD_CATEGORIA", "gt", "100")
+    assert len(panel.rows) == 1 and it.is_partial and "parcial" in w.tbl_files.item(0, 1).text()
+    assert w.btn_count.isEnabled() and "Contar filas" in panel.lbl_status.text()
+    condicion(w, "FECHA_ALTA", "ge", "31/02/2020")
+    assert "Condición 2" in panel.lbl_status.text() and not w.btn_count.isEnabled()
+    # Con un error no convierte: lleva a la vista del filtro y explica qué corregir.
+    w._set_fields_view(0)
+    w.start_batch(inspect_only=False)
+    assert w._worker is None and "Condición 2" in mensajes[-1][1] and w.fields_stack.currentIndex() == gui.FILTER_VIEW
+    panel.rows[1].txt_value.setText("01/01/2020")
+    panel.cmb_mode.setCurrentIndex(panel.cmb_mode.findData("formula"))
+    assert panel.txt_formula.text() == "1 Y 2" and panel.txt_formula.isVisible()
+    panel.txt_formula.setText("NO (1 Y 2)")
+    w.btn_count.click()
+    assert not panel.isEnabled() and not w.btn_count.isEnabled() and w.btn_cancel.isEnabled()
+    esperar(lambda: w._detect_worker is None)
+    n = len(it.matched)
+    assert 0 < n < FILAS and f"Cumplen {cqvd.format_number(n)} de 1.200" in panel.lbl_status.text(), panel.lbl_status.text()
+    assert w.log.tasks[-1].title == "Filtro de filas" and w.log.tasks[-1].state == "ok"
+    w._set_fields_view(2)
+    esperar(lambda: w.tbl_preview.rowCount() == min(100, n))
+    # La vista previa es el comienzo de la salida.
+    convertir(w)
+    res = w.results[0]
+    assert res["status"] == "OK" and res["no_of_records"] == n and res["output_path"].endswith("chico_filtrado.parquet"), res
+    salida = cqvd.pq.read_table(res["output_path"])
+    previa = w._previews[w._preview_key(it)]
+    assert previa.columns == [c.to_pylist() for c in salida.slice(0, 100).columns]
+    assert w.kpi_rows.text() == cqvd.format_number(n) and w.kpi_rows_sub.text().startswith("de 1.200")
+    texto = w.txt_log.toPlainText()
+    assert "Filtro de filas" in texto and "Combinación: NO (1 Y 2)" in texto, texto
+    # Al cambiar una condición, lo contado deja de valer.
+    w._set_fields_view(gui.FILTER_VIEW)
+    panel.rows[0].txt_value.setText("200")
+    assert it.matched is None and "Contar filas" in panel.lbl_status.text()
+    w._set_fields_view(2)
+    assert w.tbl_preview.rowCount() == 0 and "tiene un filtro" in w.lbl_preview_msg.text()
+    w._set_fields_view(gui.FILTER_VIEW)
+    fila = panel.rows[0]
+    fila.txt_value.setText("2001")
+    assert panel.rows[0] is fila, "el panel no se rearma mientras se escribe"
+    # Sin resultados.
+    panel.clear_conditions()
+    assert not it.is_partial and "parcial" not in w.tbl_files.item(0, 1).text()
+    condicion(w, "COD_CATEGORIA", "in", "99999998\n99999999")
+    assert "2 valores" in panel.rows[0].btn_list.text()
+    antes = Path(res["output_path"]).read_bytes()
+    w._ask_existing_outputs = lambda _r: "replace"
+    convertir(w)
+    assert w.results[0]["status"] == "NO_ROWS" and "Ninguna fila" in w.lbl_result_msg.text()
+    assert w.lbl_header_badge.text() == "Con avisos" and Path(res["output_path"]).read_bytes() == antes
+    assert "1 sin filas que cumplan el filtro" in w.lbl_stage.text(), w.lbl_stage.text()
+
+
+def test_vista_exportar_campos(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "out", chico, grande)
+    w.tbl_files.selectRow(0)
+    filas = {w.tbl_fields.item(r, 2).text(): r for r in range(w.tbl_fields.rowCount())}
+    w.btn_export_all.click()
+    assert w.items[0].export_cols == [] and w.items[1].export_cols is None and w.btn_export_all.text() == "Exportar todos"
+    w.start_batch(inspect_only=False)
+    assert w._worker is None and "Exportar" in mensajes[-1][1]
+    w.tbl_fields.item(filas["ORDEN"], 0).setCheckState(Qt.Checked)
+    w.tbl_fields.item(filas["DESCRIPCION"], 1).setCheckState(Qt.Checked)
+    assert w.items[0].export_cols == ["ORDEN"] and w.items[0].ordered_clean_cols == ["DESCRIPCION"]
+    esperar(lambda: w._estimated is not None and w._estimate_worker is None)
+    w.items[1].included = False
+    w._set_fields_view(2)
+    esperar(lambda: w.tbl_preview.columnCount() > 0)
+    assert [w.tbl_preview.horizontalHeaderItem(c).text() for c in range(w.tbl_preview.columnCount())] == ["DESCRIPCION_LIMPIO", "ORDEN"]
+    convertir(w)
+    r = w.results[0]
+    assert cqvd.pq.read_schema(r["output_path"]).names == ["DESCRIPCION_LIMPIO", "ORDEN"] and "_filtrado" in r["output_path"]
+    # Inspeccionar no depende de lo elegido.
+    w.start_batch(inspect_only=True)
+    esperar(lambda: w._worker is None)
+    assert len(w.results[0]["profiles"]) == 7
+    w._set_fields_view(0)
+    w.btn_export_all.click()
+    assert w.items[0].export_cols is None and w.btn_export_all.text() == "Exportar ninguno"
+
+
+def test_filtro_cancelar_y_estimar(tmp: Path, chico: Path, grande: Path) -> None:
+    import analisis as a
+    import filtros as f
+
+    w = ventana(tmp / "out", grande)
+    w._set_fields_view(gui.FILTER_VIEW)
+    condicion(w, "DESCRIPCION", "contains", "cion")
+    w.btn_count.click()
+    w._detect_worker.cancel_event.set()
+    esperar(lambda: w._detect_worker is None)
+    assert w.lbl_header_badge.text() == "Cancelado" and w.items[0].matched is None and w.btn_count.isEnabled()
+    esperar(lambda: w._estimated is not None)
+    assert "sin descontar el filtro" in w.lbl_estimate.text()
+    rf = f.RowFilter((f.Condition("DESCRIPCION", "contains", "cion"),))
+    filas = f.count_rows(grande, rf)
+    for fmt in ("parquet", "csv"):
+        r = procesar(grande, tmp, fmt, export_cols=["DESCRIPCION", "ORDEN"], row_filter=rf)
+        est = a.estimate_output_size(grande, fmt, export_cols=["DESCRIPCION", "ORDEN"], row_numbers=filas)
+        real = r["output_size_bytes"]
+        assert r["verification"]["mismatches"] == 0 and r["no_of_records"] == len(filas)
+        assert fmt == "parquet" or 0.7 < est / real < 1.3, (fmt, est, real)
+
+
+def test_diferencias_no_reemplazan(tmp: Path, chico: Path, grande: Path) -> None:
+    """Una salida con diferencias se guarda aparte: la anterior, que puede ser buena, no se toca."""
+    originales = cqvd.verify_parquet_vs_qvd, cqvd.verify_csv_vs_qvd
+
+    def con_falla(original):
+        return lambda *a, **k: {**original(*a, **k), "status": "FAIL", "mismatches": 2,
+                                "details": ["Fila 3, col 'DESCRIPCION': QVD='SECRETO' vs Parquet='OTRO'"]}
+
+    cqvd.verify_parquet_vs_qvd, cqvd.verify_csv_vs_qvd = map(con_falla, originales)
+    try:
+        for fmt, comp, ext in (("parquet", "none", ".parquet"), ("csv", "gzip", ".csv.gz"), ("csv", "zip", ".zip")):
+            previa, aparte = tmp / f"chico{ext}", tmp / f"chico.con_diferencias{ext}"
+            previa.write_bytes(b"PREVIO")
+            r = procesar(chico, tmp, fmt, comp)
+            assert r["status"] == "VERIFY_FAIL" and previa.read_bytes() == b"PREVIO", (ext, r["status"])
+            assert Path(r["output_path"]) == aparte and aparte.stat().st_size > 100, r["output_path"]
+        assert not list(tmp.glob("*.tmp"))
+        w = ventana(tmp / "out", chico)
+        w.chk_save_report.setChecked(True)
+        convertir(w)
+        assert sorted(p.name for p in (tmp / "out").iterdir()) == [
+            "chico.con_diferencias.parquet", "chico.con_diferencias.report.json"]
+        aviso = w.lbl_result_msg.text()
+        assert "chico.con_diferencias.parquet" in aviso and "2 diferencias" in aviso, aviso
+        assert "anterior" not in aviso, "no había una salida anterior"
+        (tmp / "out" / "chico.parquet").write_bytes(b"PREVIO")
+        convertir(w)
+        assert "anterior no se modificó" in w.lbl_result_msg.text(), w.lbl_result_msg.text()
+    finally:
+        cqvd.verify_parquet_vs_qvd, cqvd.verify_csv_vs_qvd = originales
+    assert procesar(chico, tmp)["status"] == "OK" and (tmp / "chico.parquet").read_bytes() != b"PREVIO"
+
+
+def test_aviso_dual(tmp: Path, chico: Path, grande: Path) -> None:
+    """Si un campo guarda número y texto, y el texto no alcanza para recuperar el número, se avisa."""
+    q = crear_qvd(tmp / "d.qvd", {
+        "IMPORTE": ("MONEY", [(1234.5, "$ 1.234,50"), (10.0, "$ 10,00"), None]),
+        "COMA": ("REAL", [(1.5, "1,5"), (2.5, "2,5"), (3.5, "3,5")]),
+        "IGUAL": ("UNKNOWN", [(1, "1"), (0, "0"), (7, "007")]),
+        "MIXTO": ("UNKNOWN", [5, (6, "seis"), 8]),
+        "TEXTO": ("UNKNOWN", ["a", "b", "c"]),
+        "LIBRE": ("UNKNOWN", ["una nota", (1000.0, "1.000"), "otra nota"]),  # texto con algo que parece número
+        "FECHA": ("DATE", [(45000.0, "15/03/2023"), (45001.0, "16/03/2023"), (45002.0, "17/03/2023")]),
+    })
+    for i, (fmt, inspeccion) in enumerate((("parquet", False), ("csv", False), ("parquet", True))):
+        w = ventana(tmp / str(i), q)
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData(fmt))
+        w.start_batch(inspect_only=inspeccion)
+        esperar(lambda: w._worker is None)
+        res = w.results[0]
+        assert res["status"] == "OK" and res["dual_text_columns"] == ["IMPORTE", "COMA", "MIXTO"], res.get("dual_text_columns")
+        aviso = w.lbl_result_msg.text()
+        assert "IMPORTE, COMA, MIXTO" in aviso and "número" in aviso and "1.234" not in aviso, aviso
+        assert w.lbl_header_badge.text() == "Completado" or "aviso" in w.lbl_header_badge.text(), w.lbl_header_badge.text()
+        assert "IMPORTE, COMA, MIXTO" in w.txt_log.toPlainText()
+    perfil = {p["name"]: p for p in procesar(q, tmp)["profiles"]}
+    assert "óptimo" not in perfil["IMPORTE"]["recommendation"], perfil["IMPORTE"]
+    # Lo que no se exporta no se avisa, y un archivo sin el problema tampoco.
+    assert procesar(q, tmp, export_cols=["IGUAL", "TEXTO", "LIBRE", "FECHA"])["dual_text_columns"] == []
+    assert procesar(chico, tmp)["dual_text_columns"] == []
+
+
+def test_ocultar_valores(tmp: Path, chico: Path, grande: Path) -> None:
+    """Al copiar o guardar el registro, los valores de los datos salen ocultos salvo que se destilde."""
+    q = crear_qvd(tmp / "s.qvd", {
+        "CLAVE": ("UNKNOWN", ["zorro]rojo", "gato, 'gris'", "zorro]rojo"]), "MONTO": ("FIX", [777001, 777002, 777003])})
+    original = cqvd.verify_parquet_vs_qvd
+    cqvd.verify_parquet_vs_qvd = lambda *a, **k: {
+        **original(*a, **k), "status": "FAIL", "mismatches": 1, "details": ["Fila 0, col 'CLAVE': QVD='zorro' vs Parquet='puma'"]}
+    try:
+        w = ventana(tmp / "out", q)
+        w._load_filter_panel()
+        w.items[0].row_filter = gui.filtros.RowFilter((gui.filtros.Condition("CLAVE", "contains", "o"),
+                                                       gui.filtros.Condition("MONTO", "ge", "777001")))
+        convertir(w)
+    finally:
+        cqvd.verify_parquet_vs_qvd = original
+    secretos = ("zorro", "gato", "puma", "777001", "777003")
+    assert w.chk_log_hide.isChecked(), "por defecto se ocultan"
+    destino = tmp / "registro.txt"
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(destino), ""))
+    for oculto in (True, False):
+        w.chk_log_hide.setChecked(oculto)
+        w.btn_log_tech.click()
+        copiado = app.clipboard().text()
+        w.btn_log_save.click()
+        assert destino.read_text(encoding="utf-8-sig") == copiado
+        vistos = [s for s in secretos if s in copiado]
+        assert vistos == ([] if oculto else list(secretos)), (oculto, vistos, copiado)
+        for util in ("CLAVE", "MONTO", "s.qvd", "Fila 0", "RecordByteSize"):
+            assert util in copiado, (oculto, util)
+
+
+def test_actualizacion_version_del_zip(tmp: Path, chico: Path, grande: Path) -> None:
+    act = gui.actualizacion
+    assert info_local(zip_portable(tmp, "9.0.0"), "9.0.0").version == "9.0.0"
+    try:
+        info_local(zip_portable(tmp, "8.0.0"), "9.0.0")
+        raise AssertionError("tenía que fallar")
+    except act.UpdateError as exc:
+        assert "8.0.0" in str(exc) and "9.0.0" in str(exc), exc
+
+
+def test_version_en_documentos(tmp: Path, chico: Path, grande: Path) -> None:
+    raiz = Path(__file__).resolve().parents[1]
+    assert f"**Versión {cqvd.__version__}**" in (raiz / "README.md").read_text(encoding="utf-8")
+    cambios = re.findall(r"^## (\S+)", (raiz / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
+    assert cambios[0] == cqvd.__version__, cambios[0]
+
+
+def main() -> int:
+    fallas = 0
+    out = sys.__stdout__
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as base:
+        chico, grande = Path(base) / "chico.qvd", Path(base) / "grande.qvd"
+        # Carpeta propia: no pisa otra corrida ni una actualización real en curso.
+        act = gui.actualizacion
+        act.WORK_DIR, act.RESULT_FILE, act.LOG_FILE = (Path(base) / n for n in ("act", "act.json", "act.log"))
+        crear_catalogo(chico)
+        agrandar(chico, grande, 2000)
+        pruebas = [(n, f) for n, f in globals().items() if n.startswith("test_")]
+        parte = next((a.split("=")[1] for a in sys.argv if a.startswith("--parte=")), "1/1")
+        k, de = map(int, parte.split("/"))
+        for nombre, fn in pruebas[k - 1 :: de]:
+            carpeta = Path(base) / nombre
+            carpeta.mkdir()
+            try:
+                fn(carpeta, chico, grande)
+                print(f"[OK]    {nombre}", file=out, flush=True)
+            except Exception as exc:
+                fallas += 1
+                print(f"[FALLA] {nombre}: {type(exc).__name__}: {str(exc)[:200]}", file=out, flush=True)
+                if "-v" in sys.argv:
+                    traceback.print_exc(file=out)
+            for w in app.topLevelWidgets():
+                if isinstance(w, gui.MainWindow):
+                    soltar(w)
+    print(f"{fallas} falla(s)", file=out, flush=True)
+    return 1 if fallas else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 import argparse
 import csv
@@ -212,6 +212,7 @@ class PreparedColumn:
     sym_tag_counts: dict[int, int]
     is_dual: bool = False
     is_mixed: bool = False
+    loses_number: bool = False  # se exporta el texto de un dual y con él no se recupera el número
     xml_mismatch: Optional[str] = None
     warnings: list[str] = field(default_factory=list)
     avg_bytes_per_symbol: float = 0.0
@@ -648,6 +649,36 @@ def _try_str_or_dual(
     return offsets, str_tags, tag_counts, mv, pa_buf, str_arr
 
 
+def _text_is_number(text: str, number: float) -> bool:
+    """True si el texto de un dual, leído como número, da el mismo valor ('007' y 7, pero no '1,5' y 1.5)."""
+    try:
+        return float(text) == float(number)
+    except ValueError:
+        return False
+
+
+def _dual_loses_number(
+    mv: memoryview, offsets: np.ndarray, str_tags: Optional[np.ndarray], max_samples: int = 1000
+) -> bool:
+    """Revisa una muestra repartida de los duales: ¿alguno tiene un texto del que no se recupera su número?
+
+    Si la mayoría de los valores es solo texto, el campo es de texto: Qlik guarda como dual cualquier texto que
+    parezca un número o una fecha, y perder ese número no importa.
+    """
+    if str_tags is None:
+        return False
+    duals = np.flatnonzero(str_tags != 4)
+    if duals.size * 2 < str_tags.size:
+        return False
+    for i in duals[:: max(1, duals.size // max_samples)]:
+        start, end = int(offsets[i]), int(offsets[i + 1]) - 1
+        fmt, size = ("<i", 5) if str_tags[i] == 5 else ("<d", 9)
+        number = struct.unpack_from(fmt, mv, start + 1)[0]
+        if not _text_is_number(_decode_utf8(bytes(mv[start + size : end]))[0], number):
+            return True
+    return False
+
+
 def _parse_mixed_symbols(
     mm: mmap.mmap, sym_start: int, sym_len: int, nsym: int, field_name: str
 ) -> tuple[list[Any], dict[int, int]]:
@@ -838,6 +869,7 @@ def prepare_symbol_column(mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader) 
                 sym_tag_counts=tag_counts,
                 is_dual=is_dual,
                 is_mixed=is_mixed,
+                loses_number=_dual_loses_number(mv, offsets, str_tags),
                 xml_mismatch=mismatch,
                 warnings=warnings,
                 avg_bytes_per_symbol=avg_b,
@@ -905,6 +937,7 @@ def prepare_symbol_column(mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader) 
             storage_kind="fallback_list",
             sym_tag_counts=tag_counts,
             is_dual=True,
+            loses_number=pa.types.is_string(at) and not all(_text_is_number(v[1], v[0]) for _, v in raw_items),
             avg_bytes_per_symbol=avg_b,
             fallback_values=vals,
         )
@@ -932,6 +965,8 @@ def prepare_symbol_column(mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader) 
         sym_tag_counts=tag_counts,
         is_dual=bool(tags_set & {5, 6}),
         is_mixed=is_mixed,
+        loses_number=tag_counts.get(4, 0) * 2 <= len(raw_items)
+        and any(t in (5, 6) and not _text_is_number(v[1], v[0]) for t, v in raw_items),
         xml_mismatch=mismatch,
         warnings=warnings,
         avg_bytes_per_symbol=avg_b,
@@ -2636,7 +2671,7 @@ def profile_parquet_types(
                 if col.xml_mismatch:
                     extra_notes.append(col.xml_mismatch)
                 if col.is_dual:
-                    extra_notes.append("campo dual Qlik (texto preservado)")
+                    extra_notes.append(_dual_note(col))
                 extra_notes.extend(col.warnings)
 
                 if total_rows == 0:
@@ -2659,6 +2694,8 @@ def profile_parquet_types(
                     null_cnt, rec, data_note = _classify_varchar_column(
                         con, pq_sql, name, total_rows, group_values=_can_group(name)
                     )
+                    if col.loses_number and rec == "VARCHAR (óptimo)":
+                        rec = "VARCHAR (revisar: es un número con formato o una etiqueta)"
                     note_parts = extra_notes + ([data_note] if data_note else [])
                     profiles.append(
                         ColumnProfile(
@@ -2824,6 +2861,10 @@ def profile_parquet_types(
         con.close()
 
 
+def _dual_note(col: PreparedColumn) -> str:
+    return f"campo dual Qlik ({'se exporta el texto; el número se pierde' if col.loses_number else 'texto preservado'})"
+
+
 def inspect_only_qvd(header: QvdHeader, cols: list[PreparedColumn]) -> list[ColumnProfile]:
     """Genera resumen de esquema y recomendaciones preliminares desde símbolos sin escribir Parquet."""
     profiles: list[ColumnProfile] = []
@@ -2836,7 +2877,7 @@ def inspect_only_qvd(header: QvdHeader, cols: list[PreparedColumn]) -> list[Colu
         if col.xml_mismatch:
             notes.append(col.xml_mismatch)
         if col.is_dual:
-            notes.append("campo dual Qlik (texto preservado)")
+            notes.append(_dual_note(col))
         notes.extend(col.warnings)
 
         rec = f"{pq_type} (destino Parquet)"
@@ -2998,6 +3039,7 @@ def _print_profiles_table(profiles: list[ColumnProfile], inspect_mode: bool) -> 
 
 
 PARTIAL_SUFFIX = "_filtrado"
+DIFF_SUFFIX = ".con_diferencias"  # salida que no coincide con el QVD: nunca ocupa el lugar de la buena
 
 
 def assign_output_stems(
@@ -3036,6 +3078,14 @@ def assign_output_stems(
     return stems
 
 
+def describe_dual_text(names: list[str]) -> str:
+    """Aviso para los campos que guardan un número y un texto distinto, de los que se exporta el texto."""
+    return (
+        f"Se exporta el texto y se pierde el número de: {', '.join(names)}. En el QVD, cada valor de "
+        f"{'ese campo' if len(names) == 1 else 'esos campos'} tiene un número y un texto con otro formato."
+    )
+
+
 def process_qvd_file(
     qvd_path: Path,
     output_dir: Optional[Path],
@@ -3069,7 +3119,8 @@ def process_qvd_file(
 
     Si `inspect_only=True`, analiza únicamente cabeceras y símbolos sin escribir archivo de salida.
     Al escribir, usa un archivo temporal `.tmp` y lo renombra con `os.replace` recién después de
-    verificar y perfilar: ante un fallo o una cancelación, la salida anterior queda intacta.
+    verificar y perfilar: ante un fallo o una cancelación, la salida anterior queda intacta. Si la verificación
+    encuentra diferencias (`VERIFY_FAIL`), la salida se guarda aparte, con `DIFF_SUFFIX` en el nombre.
     """
     def _check_cancel() -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -3249,6 +3300,10 @@ def process_qvd_file(
                     c for c in clean_html_cols or [] if c.lower() not in resolved_lower
                 ]
                 prep_secs = time.perf_counter() - t_prep
+
+                report["dual_text_columns"] = [c.header.name for c in cols if c.loses_number and c.header.name not in hidden]
+                if report["dual_text_columns"]:
+                    print(f"[AVISO] {describe_dual_text(report['dual_text_columns'])}")
 
                 if inspect_only:
                     print(f"Inspección de símbolos completada en {format_number(prep_secs, 2)}s (sin escribir salida).")
@@ -3488,6 +3543,14 @@ def process_qvd_file(
             report["profiles"] = [asdict(p) for p in profiles]
 
         _check_cancel()
+        if report["status"] == "VERIFY_FAIL":
+            report["previous_output_kept"] = output_path.exists()
+            final_stem += DIFF_SUFFIX
+            output_path = resolve_output_path(
+                qvd_path, out_base, output_format=fmt, csv_compression=csv_compression, output_stem=final_stem
+            )
+            report["output_path"] = report["parquet_path"] = str(output_path)
+            print(f"La salida tiene diferencias con el QVD: se guarda aparte, como {output_path.name}.")
         # Renombrado atómico: la salida definitiva aparece solo si todas las etapas terminaron.
         os.replace(tmp_output_path, output_path)
         tmp_pending = False
@@ -3895,6 +3958,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         elif status == "OK" and r.get("inspect_only"):
             print(f"  - {name}: INSPECCIONADO ({format_number(r.get('no_of_records', 0))} filas, {dur_txt}{clean_tag})")
+        elif status == "VERIFY_FAIL":
+            print(
+                f"  - {name}: CON DIFERENCIAS ({r['verification']['mismatches']}). Se guardó aparte, como "
+                f"{Path(r['output_path']).name}: no la uses sin revisarla."
+            )
         elif status == "NO_ROWS":
             print(f"  - {name}: SIN FILAS (ninguna de {format_number(r.get('source_rows', 0))} cumple el filtro)")
         else:
