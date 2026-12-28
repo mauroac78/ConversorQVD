@@ -25,6 +25,8 @@ jobs:
           python-version: "3.11"
       - name: Instalar las mismas bibliotecas que el portable
         shell: bash
-        run: python -c "import compilar_portable as c; print(*c.BIBLIOTECAS, sep='\n')" > bibliotecas.txt && python -m pip install --only-binary=:all: -r bibliotecas.txt
+        run: |
+          python -c "import compilar_portable as c; print(*c.BIBLIOTECAS, sep='\n')" > bibliotecas.txt
+          python -m pip install --only-binary=:all: -r bibliotecas.txt
       - name: Pruebas de regresión (parte ${{ matrix.parte }} de 4)
         run: python -B tests/test_regresiones_ui.py --parte=${{ matrix.parte }}/4 -v
