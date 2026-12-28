@@ -165,9 +165,9 @@ def condicion(campo: str, op: str, valor: str) -> None:
 for r in (0, 6):
     w.tbl_fields.item(r, 0).setCheckState(Qt.Unchecked)
 guardar(w, "16_exportar", [
-    encabezado(w.tbl_fields, 0), celda(w.tbl_fields, 0, 2), w.btn_export_all, celda(w.tbl_files, 1, 1),
+    encabezado(w.tbl_fields, 0), celda(w.tbl_fields, 0, 2), w.btn_more, celda(w.tbl_files, 1, 1),
 ], recorte=QRect(0, 96, 1260, 400))
-w.btn_export_all.click()
+w.act_export_all.trigger()
 w.view_buttons[gui.FILTER_VIEW].click()
 condicion("FECHA_ALTA", "gt", "01/01/2021")
 condicion("DESCRIPCION", "contains", "clasico")
@@ -182,6 +182,20 @@ guardar(w, "17_filtrar", [
 ], recorte=QRect(0, 96, 1260, 500))
 panel.clear_conditions()
 w.view_buttons[0].click()
+
+# 18 y 19 · Cambiar un campo y menú de recetas
+dialogo = gui.FieldDialog(w, "PRECIO", "PRECIO_LISTA", "ambos", lambda _nombre, _modo: "")
+dialogo.show()
+pausa()
+dialogo.txt_name.deselect()
+dialogo.grab().save(str(OUT / "18_campo.png"))
+dialogo.reject()
+menu = w.btn_recipes.menu()
+menu.popup(w.btn_recipes.mapToGlobal(QPoint(0, w.btn_recipes.height())))
+pausa()
+menu.grab().save(str(OUT / "19_recetas.png"))
+menu.close()
+print("capturas 18_campo y 19_recetas")
 
 # 3 · Limpieza de HTML
 w._run_autodetect()
@@ -295,7 +309,7 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="0.9.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="1.0.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 

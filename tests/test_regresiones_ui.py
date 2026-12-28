@@ -1,7 +1,7 @@
 """Pruebas de regresión de ConversorQVD.
 
 Uso:  python tests/test_regresiones_ui.py [--parte=1/4] [-v]
-`--parte=k/n` corre solo esa parte, para lanzar varias a la vez; `-v` muestra el detalle de cada falla.
+`--solo=test_a,test_b` corre esas pruebas; `--parte=k/n` corre solo esa parte, para lanzar varias a la vez; `-v` muestra el detalle de cada falla.
 No necesita ningún archivo: los QVD tienen datos inventados y se crean en una carpeta temporal.
 Corre sin mostrar ventanas. Para verlas: QT_QPA_PLATFORM=windows.
 """
@@ -215,7 +215,7 @@ def test_ui02_homonimos_cli(tmp: Path, chico: Path, grande: Path) -> None:
 def test_ui03_botones(tmp: Path, chico: Path, grande: Path) -> None:
     w = ventana(tmp / "out", grande)
     w.start_batch(inspect_only=False)
-    bloqueados = (w.btn_convert, w.btn_inspect, w.btn_clear_files, w.btn_remove_file, w.btn_uncheck_cols,
+    bloqueados = (w.btn_convert, w.btn_inspect, w.btn_clear_files, w.btn_remove_file, w.btn_more,
                   w.txt_out_dir, w.chk_verify, w.chk_skip_existing, w.tbl_files, w.tbl_fields)
     cancelar, activos = w.btn_cancel.isEnabled(), [b for b in bloqueados if b.isEnabled()]
     w._worker.request_cancel()
@@ -1572,8 +1572,8 @@ def test_vista_exportar_campos(tmp: Path, chico: Path, grande: Path) -> None:
     w = ventana(tmp / "out", chico, grande)
     w.tbl_files.selectRow(0)
     filas = {w.tbl_fields.item(r, 2).text(): r for r in range(w.tbl_fields.rowCount())}
-    w.btn_export_all.click()
-    assert w.items[0].export_cols == [] and w.items[1].export_cols is None and w.btn_export_all.text() == "Exportar todos"
+    w.act_export_all.trigger()
+    assert w.items[0].export_cols == [] and w.items[1].export_cols is None and w.act_export_all.text() == "Exportar todos"
     w.start_batch(inspect_only=False)
     assert w._worker is None and "Exportar" in mensajes[-1][1]
     w.tbl_fields.item(filas["ORDEN"], 0).setCheckState(Qt.Checked)
@@ -1592,8 +1592,8 @@ def test_vista_exportar_campos(tmp: Path, chico: Path, grande: Path) -> None:
     esperar(lambda: w._worker is None)
     assert len(w.results[0]["profiles"]) == 7
     w._set_fields_view(0)
-    w.btn_export_all.click()
-    assert w.items[0].export_cols is None and w.btn_export_all.text() == "Exportar ninguno"
+    w.act_export_all.trigger()
+    assert w.items[0].export_cols is None and w.act_export_all.text() == "Exportar ninguno"
 
 
 def test_filtro_cancelar_y_estimar(tmp: Path, chico: Path, grande: Path) -> None:
@@ -1870,6 +1870,394 @@ def test_nivel_de_verificacion_visible(tmp: Path, chico: Path, grande: Path) -> 
     assert w.lbl_verify_title.text() == "Verificación" and w.kpi_verify.text() == "Sin verificar"
 
 
+def con_duales(dst: Path) -> Path:
+    """Ventas inventadas con campos que guardan número y texto, de las tres formas en que los entrega el lector."""
+    n = 300
+    return crear_qvd(dst, {
+        "ID": ("FIX", list(range(n))),
+        "IMPORTE": ("MONEY", [(i % 40 + 0.5, f"$ {i % 40},50") for i in range(n)]),
+        "MES": ("UNKNOWN", [None if i % 7 == 0 else (i % 12 + 1, f"mes {i % 12 + 1}") for i in range(n)]),
+        "MIXTO": ("UNKNOWN", ["sin dato" if i % 5 == 0 else (i % 9 + 300, f"n° {i % 9}") for i in range(n)]),
+        "REVUELTO": ("UNKNOWN", ["s/d" if i % 4 == 0 else 7 if i % 4 == 1 else (2.5, "dos y medio") for i in range(n)]),
+        "FECHA": ("DATE", [(45_000 + i % 30, f"día {i % 30}") for i in range(n)]),
+        "NOTA": ("UNKNOWN", [f"<p>nota {i % 20}</p>" for i in range(n)]),
+    })
+
+
+def test_numero_o_texto(tmp: Path, chico: Path, grande: Path) -> None:
+    q, n = con_duales(tmp / "VENTAS.qvd"), 300
+    hdr = cqvd.parse_qvd_header(q)
+    assert cqvd.find_dual_fields(hdr) == {"IMPORTE", "MES", "MIXTO", "REVUELTO"}
+    esperado = {
+        "IMPORTE": [i % 40 + 0.5 for i in range(n)],
+        "MES": [None if i % 7 == 0 else i % 12 + 1 for i in range(n)],
+        "MIXTO": [None if i % 5 == 0 else i % 9 + 300 for i in range(n)],
+        "REVUELTO": [None if i % 4 == 0 else 7.0 if i % 4 == 1 else 2.5 for i in range(n)],
+    }
+    textos = _parquet(q, tmp / "base")
+    import pyarrow.parquet as pq
+
+    base = pq.read_table(textos)
+    for fmt in ("parquet", "csv"):
+        res = procesar(q, tmp / "num", fmt, dual_modes={c: "numero" for c in esperado}, verify_full=True)
+        assert res["status"] == "OK" and res["verification"]["checked_rows"] == n, res
+        assert res["dual_text_columns"] == [] and res["dual_only_text"] == {"MIXTO": 1, "REVUELTO": 1}, res
+        nulos = {p["name"]: p["null_count"] for p in res["profiles"]}
+        assert nulos["MIXTO"] == 60 and nulos["REVUELTO"] == 75
+    t = pq.read_table(tmp / "num" / "VENTAS.parquet")
+    assert t.schema.names == base.schema.names
+    assert [str(t.schema.field(c).type) for c in esperado] == ["double", "int32", "int32", "double"]
+    assert {c: t[c].to_pylist() for c in esperado} == esperado
+    # Los dos: el texto queda igual y el número va al lado.
+    res = procesar(q, tmp / "ambos", dual_modes={"IMPORTE": "ambos", "MIXTO": "ambos"}, verify_full=True)
+    t = pq.read_table(tmp / "ambos" / "VENTAS.parquet")
+    assert t.schema.names == ["ID", "IMPORTE", "IMPORTE_NUMERO", "MES", "MIXTO", "MIXTO_NUMERO", "REVUELTO", "FECHA", "NOTA"]
+    assert t["IMPORTE"].equals(base["IMPORTE"]) and t["IMPORTE_NUMERO"].to_pylist() == esperado["IMPORTE"]
+    assert "IMPORTE" not in res["dual_text_columns"] and "MES" in res["dual_text_columns"]
+    # Un campo ya numérico admite el pedido; una fecha o un texto sin números, no.
+    assert procesar(q, tmp / "ya", dual_modes={"ID": "numero"})["status"] == "OK"
+    for campo, parte in (("FECHA", "es una fecha"), ("NOTA", "ningún número")):
+        try:
+            procesar(q, tmp / "mal", dual_modes={campo: "numero"})
+            raise SystemError("tenía que fallar")
+        except cqvd.SelectionError as exc:
+            assert parte in str(exc), exc
+    assert not list((tmp / "mal").glob("*"))
+
+
+def test_renombrar_campos(tmp: Path, chico: Path, grande: Path) -> None:
+    import pyarrow.parquet as pq
+
+    from filtros import Condition, RowFilter
+
+    q = con_duales(tmp / "VENTAS.qvd")
+    base = pq.read_table(_parquet(q, tmp / "base"))
+    # Todo junto: intercambiar nombres, filtrar por un campo que no se exporta y limpiar uno oculto.
+    opciones = dict(
+        renames={"ID": "MES", "MES": "ID", "NOTA": "Observación"}, dual_modes={"MES": "ambos"},
+        export_cols=["ID", "MES", "NOTA"], clean_html_cols=["NOTA"], verify_full=True,
+        row_filter=RowFilter((Condition("IMPORTE", "contains", "$ 1"),)),
+    )
+    for fmt in ("parquet", "csv"):
+        res = procesar(q, tmp / "s", fmt, **opciones)
+        assert res["status"] == "OK" and res["verification"]["mismatches"] == 0, res
+        assert [p["name"] for p in res["profiles"]] == ["MES", "ID", "ID_NUMERO", "Observación", "Observación_LIMPIO"]
+    t = pq.read_table(tmp / "s" / "VENTAS_filtrado.parquet")
+    filas = [i for i in range(300) if str(i % 40).startswith("1")]
+    assert t["MES"].to_pylist() == filas and t["ID"].to_pylist() == [base["MES"][i].as_py() for i in filas]
+    assert t["Observación_LIMPIO"][0].as_py() == f"nota {filas[0] % 20}"
+    assert res["renamed_columns"]["NOTA"] == "Observación" and res["clean_html_columns"] == ["Observación"]
+    opciones["export_cols"] = ["ID"]
+    procesar(q, tmp / "oculto", **opciones)
+    assert pq.read_schema(tmp / "oculto" / "VENTAS_filtrado.parquet").names == ["MES", "Observación_LIMPIO"]
+    # Nombres repetidos o vacíos: se rechazan antes de escribir. Los de campos que no se exportan no molestan.
+    for renames, extra in (({"ID": "mes"}, {}), ({"ID": " "}, {}), ({"ID": "MES_NUMERO"}, {"dual_modes": {"MES": "ambos"}}),
+                           ({"ID": "NOTA_LIMPIO"}, {"clean_html_cols": ["NOTA"]}), ({"NO_ESTA": "X"}, {})):
+        try:
+            procesar(q, tmp / "mal", renames=renames, **extra)
+            raise SystemError(f"tenía que fallar: {renames}")
+        except cqvd.SelectionError:
+            pass
+    assert procesar(q, tmp / "bien", renames={"ID": "MES"}, export_cols=["ID"])["status"] == "OK"
+
+
+def test_constancia_y_solo_cambios(tmp: Path, chico: Path, grande: Path) -> None:
+    import hashlib
+
+    import constancia
+
+    q, out = con_duales(tmp / "VENTAS.qvd"), tmp / "s"
+    res = procesar(q, out, only_changed=True)
+    ficha = constancia.read(out / "VENTAS.constancia.json")
+    salida = out / "VENTAS.parquet"
+    assert res["receipt_path"] and ficha["origen"]["sha256"] == hashlib.sha256(q.read_bytes()).hexdigest()
+    assert ficha["salida"]["sha256"] == hashlib.sha256(salida.read_bytes()).hexdigest()
+    assert ficha["salida"]["filas"] == 300 and ficha["verificacion"]["nivel"] == "todas las filas"
+    assert str(tmp) not in json.dumps(ficha), "la constancia no lleva rutas"
+    fecha = salida.stat().st_mtime_ns
+
+    def otra(**extra) -> str:
+        r = procesar(q, out, only_changed=True, **extra)
+        return r.get("skip_reason") or r["status"]
+
+    assert otra() == "unchanged" and salida.stat().st_mtime_ns == fecha
+    assert otra(renames={"ID": "NUMERO"}) == "OK" and otra(renames={"ID": "NUMERO"}) == "unchanged"
+    # Cambia el QVD, falta la salida, se tocó la salida o se rompió la constancia: se vuelve a convertir.
+    os.utime(q, ns=(1, q.stat().st_mtime_ns + 10**9))
+    assert otra() == "OK" and otra() == "unchanged"
+    salida.unlink()
+    assert otra() == "OK"
+    salida.write_bytes(b"x")
+    assert otra() == "OK"
+    (out / "VENTAS.constancia.json").write_text("{", encoding="utf-8")
+    assert otra() == "OK"
+    # Sin pedirla, una constancia que ya existe se actualiza: no puede describir una salida anterior.
+    procesar(q, out, export_cols=["ID"], output_stem="VENTAS")
+    ficha = constancia.read(out / "VENTAS.constancia.json")
+    assert ficha["salida"]["columnas"] == ["ID"] and ficha["salida"]["sha256"] == constancia.sha256(salida)
+    procesar(q, tmp / "sin")
+    assert [p.name for p in (tmp / "sin").iterdir()] == ["VENTAS.parquet"]
+    # Pedir más verificación que la registrada obliga a repetir; un archivo chico ya se compara entero.
+    q2 = tmp / "MUCHAS.qvd"
+    agrandar(q, q2, 30)
+    assert procesar(q2, out, only_changed=True)["verification"]["level"] == "muestra"
+    assert procesar(q2, out, only_changed=True).get("skip_reason") == "unchanged"
+    assert procesar(q2, out, only_changed=True, verify_full=True)["status"] == "OK"
+    assert procesar(q2, out, only_changed=True).get("skip_reason") == "unchanged"
+    # Si el QVD cambia durante la conversión, no se publica una salida que mezcle dos versiones.
+    original = constancia.sha256
+
+    def y_cambia(ruta, *a):
+        os.utime(q, ns=(1, q.stat().st_mtime_ns + 10**9))
+        return original(ruta, *a)
+
+    constancia.sha256 = y_cambia
+    antes = salida.read_bytes()
+    try:
+        procesar(q, out, save_receipt=True)
+        raise SystemError("tenía que fallar")
+    except cqvd.SelectionError as exc:
+        assert "cambió mientras" in str(exc)
+    finally:
+        constancia.sha256 = original
+    assert salida.read_bytes() == antes and not list(out.glob("*.tmp"))
+
+
+def cli(*args) -> "tuple[int, str]":
+    import subprocess
+
+    r = subprocess.run([sys.executable, "-B", str(Path(cqvd.__file__)), *map(str, args)], capture_output=True, timeout=120)
+    return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
+
+
+def test_recetas(tmp: Path, chico: Path, grande: Path) -> None:
+    import pyarrow.parquet as pq
+
+    import recetas
+    from filtros import Condition, RowFilter
+
+    datos, out = tmp / "datos", tmp / "s"
+    datos.mkdir()
+    q = con_duales(datos / "VENTAS.qvd")
+    campos = [fh.name for fh in cqvd.parse_qvd_header(q).fields]
+    archivo = recetas.FileRecipe(
+        "VENTAS.qvd", str(q), campos, ["ID", "IMPORTE", "NOTA"], ["NOTA"],
+        RowFilter((Condition("ID", "between", "10", "19"), Condition("NOTA", "contains", "Ñ", exact=True)), "formula", "1 Y NO 2"),
+        {"ID": "NÚMERO"}, {"IMPORTE": "ambos"},
+    )
+    receta = recetas.Recipe("Ventas del mes", [archivo], str(out), only_changed=True, verify_full=True)
+    ruta = tmp / "ventas.receta.json"
+    recetas.save(receta, ruta)
+    assert recetas.load(ruta) == receta, "se lee igual que se guardó"
+    # Sin rutas, usa las de la receta; la segunda vez no hay cambios.
+    log = tmp / "registros" / "tarea.log"
+    codigo, texto = cli("--recipe", ruta, "--log", log)
+    assert codigo == 0, texto
+    t = pq.read_table(out / "VENTAS_filtrado.parquet")
+    assert t.schema.names == ["NÚMERO", "IMPORTE", "IMPORTE_NUMERO", "NOTA", "NOTA_LIMPIO"] and t.num_rows == 10
+    assert json.loads((out / "VENTAS_filtrado.constancia.json").read_text(encoding="utf-8"))["receta"] == "Ventas del mes"
+    codigo, texto = cli("--recipe", ruta, "--log", log)
+    assert codigo == 0 and "SIN CAMBIOS" in texto, texto
+    assert log.read_text(encoding="utf-8").count("Código de salida: 0") == 2 and "SIN CAMBIOS" in log.read_text(encoding="utf-8")
+    # Otra carpeta: falta un campo → avisa cuál, no convierte y termina con código 1. Lo que no está en la receta se omite.
+    otra = tmp / "otra"
+    otra.mkdir()
+    crear_qvd(otra / "ventas.QVD", {"ID": ("FIX", [1, 2]), "NOTA": ("UNKNOWN", ["a", "b"])})
+    con_duales(otra / "DEMAS.qvd")
+    codigo, texto = cli(otra, "--recipe", ruta, "-o", tmp / "s2", "--log", log)
+    assert codigo == 1 and "falta el campo IMPORTE" in texto and "DEMAS.qvd" in texto, texto
+    assert not (tmp / "s2").exists() and "falta el campo IMPORTE" in log.read_text(encoding="utf-8")
+    # Falta el archivo entero.
+    q.unlink()
+    for args in ((), (datos,)):
+        codigo, texto = cli("--recipe", ruta, *args)
+        assert codigo == 1 and "No se encontró" in texto and "VENTAS.qvd" in texto, texto
+    # Comodines, exportando todo: un campo nuevo se avisa y uno que falta es un error.
+    con_duales(datos / "MES_01.qvd"), con_duales(datos / "MES_02.qvd")
+    recetas.save(recetas.Recipe("Meses", [recetas.FileRecipe("MES_*.qvd", str(datos), campos[:-1])], str(tmp / "s3")), ruta)
+    codigo, texto = cli("--recipe", ruta)
+    assert codigo == 0 and "no estaban al guardar la receta; se exportan: NOTA" in texto, texto
+    assert len(list((tmp / "s3").glob("MES_*.parquet"))) == 2
+    assert recetas.FileRecipe("x", fields=[*campos, "OTRO"]).missing_fields(campos) == ["OTRO"]
+    # La receta no se mezcla con opciones sueltas, y una receta mal escrita no se adivina.
+    codigo, texto = cli("--recipe", ruta, "--format", "csv")
+    assert codigo == 2 and "--format" in texto
+    buena = recetas.to_dict(receta)
+    for cambio in (lambda d: d.update(version=9), lambda d: d["salida"].update(formato="xls"), lambda d: d.update(archivos=[]),
+                   lambda d: d["archivos"][0].update(exprtar=["ID"]), lambda d: d["archivos"][0]["filtro"].update(condiciones=[]),
+                   lambda d: d["archivos"][0]["filtro"]["condiciones"][0].update(operador="??"),
+                   lambda d: d["salida"].update(verificar="sí"), lambda d: d["archivos"][0].update(numero_o_texto={"ID": "x"})):
+        mala = json.loads(json.dumps(buena))
+        cambio(mala)
+        ruta.write_text(json.dumps(mala), encoding="utf-8")
+        try:
+            recetas.load(ruta)
+            raise SystemError(f"tenía que fallar: {mala}")
+        except recetas.RecipeError as exc:
+            assert ruta.name in str(exc)
+    ruta.write_text("hola", encoding="utf-8")
+    codigo, texto = cli("--recipe", ruta)
+    assert codigo == 2 and "mal escrita" in texto, texto
+
+
+def test_cli_renombrar_y_dual(tmp: Path, chico: Path, grande: Path) -> None:
+    import pyarrow.parquet as pq
+
+    q = con_duales(tmp / "VENTAS.qvd")
+    codigo, texto = cli(q, "-o", tmp / "s", "--rename", "id=CLAVE", "--dual", "IMPORTE=numero", "--columns", "ID,IMPORTE", "--receipt")
+    assert codigo == 0, texto
+    assert pq.read_schema(tmp / "s" / "VENTAS_filtrado.parquet").names == ["CLAVE", "IMPORTE"]
+    assert (tmp / "s" / "VENTAS_filtrado.constancia.json").exists()
+    for args in (("--rename", "ID"), ("--rename", "NADA=X"), ("--dual", "ID=otro")):
+        codigo, texto = cli(q, "-o", tmp / "s", *args)
+        assert codigo == 1 and "ERROR" in texto, texto
+
+
+def editar_campo(w, fila: int, nombre: str, dual: str = "") -> str:
+    """Abre la ventana del campo, la completa y acepta; devuelve el error que mostraba, si no se podía aceptar."""
+    visto = []
+
+    def completar(d) -> int:
+        d.txt_name.setText(nombre)
+        if dual:
+            d.cmb_dual.setCurrentIndex(d.cmb_dual.findData(dual))
+        visto.append((d.lbl_error.text(), d.cmb_dual is not None))
+        return d.Accepted if d.btn_ok.isEnabled() else d.Rejected
+
+    original = gui.FieldDialog.exec_
+    gui.FieldDialog.exec_ = completar
+    try:
+        w._edit_field(fila)
+    finally:
+        gui.FieldDialog.exec_ = original
+    assert not dual or visto[0][1]
+    return visto[0][0]
+
+
+def test_vista_cambiar_campo(tmp: Path, chico: Path, grande: Path) -> None:
+    import pyarrow.parquet as pq
+
+    q, out = con_duales(tmp / "VENTAS.qvd"), tmp / "s"
+    w = ventana(out, q)
+    it = w.items[0]
+    assert editar_campo(w, 0, "CLAVE") == "" and w.tbl_fields.item(0, 5).text() == "CLAVE"
+    assert "más de una columna" in editar_campo(w, 2, "clave") and it.renames == {"ID": "CLAVE"}
+    assert editar_campo(w, 1, "IMPORTE", "ambos") == "" and w.tbl_fields.item(1, 5).text() == "IMPORTE, IMPORTE_NUMERO"
+    assert editar_campo(w, 3, "MIXTO", "numero") == "" and w.tbl_fields.item(3, 5).text() == "MIXTO (número)"
+    w.tbl_fields.item(6, 1).setCheckState(Qt.Checked)
+    assert editar_campo(w, 6, "OBS") == "" and w.tbl_fields.item(6, 5).text() == "OBS, OBS_LIMPIO"
+    w.tbl_fields.item(6, 0).setCheckState(Qt.Unchecked)
+    assert w.tbl_fields.item(6, 5).text() == "OBS_LIMPIO"
+    # Un nombre que se repite recién al limpiar o exportar se avisa antes de convertir.
+    it.renames["ID"] = "OBS_LIMPIO"
+    w.start_batch(inspect_only=False)
+    assert w._worker is None and "más de una columna" in mensajes[-1][1]
+    it.renames["ID"] = "CLAVE"
+    w.chk_receipt.setChecked(True)
+    convertir(w)
+    res = w.results[0]
+    assert res["status"] == "OK", res
+    assert pq.read_schema(out / "VENTAS_filtrado.parquet").names == [
+        "CLAVE", "IMPORTE", "IMPORTE_NUMERO", "MES", "MIXTO", "REVUELTO", "FECHA", "OBS_LIMPIO"]
+    assert (out / "VENTAS_filtrado.constancia.json").exists()
+    assert "solo texto" in w.lbl_result_msg.text() and "MIXTO" in w.lbl_result_msg.text()
+    texto = w._log_full_text()
+    assert "Constancia" in texto and "ID → CLAVE" in texto, texto
+    # Volver al original deja el campo como estaba.
+    assert editar_campo(w, 0, "") == "" and "ID" not in it.renames and w.tbl_fields.item(0, 5).text() == "(no es texto)"
+
+
+def test_vista_solo_cambios(tmp: Path, chico: Path, grande: Path) -> None:
+    q, out = con_duales(tmp / "VENTAS.qvd"), tmp / "s"
+    w = ventana(out, q)
+    preguntas = []
+    w._ask_existing_outputs = lambda rutas: (preguntas.append(rutas), "replace")[1]
+    w.chk_skip_existing.setChecked(True)
+    w.chk_only_changed.setChecked(True)
+    assert not w.chk_skip_existing.isChecked(), "son opciones incompatibles"
+    convertir(w)
+    convertir(w)
+    assert w.results[0].get("skip_reason") == "unchanged" and "no cambiaron" in w.lbl_result_msg.text()
+    assert "Sin cambios desde la última conversión" in w._log_full_text()
+    editar_campo(w, 0, "CLAVE")
+    convertir(w)
+    assert w.results[0]["status"] == "OK" and "skip_reason" not in w.results[0] and preguntas == []
+    # Una salida sin constancia pudo hacerla otro programa: se pregunta.
+    (out / "VENTAS.constancia.json").unlink()
+    convertir(w)
+    assert len(preguntas) == 1
+
+
+def test_vista_recetas(tmp: Path, chico: Path, grande: Path) -> None:
+    import recetas
+    from filtros import Condition, RowFilter
+
+    datos, out = tmp / "datos", tmp / "s"
+    datos.mkdir()
+    q1, q2 = con_duales(datos / "VENTAS.qvd"), con_duales(datos / "COMPRAS.qvd")
+    w = ventana(out, q1, q2, chico)
+    w.items[2].included = False
+    it = w.items[0]
+    it.excluded, it.clean_cols, it.renames, it.duals = {"MES"}, {"NOTA"}, {"ID": "CLAVE"}, {"IMPORTE": "numero"}
+    it.row_filter = RowFilter((Condition("ID", "lt", "50"),))
+    a_csv(w, "|")
+    w.chk_verify_full.setChecked(True)
+    w._save_recipe(tmp / "mia.json")
+    ruta = tmp / "mia.receta.json"
+    assert ruta.exists() and [f.name for f in recetas.load(ruta).files] == ["VENTAS.qvd", "COMPRAS.qvd"]
+    comando = w._recipe_command()
+    assert "--recipe" in comando and str(ruta) in comando and str(tmp / "mia.log") in comando
+    # En una ventana nueva, abrirla deja todo igual, incluidas las opciones de salida.
+    soltar(w)
+    w2 = ventana(tmp / "otra")
+    mensajes.clear()  # el de abrir sin archivos
+    w2._open_recipe(ruta)
+    assert mensajes == [] and [i.path.name for i in w2.items] == ["VENTAS.qvd", "COMPRAS.qvd"]
+    nuevo = w2.items[0]
+    for campo in ("excluded", "clean_cols", "renames", "duals", "row_filter"):
+        assert getattr(nuevo, campo) == getattr(it, campo), campo
+    assert w2._build_recipe("mia") == w._build_recipe("mia")
+    revisado(w2)
+    convertir(w2)
+    assert [r["status"] for r in w2.results] == ["OK", "OK"] and (out / "VENTAS_filtrado.csv").exists()
+    # Lo que ejecuta la línea de comandos es lo mismo.
+    antes = (out / "VENTAS_filtrado.csv").read_bytes()
+    codigo, texto = cli("--recipe", ruta)
+    assert codigo == 0 and (out / "VENTAS_filtrado.csv").read_bytes() == antes, texto
+    # Falta un campo que la receta usa y falta un archivo: se avisa, y ese archivo no se convierte a medias.
+    soltar(w2)
+    q2.unlink()
+    crear_qvd(q1, {"ID": ("FIX", [1, 2]), "NOTA": ("UNKNOWN", ["a", "b"])})
+    w3 = ventana(out)
+    mensajes.clear()  # el de abrir sin archivos
+    w3._open_recipe(ruta)
+    assert "IMPORTE" in mensajes[-1][1] and "COMPRAS.qvd" in mensajes[-1][1]
+    assert not w3.items[0].included and w3.items[0].active_filter is None and not w3.btn_convert.isEnabled()
+    ruta.write_text("{", encoding="utf-8")
+    w3._open_recipe(ruta)
+    assert "mal escrita" in mensajes[-1][1]
+
+
+def test_copiar_seleccion(tmp: Path, chico: Path, grande: Path) -> None:
+    from filtros import Condition, RowFilter
+
+    q1, q2 = con_duales(tmp / "A.qvd"), con_duales(tmp / "B.qvd")
+    w = ventana(tmp / "s", q1, q2, chico)
+    it = w.items[0]
+    it.excluded, it.renames = {"MES", "FECHA"}, {"ID": "CLAVE"}
+    it.row_filter = RowFilter((Condition("ID", "lt", "5"),))
+    w.tbl_files.selectRow(0)
+    w._ask = lambda *_a: False
+    w._copy_selection()
+    assert not w.items[1].is_partial, "sin confirmar no cambia nada"
+    w._ask = lambda *_a: True
+    w._copy_selection()
+    assert (w.items[1].excluded, w.items[1].renames, w.items[1].row_filter) == (it.excluded, it.renames, it.row_filter)
+    assert w.items[1].renames is not it.renames, "cada archivo tiene su copia"
+    assert not w.items[2].is_partial and "chico.qvd: ID" in mensajes[-1][1]
+    assert "parcial" in w.tbl_files.item(1, 1).text()
+
+
 def main() -> int:
     fallas = 0
     out = sys.__stdout__
@@ -1883,7 +2271,8 @@ def main() -> int:
         pruebas = [(n, f) for n, f in globals().items() if n.startswith("test_")]
         parte = next((a.split("=")[1] for a in sys.argv if a.startswith("--parte=")), "1/1")
         k, de = map(int, parte.split("/"))
-        for nombre, fn in pruebas[k - 1 :: de]:
+        solo = next((a.split("=")[1].split(",") for a in sys.argv if a.startswith("--solo=")), None)
+        for nombre, fn in [p for p in pruebas if p[0] in solo] if solo else pruebas[k - 1 :: de]:
             carpeta = Path(base) / nombre
             carpeta.mkdir()
             try:

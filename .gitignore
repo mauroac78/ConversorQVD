@@ -6,6 +6,9 @@
 *.csv.zst
 *.zip
 *.report.json
+*.constancia.json
+*.receta.json
+*.log
 *.tmp
 
 # Portable: se genera con compilar_portable.py

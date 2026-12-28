@@ -44,6 +44,7 @@ CUERPO = f"""
     <li><b>Limpiar textos con código HTML</b>, como notas o comentarios con <code>&lt;p&gt;</code> o
     <code>&lt;br&gt;</code>, para que se lean como texto común.</li>
     <li><b>Exportar solo una parte:</b> las columnas y las filas que elijas.</li>
+    <li><b>Repetir una conversión</b> siempre igual, con una receta guardada, incluso de forma programada.</li>
     <li><b>Describir cada columna:</b> qué tipo de dato tiene, cuántos valores vacíos hay y cuál sería el tipo
     más adecuado.</li>
   </ul>
@@ -53,7 +54,8 @@ CUERPO = f"""
   <h2>Antes de empezar</h2>
   <h3>Cómo abrir la aplicación</h3>
   <p>ConversorQVD no se instala. Viene en una carpeta llamada <code>ConversorQVD</code> que contiene el programa
-  <b>ConversorQVD.exe</b>, una subcarpeta <b>_internal</b> y esta guía. Si no la tenés, descargá el archivo
+  <b>ConversorQVD.exe</b>, una subcarpeta <b>_internal</b> y esta guía. También trae <b>ConversorQVD-consola.exe</b>, que solo
+  se usa para <a href="#recetas">programar conversiones</a>. Si no la tenés, descargá el archivo
   <code>ConversorQVD-…-portable-win64.zip</code> de la última versión en
   <a href="https://github.com/mauroac78/ConversorQVD/releases/latest">la página de descargas</a> y descomprimilo.</p>
   <ol>
@@ -152,9 +154,17 @@ CUERPO = f"""
       "<b>Exportar:</b> destildá las columnas que no necesites. Al principio están todas tildadas.",
       "Las que no se exportan aparecen <b>tachadas</b>. Igual podés usarlas para filtrar, o exportar solo su versión "
       "_LIMPIO.",
-      "<b>Exportar ninguno / Exportar todos</b> cambia todas juntas: sirve para tildar después unas pocas.",
+      "En <b>Más</b>, <b>Exportar ninguno</b> y <b>Exportar todos</b> cambian todas juntas: sirve para tildar después unas pocas.",
       "La palabra <b>parcial</b> avisa que ese archivo no se va a exportar completo.",
   )}
+  <h3>Cambiar el nombre de una columna</h3>
+  <p>Hacé doble clic en la columna, o elegila y usá <b>Cambiar campo…</b>. El nombre nuevo se usa solo en la salida.</p>
+  {img("18_campo", "Un campo que guarda, en cada valor, un número y un texto.", "460px")}
+  <p>Algunas columnas de QlikView guardan <b>dos cosas en cada valor</b>: un número, como <code>1234,5</code>, y el texto con
+  el que se muestra, como <code>$ 1.234,50</code>. Normalmente se exporta el texto. En esas columnas, la misma ventana
+  permite elegir <b>el número</b>, que sirve para sumar y ordenar, o <b>los dos</b>, y entonces se agrega una columna
+  terminada en <b>_NUMERO</b>.</p>
+  <div class="nota">La columna <b>Se genera</b> muestra cómo va a salir cada campo que cambiaste.</div>
   <h3>Filtrar filas</h3>
   {img("17_filtrar", "Productos dados de alta después del 01/01/2021, salvo los clásicos y los de más de 50.000.")}
   {leyenda(
@@ -177,7 +187,8 @@ CUERPO = f"""
   <div class="nota ok">El archivo que se genera termina en <b>_filtrado</b>, por ejemplo
   <code>PRODUCTOS_filtrado.parquet</code>, así que no reemplaza a uno completo. Si ninguna fila cumple, no se crea y
   la aplicación lo avisa.</div>
-  <p>Los filtros no se guardan al cerrar la aplicación. Las <b>Estadísticas</b> siempre son del archivo completo.</p>
+  <p>Los campos y los filtros se pierden al cerrar la aplicación, salvo que los guardes en una
+  <a href="#recetas">receta</a>. Las <b>Estadísticas</b> siempre son del archivo completo.</p>
 </section>
 
 <section id="paso2">
@@ -190,7 +201,7 @@ CUERPO = f"""
       "<b>Autodetectar HTML</b> revisa todos los archivos de la lista y marca solas las columnas que tienen "
       "etiquetas HTML.",
       "<b>Limpiar:</b> también podés marcar o desmarcar columnas a mano. Las que no son de texto aparecen "
-      "grisadas, porque no se pueden limpiar. <b>Limpiar ninguno</b> desmarca todas.",
+      "grisadas, porque no se pueden limpiar. En <b>Más</b>, <b>Limpiar ninguno</b> desmarca todas.",
       "<b>Se genera:</b> muestra el nombre de la columna nueva, con el texto limpio.",
       "La columna <b>HTML</b> de la lista indica cuántas columnas se van a limpiar en cada archivo.",
   )}
@@ -245,6 +256,11 @@ CUERPO = f"""
     <li><b>Compresión</b> (solo Parquet): dejá <code>zstd</code>, que comprime bien y es rápida.</li>
     <li><b>Perfilar tipos y nulos:</b> calcula la descripción de cada columna que se ve en Resultados. Si la
     destildás, la conversión de archivos muy grandes termina antes, pero esa descripción queda incompleta.</li>
+    <li><b>Convertir solo si cambió:</b> omite los archivos que siguen iguales desde la última conversión con las mismas
+    opciones. Sirve cuando convertís la misma carpeta seguido.</li>
+    <li><b>Guardar constancia:</b> deja junto a la salida un archivo terminado en <code>.constancia.json</code>, que dice
+    qué archivo se convirtió, cuándo, cuántas filas salieron, con qué filtros y qué se verificó. Incluye la huella
+    SHA-256 de los dos archivos: si alguno se modifica, la huella cambia. Se abre con el Bloc de notas.</li>
     <li><b>Guardar reporte JSON:</b> deja junto a cada archivo convertido un informe técnico. Solo hace falta si
     alguien de sistemas te lo pide.</li>
   </ul>
@@ -354,6 +370,42 @@ CUERPO = f"""
   )}
 </section>
 
+<section id="recetas">
+  <h2>Repetir una conversión con recetas <span class="opcional">opcional</span></h2>
+  <p>Una <b>receta</b> guarda toda la configuración: los archivos incluidos, sus campos, nombres y filtros, la limpieza de
+  HTML y las opciones de salida. No guarda los datos.</p>
+  {img("19_recetas", "El menú Recetas.", "420px")}
+  <ul>
+    <li><b>Guardar como receta…</b> crea un archivo terminado en <code>.receta.json</code>. Podés compartirlo con otra
+    persona, si las dos ven los archivos en la misma carpeta.</li>
+    <li><b>Abrir receta…</b> carga los archivos y deja todo como estaba al guardarla.</li>
+    <li><b>Copiar campos y filtro a los demás archivos…</b> repite la selección del archivo elegido en el resto de la
+    lista. No necesita una receta.</li>
+  </ul>
+  <div class="nota ok">Si a un archivo le falta un campo que la receta necesita, la aplicación <b>lo avisa y no lo
+  convierte</b>, en lugar de generar un resultado incompleto.</div>
+  <h3>Programarla para que se ejecute sola</h3>
+  <p>Con el <b>Programador de tareas</b> de Windows, la receta se puede ejecutar todos los días sin abrir la aplicación:</p>
+  <ol>
+    <li>Guardá la receta con una carpeta de salida elegida. Conviene tildar antes <b>Convertir solo si cambió</b>.</li>
+    <li>En el menú <b>Recetas</b>, elegí <b>Copiar comando para programarla</b>.</li>
+    <li>Abrí el <b>Programador de tareas</b> desde el menú Inicio y elegí <b>Crear tarea básica…</b></li>
+    <li>Ponele un nombre y elegí cada cuánto se ejecuta.</li>
+    <li>En <b>Acción</b>, elegí <b>Iniciar un programa</b>. Pegá el comando en <b>Programa o script</b> y apretá
+    <b>Siguiente</b>. Si Windows pregunta si querés usar el resto como argumentos, respondé que sí.</li>
+    <li>Terminá el asistente. Para probarla, hacé clic derecho en la tarea y elegí <b>Ejecutar</b>.</li>
+  </ol>
+  <p>Cada ejecución queda anotada en un archivo <code>.log</code>, junto a la receta. En el Programador, <b>Último resultado
+  de la ejecución</b> dice cómo salió:</p>
+  <table class="etiquetas">
+    <tr><td><b>0x0</b></td><td>Todo salió bien, o no había cambios.</td></tr>
+    <tr><td><b>0x1</b></td><td>Algún archivo falló, falta o le falta un campo. El <code>.log</code> dice cuál.</td></tr>
+    <tr><td><b>0x2</b></td><td>No pudo empezar: por ejemplo, la receta no existe.</td></tr>
+  </table>
+  <div class="nota">Si movés la carpeta del programa o la receta, hay que copiar el comando de nuevo. La receta y la constancia
+  guardan los valores de los filtros, y la receta, además, las carpetas: tenelo en cuenta antes de compartirlas.</div>
+</section>
+
 <section id="estados">
   <h2>Qué significa cada estado</h2>
   <p>Arriba a la derecha de la ventana siempre se ve en qué estado está la aplicación:</p>
@@ -364,14 +416,14 @@ CUERPO = f"""
     <tr><td><span class="est">Verificando</span></td><td>Comparando el resultado con el original.</td></tr>
     <tr><td><span class="est ok">Completado</span></td><td>Todo terminó bien.</td></tr>
     <tr><td><span class="est aviso">Con avisos</span></td><td>Se convirtió, pero algo no se pudo hacer, por ejemplo
-      limpiar una columna que no era de texto, o un campo tenía número y texto y se exportó el texto. Elegí el archivo en Resultados para ver el aviso.</td></tr>
+      limpiar una columna que no era de texto, o un campo tenía número y texto y se exportó el texto (se puede cambiar con <b>Cambiar campo…</b>). Elegí el archivo en Resultados para ver el aviso.</td></tr>
     <tr><td><span class="est error">Con errores</span></td><td>Al menos un archivo no se pudo convertir, o quedó con
       diferencias. Revisá el Resumen del lote.</td></tr>
     <tr><td><span class="est">Cancelado</span></td><td>Lo detuviste antes de terminar. No quedó ningún archivo a
       medias.</td></tr>
   </table>
   <p>En el <b>Resumen del lote</b>, cada archivo puede aparecer como <i>Convertido</i>, <i>Convertido con avisos</i>,
-  <i>Inspeccionado</i>, <i>Omitido</i> (ya existía y no se tocó), <i>Con diferencias</i> (no coincide con el
+  <i>Inspeccionado</i>, <i>Omitido</i> (ya existía y no se tocó), <i>Sin cambios</i> (el original sigue igual y la salida es la vigente), <i>Con diferencias</i> (no coincide con el
   original: se guarda aparte, con <i>con_diferencias</i> en el nombre, y el archivo anterior no se toca), <i>Sin acceso</i>, <i>Error</i> o <i>Cancelado</i>.</p>
 </section>
 
@@ -451,6 +503,16 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">0.9.0</span><time>28 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Recetas:</b> guardan los campos, los filtros y las opciones para repetir una conversión igual, también
+        de forma programada, sin abrir la aplicación.</li>
+        <li><b>Cambiar campo:</b> otro nombre en la salida y, si el campo guarda un número y un texto, elegir cuál
+        exportar, o los dos.</li>
+        <li><b>Copiar campos y filtro</b> de un archivo a los demás.</li>
+        <li><b>Convertir solo si cambió:</b> omite los archivos que siguen iguales.</li>
+        <li><b>Constancia</b> de cada conversión, con la huella SHA-256 de los archivos.</li>
+      </ul></article>
     <article><header><span class="ver">0.8.0</span><time>28 de diciembre de 2026</time></header>
       <ul>
         <li><b>Verificar todas las filas:</b> una casilla nueva compara el archivo entero con el original, y no solo
@@ -549,7 +611,7 @@ CUERPO = f"""
 INDICE = [
     ("que-es", "¿Qué es?"), ("abrir", "Antes de empezar"), ("paso1", "1 · Agregar archivos"),
     ("conocer", "Conocer los datos"), ("paso2", "2 · Limpiar HTML"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
-    ("paso5", "5 · Revisar resultados"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
+    ("paso5", "5 · Revisar resultados"), ("recetas", "Recetas"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
     ("actualizar", "Actualizar"), ("atajos", "Atajos de teclado"), ("versiones", "Historial de versiones"),
 ]
 
@@ -671,13 +733,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet o CSV, paso a paso.</p>
-  <span class="version">Versión 0.8.0</span>
+  <span class="version">Versión 0.9.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 0.8.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 0.9.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

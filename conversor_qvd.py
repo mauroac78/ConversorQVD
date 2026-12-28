@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 import argparse
 import csv
@@ -51,8 +51,8 @@ import threading
 import time
 import zipfile
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass, field
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
 
@@ -63,6 +63,7 @@ import pyarrow.compute as pc
 import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
+import constancia
 import escritores
 from escritores import (  # noqa: F401 - también se usan desde afuera como conversor_qvd.X
     UTF8_BOM, VALID_CSV_QUOTING, ParallelZipStream, normalize_csv_delimiter, open_writer,
@@ -70,13 +71,15 @@ from escritores import (  # noqa: F401 - también se usan desde afuera como conv
 from lector import (  # noqa: F401 - también se usan desde afuera como conversor_qvd.X
     QLIK_EPOCH_DATE, QLIK_EPOCH_DT, QLIK_EPOCH_OFFSET_DAYS, US_PER_DAY, PreparedColumn, QvdCorruptError,
     QvdFieldHeader, QvdHeader, QvdReader, _decode_utf8, _format_tag_counts, _materialize_str_slice, _serial_days_to_date,
-    _serial_days_to_datetime, choose_chunk_rows, materialize_column_chunk, parse_qvd_header, prepare_symbol_column,
-    release_prepared_columns, unpack_field_indices,
+    _serial_days_to_datetime, choose_chunk_rows, dual_number_column, find_dual_fields, materialize_column_chunk,
+    parse_qvd_header, prepare_symbol_column, release_prepared_columns, unpack_field_indices,
 )
 
 VALID_FORMATS = ("parquet", "csv")
 VALID_COMPRESSIONS = ("zstd", "snappy", "gzip", "none")
 VALID_CSV_COMPRESSIONS = ("none", "zip", "gzip", "zstd")
+DUAL_MODES = ("texto", "numero", "ambos")  # qué exportar de un campo que guarda número y texto
+NUMBER_SUFFIX = "_NUMERO"  # columna que se agrega con «ambos»
 
 
 # ============================================================================
@@ -877,6 +880,8 @@ def _decode_single_symbol_at_row(col: PreparedColumn, row_bytes: bytes) -> Any:
         return None
     if idx >= fh.no_of_symbols:
         raise ValueError(f"Índice fuera de rango en verificación: {fh.name} idx={idx}")
+    if col.null_symbols is not None and col.null_symbols[idx]:
+        return None
 
     if col.storage_kind == "int32":
         v = int(col.numeric_values[idx])
@@ -1948,6 +1953,76 @@ def _output_columns(
     return derive
 
 
+def output_field_names(
+    names: Iterable[str], renames: dict[str, str], dual_modes: dict[str, str], clean: Iterable[str] = (),
+    export: Optional[Iterable[str]] = None,
+) -> dict[str, list[str]]:
+    """Columnas que genera cada campo. Lanza `SelectionError` si un nombre nuevo está vacío o se repite."""
+    names = list(names)
+    # Si el archivo ya trae la versión _LIMPIO, el motor omite esa limpieza y lo avisa.
+    clean = {c.lower() for c in clean if f"{c}_LIMPIO".lower() not in {n.lower() for n in names}}
+    chosen = set(names if export is None else export)
+    out: dict[str, list[str]] = {}
+    for name in names:
+        new = renames.get(name, name)
+        if name in renames and (not new.strip() or new != new.strip() or any(ord(ch) < 32 for ch in new)):
+            raise SelectionError(f"El nombre nuevo de «{name}» no es válido.")
+        cleaned, mode = name.lower() in clean, dual_modes.get(name, "texto")
+        if cleaned and mode == "numero" and name in chosen:
+            raise SelectionError(f"De «{name}» se exporta solo el número: no se puede limpiar su HTML.")
+        out[name] = [new] if name in chosen else []
+        if name in chosen and mode == "ambos":
+            out[name].append(f"{new}{NUMBER_SUFFIX}")
+        if cleaned:
+            out[name].append(f"{new}_LIMPIO")
+    # DuckDB y otros programas no distinguen mayúsculas en los nombres. Lo que ya venía repetido en el QVD no se toca.
+    owners: dict[str, list[tuple[str, str]]] = {}
+    for name, columns in out.items():
+        for column in columns:
+            owners.setdefault(column.lower(), []).append((name, column))
+    for repeated in owners.values():
+        if len(repeated) > 1 and any(column != name for name, column in repeated):
+            raise SelectionError(f"Habría más de una columna «{repeated[0][1]}» en la salida: elegí otro nombre.")
+    return out
+
+
+def describe_only_text(counts: dict[str, int]) -> str:
+    """Aviso para los campos de los que se pidió el número y tienen valores que son solo texto."""
+    detail = ", ".join(f"{name} ({format_number(n)})" for name, n in counts.items())
+    return f"Hay valores que son solo texto, sin número, y quedan vacíos en: {detail}. Entre paréntesis, cuántos distintos."
+
+
+def _apply_field_changes(
+    reader: QvdReader, renames: dict[str, str], dual_modes: dict[str, str], hidden: frozenset[str]
+) -> list[PreparedColumn]:
+    """Pone los nombres de salida y, donde se pidió, cambia el texto por el número o agrega el número.
+
+    Desde acá, la escritura, la verificación y el perfilado trabajan solo con los nombres de salida.
+    """
+    columns: list[PreparedColumn] = []
+    for col in reader.columns:
+        name = col.header.name
+        out, mode = renames.get(name, name), dual_modes.get(name, "texto")
+        number = None
+        if mode != "texto" and name not in hidden:
+            try:
+                number = dual_number_column(reader.mm, reader.header, col)
+            except ValueError as exc:
+                raise SelectionError(f"No se puede exportar el número: {exc}") from None
+            number.header.name = out if mode == "numero" else f"{out}{NUMBER_SUFFIX}"
+        if mode == "numero" and number is not None:
+            if number.numeric_values is not col.numeric_values:
+                release_prepared_columns([col])  # el texto ya no hace falta
+        else:
+            col.header = replace(col.header, name=out)
+            col.loses_number = col.loses_number and number is None
+            columns.append(col)
+        if number is not None:
+            columns.append(number)
+    reader.columns = columns
+    return columns
+
+
 def describe_dual_text(names: list[str]) -> str:
     """Aviso para los campos que guardan un número y un texto distinto, de los que se exporta el texto."""
     return (
@@ -1979,6 +2054,11 @@ def process_qvd_file(
     workers: Optional[int] = None,
     export_cols: Optional[list[str]] = None,
     row_filter: Optional[Any] = None,
+    renames: Optional[dict[str, str]] = None,
+    dual_modes: Optional[dict[str, str]] = None,
+    only_changed: bool = False,
+    save_receipt: bool = False,
+    recipe_name: str = "",
     verify_full: bool = False,
 ) -> dict[str, Any]:
     """Orquesta el flujo completo de un archivo QVD: cabecera, conversión (Parquet o CSV), verificación e informe.
@@ -1990,6 +2070,11 @@ def process_qvd_file(
 
     La verificación compara una muestra de filas (`verify_samples`) decodificándolas de forma independiente. Con
     `verify_full`, además relee la salida y compara todas las filas y todos los campos.
+
+    `renames` cambia nombres de campos ({original: nuevo}); el resto de los argumentos usa siempre los originales.
+    `dual_modes` indica, para los campos que guardan número y texto, si exportar "texto", "numero" o "ambos".
+    `save_receipt` deja una constancia junto a la salida (ver `constancia.py`). `only_changed` omite el archivo si su
+    constancia dice que la salida ya corresponde a este QVD y a estas opciones (`SKIPPED`, `skip_reason="unchanged"`).
 
     Si `inspect_only=True`, analiza únicamente cabeceras y símbolos sin escribir archivo de salida.
     Al escribir, usa un archivo temporal `.tmp` y lo renombra con `os.replace` recién después de
@@ -2044,6 +2129,24 @@ def process_qvd_file(
             "quoting": csv_quoting.lower(),
         }
 
+    renames, dual_modes = dict(renames or {}), {k: v for k, v in (dual_modes or {}).items() if v != "texto"}
+    if not set(dual_modes.values()) <= set(DUAL_MODES):
+        raise ValueError(f"Los valores posibles de dual_modes son: {', '.join(DUAL_MODES)}.")
+    source_stat = qvd_path.stat()
+    receipt_path = constancia.path_for(out_base, final_stem)
+    # Lo que define la salida: si algo de esto cambia, hay que volver a convertir.
+    request: dict[str, Any] = {
+        "formato": fmt,
+        "opciones": [compression] if fmt == "parquet" else [normalize_csv_delimiter(csv_sep), csv_compression, csv_quoting],
+        "exportar": sorted(export_cols) if export_cols is not None else None,
+        "limpiar_html": sorted(c.lower() for c in clean_html_cols or []),
+        "detectar_html": clean_html_auto,
+        "filtro": asdict(row_filter) if row_filter is not None else None,
+        "renombrar": renames,
+        "numero_o_texto": dual_modes,
+    }
+    wanted_level = VERIFY_NONE if skip_verify else VERIFY_ALL if verify_full else VERIFY_SAMPLE
+
     cols: list[PreparedColumn] = []
     active_clean_cols: list[str] = []
     clean_caches: dict[str, dict[int, str]] = {}
@@ -2061,6 +2164,15 @@ def process_qvd_file(
             report["status"] = "SKIPPED"
             report["elapsed_seconds"] = round(time.perf_counter() - t_start, 3)
             _emit("done", 1.0, "Omitido (ya existe)")
+            return report
+
+        if not inspect_only and only_changed and constancia.is_current(
+            receipt_path, source_stat, output_path, request, [VERIFY_NONE, VERIFY_SAMPLE, VERIFY_ALL], wanted_level
+        ):
+            print(f"[SIN CAMBIOS] {qvd_path.name}: {output_path.name} ya corresponde a este QVD y a estas opciones.")
+            report["status"], report["skip_reason"] = "SKIPPED", "unchanged"
+            report["elapsed_seconds"] = round(time.perf_counter() - t_start, 3)
+            _emit("done", 1.0, "Sin cambios")
             return report
 
         _check_cancel()
@@ -2100,6 +2212,12 @@ def process_qvd_file(
             report["excluded_columns"] = [n for n in names if n not in wanted]
             if report["excluded_columns"]:
                 print(f"Campos que no se exportan: {', '.join(report['excluded_columns'])}")
+        if not inspect_only and (renames or dual_modes):
+            names = [fh.name for fh in header.fields]
+            unknown = [c for c in (*renames, *dual_modes) if c not in names]
+            if unknown:
+                raise SelectionError(f"El archivo no tiene estos campos: {', '.join(dict.fromkeys(unknown))}.")
+            output_field_names(names, renames, dual_modes, clean_html_cols or (), export_cols)
         out_rows = header.no_of_records
 
         def _on_field(i: int, n: int, name: str) -> None:
@@ -2159,13 +2277,31 @@ def process_qvd_file(
                     explicit_cols=clean_html_cols or [],
                     file_label=qvd_path.name,
                 )
-                clean_set = set(active_clean_cols)
-                clean_caches = {name: {} for name in active_clean_cols}
-                report["clean_html_columns"] = active_clean_cols
                 resolved_lower = {c.lower() for c in active_clean_cols}
                 report["clean_html_skipped"] = [
                     c for c in clean_html_cols or [] if c.lower() not in resolved_lower
                 ]
+                if (renames or dual_modes) and not inspect_only:
+                    # Con la detección automática, recién acá se sabe qué campos se limpian.
+                    output_field_names(
+                        [c.header.name for c in cols], renames, dual_modes, active_clean_cols,
+                        [c.header.name for c in cols if c.header.name not in hidden],
+                    )
+                    cols = _apply_field_changes(reader, renames, dual_modes, hidden)
+                    active_clean_cols = [renames.get(c, c) for c in active_clean_cols]
+                    hidden = frozenset(renames.get(c, c) for c in hidden)
+                    applied = {a: b for a, b in renames.items() if a != b and a not in report.get("excluded_columns", [])}
+                    if applied:
+                        report["renamed_columns"] = applied
+                        print("Campos renombrados: " + ", ".join(f"{a} -> {b}" for a, b in applied.items()))
+                    for c in cols:
+                        if c.null_symbols is not None:
+                            report.setdefault("dual_only_text", {})[c.header.name] = int(c.null_symbols.sum())
+                    if report.get("dual_only_text"):
+                        print(f"[AVISO] {describe_only_text(report['dual_only_text'])}")
+                clean_set = set(active_clean_cols)
+                clean_caches = {name: {} for name in active_clean_cols}
+                report["clean_html_columns"] = active_clean_cols
                 prep_secs = time.perf_counter() - t_prep
 
                 report["dual_text_columns"] = [c.header.name for c in cols if c.loses_number and c.header.name not in hidden]
@@ -2409,9 +2545,62 @@ def process_qvd_file(
             )
             report["output_path"] = report["parquet_path"] = str(output_path)
             print(f"La salida tiene diferencias con el QVD: se guarda aparte, como {output_path.name}.")
+        write_receipt = save_receipt or only_changed or constancia.path_for(out_base, final_stem).exists()
+        if write_receipt:
+            def _hashing(label: str, start: float) -> Callable[[float], None]:
+                def on_block(frac: float) -> None:
+                    _check_cancel()
+                    _emit("receipt", start + 0.004 * frac, f"Constancia: calculando la huella {label}")
+                return on_block
+
+            # Antes de publicar la salida: si se cancela o el QVD cambió, la anterior queda intacta.
+            source_hash = constancia.sha256(qvd_path, _hashing("del QVD", 0.99))
+            output_hash = constancia.sha256(tmp_output_path, _hashing("de la salida", 0.995))
+            after = qvd_path.stat()
+            if (after.st_size, after.st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
+                raise SelectionError("El QVD cambió mientras se convertía. Esperá a que termine de copiarse y volvé a convertirlo.")
+
         # Renombrado atómico: la salida definitiva aparece solo si todas las etapas terminaron.
         os.replace(tmp_output_path, output_path)
         tmp_pending = False
+        if write_receipt:
+            receipt_path = constancia.path_for(out_base, final_stem)
+            ver = report.get("verification") or {}
+            try:
+                constancia.write(receipt_path, {
+                    "programa": f"ConversorQVD {__version__}",
+                    "receta": recipe_name,
+                    "origen": {
+                        "archivo": qvd_path.name,
+                        "tabla": header.table_name,
+                        "filas": header.no_of_records,
+                        "bytes": source_stat.st_size,
+                        "modificado": constancia.local_time(source_stat),
+                        "modificado_ns": source_stat.st_mtime_ns,
+                        "sha256": source_hash,
+                    },
+                    "salida": {
+                        "archivo": output_path.name,
+                        "filas": out_rows,
+                        "columnas": schema.names,
+                        "bytes": out_size,
+                        "sha256": output_hash,
+                    },
+                    "filtro": (report.get("row_filter") or {}).get("description", []),
+                    "campos_no_exportados": report.get("excluded_columns", []),
+                    "verificacion": {
+                        "estado": ver.get("status", "NO"),
+                        "nivel": ver.get("level", VERIFY_NONE),
+                        "filas_comparadas": ver.get("checked_rows", 0),
+                        "diferencias": ver.get("mismatches", 0),
+                    },
+                    "pedido": request,
+                })
+                report["receipt_path"] = str(receipt_path)
+                print(f"Constancia guardada en: {receipt_path}")
+            except OSError as exc:
+                report["receipt_error"] = str(exc)
+                print(f"[AVISO] La salida se guardó, pero no se pudo escribir la constancia: {exc.strerror or exc}.")
 
         report["elapsed_seconds"] = round(time.perf_counter() - t_start, 3)
         if save_report:
@@ -2523,6 +2712,43 @@ def _selection_from_args(args: argparse.Namespace, qvd_path: Path) -> tuple[Opti
     conditions = tuple(filtros.parse_cli_condition(text, names) for text in args.filter)
     mode = "formula" if args.filter_combine else "all"
     return export, filtros.RowFilter(conditions, mode, args.filter_combine or "")
+
+
+def _pairs_from_args(raw: list[str], option: str, names: list[str]) -> dict[str, str]:
+    """Interpreta pares CAMPO=valor. El campo se busca sin distinguir mayúsculas."""
+    by_lower = {n.lower(): n for n in names}
+    out: dict[str, str] = {}
+    for text in raw:
+        name, equal, value = text.partition("=")
+        if not equal or not value.strip():
+            raise SelectionError(f"{option} se escribe CAMPO=valor: no se entiende «{text}».")
+        if name.strip().lower() not in by_lower:
+            raise SelectionError(f"El archivo no tiene este campo: {name.strip()}.")
+        out[by_lower[name.strip().lower()]] = value.strip()
+    return out
+
+
+class _Tee(io.TextIOBase):
+    """Escribe en la consola y en el archivo de registro."""
+
+    def __init__(self, *streams: Any) -> None:
+        self._streams = [s for s in streams if s is not None]
+
+    def write(self, text: str) -> int:
+        for s in self._streams:
+            s.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        for s in self._streams:
+            s.flush()
+
+
+# Opciones que ya vienen en la receta: indicarlas además sería ambiguo.
+_RECIPE_OWNED = (
+    "format", "compression", "csv_sep", "csv_compression", "csv_quoting", "clean_html", "columns", "exclude_columns",
+    "filter", "filter_combine", "rename", "dual", "inspect_only", "skip_verify", "skip_profile",
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -2645,6 +2871,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Cómo se combinan las condiciones, por número: \"1 AND NOT (2 OR 3)\". Por defecto se cumplen todas.",
     )
     parser.add_argument(
+        "--rename", action="append", default=None, metavar="CAMPO=NUEVO", help="Cambia el nombre de un campo en la salida. Se puede repetir.",
+    )
+    parser.add_argument(
+        "--dual",
+        action="append",
+        default=None,
+        metavar="CAMPO=MODO",
+        help=(
+            "Qué exportar de un campo que guarda número y texto: texto (por defecto), numero o ambos "
+            f"(agrega <CAMPO>{NUMBER_SUFFIX}). Se puede repetir."
+        ),
+    )
+    parser.add_argument(
+        "--recipe",
+        type=Path,
+        default=None,
+        metavar="RECETA",
+        help=(
+            "Receta guardada desde la aplicación. Sin rutas, convierte los QVD que indica la receta; con rutas, busca ahí "
+            "los que tienen el mismo nombre."
+        ),
+    )
+    parser.add_argument(
+        "--only-changed",
+        action="store_true",
+        help="Omitir los QVD que no cambiaron desde la última conversión con las mismas opciones. Usa la constancia.",
+    )
+    parser.add_argument(
+        "--receipt",
+        action="store_true",
+        help="Guardar una constancia (<nombre>.constancia.json) con SHA-256, filas, filtros y nivel de verificación.",
+    )
+    parser.add_argument(
+        "--log", type=Path, default=None, metavar="ARCHIVO", help="Agregar todo lo que se muestra a este archivo de texto.",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=0,
@@ -2662,9 +2924,61 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    """Punto de entrada CLI/interactivo: resuelve entradas, procesa el lote e informa tiempo total."""
+    """Punto de entrada de la línea de comandos. Devuelve 0 si todo salió bien, 1 si algo falló y 2 si no pudo empezar."""
+    for stream in (sys.stdout, sys.stderr):
+        # Un nombre de campo que la consola no puede mostrar no debe frenar la conversión.
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="replace")
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.recipe is not None:
+        repeated = [n for n in _RECIPE_OWNED if getattr(args, n) != parser.get_default(n)]
+        if repeated:
+            parser.error("con --recipe no se usa " + ", ".join("--" + n.replace("_", "-") for n in repeated) + ": ya lo indica la receta")
+    if args.log is None:
+        return _run_cli(args)
+    try:
+        args.log.parent.mkdir(parents=True, exist_ok=True)
+        log = args.log.open("a", encoding="utf-8")
+    except OSError as exc:
+        print(f"[ERROR] No se pudo abrir el registro {args.log}: {exc.strerror or exc}.", file=sys.stderr)
+        return 2
+    with log:
+        log.write(f"\n##### {datetime.datetime.now():%d/%m/%Y %H:%M:%S} · ConversorQVD {__version__}\n")
+        with redirect_stdout(_Tee(sys.stdout, log)), redirect_stderr(_Tee(sys.stderr, log)):
+            try:
+                code = _run_cli(args)
+            except Exception as exc:
+                print(f"[ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
+                code = 1
+        log.write(f"Código de salida: {code}\n")
+    return code
+
+
+def _run_cli(args: argparse.Namespace) -> int:
+    """Resuelve las entradas, procesa el lote e informa el resultado."""
+    recipe = None
+    recipe_missing: list[str] = []
+    if args.recipe is not None:
+        import recetas
+
+        try:
+            recipe = recetas.load(args.recipe)
+            if not args.inputs:
+                found, recipe_missing = recipe.sources()
+                args.inputs = [str(p) for p in found]
+        except (SelectionError, OSError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
+        args.format, args.compression, args.csv_sep = recipe.output_format, recipe.compression, recipe.csv_sep
+        args.csv_compression, args.csv_quoting = recipe.csv_compression, recipe.csv_quoting
+        args.skip_verify, args.skip_profile = not (recipe.verify or args.verify_full), not recipe.profile
+        args.verify_full = args.verify_full or recipe.verify_full
+        args.only_changed = args.only_changed or recipe.only_changed
+        args.receipt = args.receipt or recipe.receipt
+        if args.output_dir is None and recipe.output_dir:
+            args.output_dir = Path(recipe.output_dir)
+        print(f"Receta: {recipe.name} ({args.recipe})")
 
     raw_inputs = list(args.inputs)
     output_dir = args.output_dir
@@ -2673,7 +2987,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     csv_sep = args.csv_sep
     csv_compression = args.csv_compression
     csv_quoting = args.csv_quoting
-    interactive_mode = not raw_inputs
+    interactive_mode = not raw_inputs and recipe is None
 
     if interactive_mode:
         raw_prompt = input(
@@ -2715,6 +3029,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
 
+    if recipe is not None:
+        if any(Path(raw).is_dir() for raw in raw_inputs):
+            seen = {recipe.match(p).name for p in qvd_files if recipe.match(p) is not None}
+            recipe_missing += [f.name for f in recipe.files if f.name not in seen]
+        ignored = [p.name for p in qvd_files if recipe.match(p) is None]
+        if ignored:
+            print(f"[AVISO] No están en la receta y no se convierten: {', '.join(ignored)}.")
+        qvd_files = [p for p in qvd_files if recipe.match(p) is not None]
+        for name in recipe_missing:
+            print(f"[ERROR] No se encontró {name}, que está en la receta.", file=sys.stderr)
+
     if not qvd_files:
         print("No se encontraron archivos .qvd en las rutas indicadas.", file=sys.stderr)
         return 1
@@ -2755,9 +3080,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     t_total_start = time.perf_counter()
 
     results: list[dict[str, Any]] = []
-    has_errors = False
+    has_errors = bool(recipe_missing)
+    results += [{"qvd_path": name, "status": "ERROR", "error": "No se encontró el archivo."} for name in recipe_missing]
     partial = bool(args.columns or args.exclude_columns or args.filter) and not args.inspect_only
-    output_stems = assign_output_stems(qvd_files, output_dir, [partial] * len(qvd_files))
+    output_stems = assign_output_stems(
+        qvd_files, output_dir, [recipe.match(p).is_partial if recipe is not None else partial for p in qvd_files]
+    )
     for qvd_path, output_stem in zip(qvd_files, output_stems):
         if output_stem not in (qvd_path.stem, qvd_path.stem + PARTIAL_SUFFIX):
             print(f"[AVISO] Nombre repetido en el lote: {qvd_path} se guardará como '{output_stem}'.")
@@ -2767,7 +3095,22 @@ def main(argv: Optional[list[str]] = None) -> int:
             qvd_path, clean_global_cols, clean_per_file_cols
         )
         try:
-            export_cols, row_filter = _selection_from_args(args, qvd_path)
+            if recipe is not None:
+                file_recipe = recipe.match(qvd_path)
+                header = parse_qvd_header(qvd_path)
+                file_recipe.check(header)
+                fresh = file_recipe.new_fields(fh.name for fh in header.fields)
+                if fresh:
+                    does = "se exportan" if file_recipe.export is None else "no se exportan"
+                    print(f"[AVISO] {qvd_path.name} tiene campos que no estaban al guardar la receta; {does}: {', '.join(fresh)}.")
+                selection = file_recipe.engine_options()
+            else:
+                export_cols, row_filter = _selection_from_args(args, qvd_path)
+                selection = {"export_cols": export_cols, "row_filter": row_filter, "clean_html_cols": file_explicit}
+                if args.rename or args.dual:
+                    names = [fh.name for fh in parse_qvd_header(qvd_path).fields]
+                    selection["renames"] = _pairs_from_args(args.rename or [], "--rename", names)
+                    selection["dual_modes"] = _pairs_from_args(args.dual or [], "--dual", names)
             res = process_qvd_file(
                 qvd_path=qvd_path,
                 output_dir=output_dir,
@@ -2781,19 +3124,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                 verify_samples=args.verify_samples,
                 save_report=args.save_report,
                 clean_html_auto=file_auto,
-                clean_html_cols=file_explicit,
                 output_format=output_format,
                 csv_sep=csv_sep,
                 csv_compression=csv_compression,
                 csv_quoting=csv_quoting,
                 output_stem=output_stem,
                 workers=args.workers,
-                export_cols=export_cols,
-                row_filter=row_filter,
+                only_changed=args.only_changed,
+                save_receipt=args.receipt,
+                recipe_name=recipe.name if recipe is not None else "",
+                **selection,
             )
             results.append(res)
             if res["status"] not in ("OK", "SKIPPED", "NO_ROWS"):
                 has_errors = True
+        except SelectionError as exc:
+            has_errors = True
+            print(f"\n[ERROR] {qvd_path.name}: {exc}", file=sys.stderr)
+            results.append({"qvd_path": str(qvd_path), "status": "ERROR", "error": str(exc)})
         except PermissionError as exc:
             has_errors = True
             print(f"\n[ERROR PERMISOS] No se puede leer {qvd_path.name}: {exc}", file=sys.stderr)
@@ -2831,8 +3179,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         elif status == "NO_ROWS":
             print(f"  - {name}: SIN FILAS (ninguna de {format_number(r.get('source_rows', 0))} cumple el filtro)")
+        elif status == "SKIPPED":
+            print(f"  - {name}: {'SIN CAMBIOS' if r.get('skip_reason') == 'unchanged' else 'OMITIDO (la salida ya existe)'}")
         else:
-            print(f"  - {name}: {status} {r.get('error', '')}".strip())
+            print(f"  - {name}: {status} {r.get('error', '')}".rstrip())
 
     total_secs = time.perf_counter() - t_total_start
     print(f"Tiempo total de ejecución: {_format_duration(total_secs)}")

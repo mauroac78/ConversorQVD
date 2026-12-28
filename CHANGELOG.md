@@ -1,5 +1,18 @@
 # Cambios de ConversorQVD
 
+## 0.9.0 (28/12/2026)
+
+- **Recetas:** el menú **Recetas** guarda los archivos incluidos, sus campos, filtros, nombres y limpieza de HTML, y las opciones de salida, en un `.receta.json`. Al abrirla, todo queda igual. El nombre del QVD admite comodines, como `VENTAS_*.qvd`.
+- **Control de campos:** si a un QVD le falta un campo que la receta necesita, no se convierte y se avisa cuál. Los campos nuevos también se avisan.
+- **Línea de comandos en el portable:** `ConversorQVD-consola.exe` no necesita Python. `--recipe` ejecuta una receta y `--log` guarda lo que pasó. Con **Copiar comando para programarla** se puede usar en el Programador de tareas de Windows.
+- **Cambiar campo:** con doble clic, otro nombre en la salida. En los campos que guardan número y texto, permite exportar el texto, el número o los dos (agrega `<CAMPO>_NUMERO`). En la línea de comandos: `--rename` y `--dual`.
+- **Copiar campos y filtro** de un archivo a los demás de la lista.
+- **Convertir solo si cambió** (`--only-changed`): omite los QVD que no cambiaron desde la última conversión con las mismas opciones.
+- **Constancia de conversión** (`--receipt`): `.constancia.json` junto a la salida, con SHA-256 del QVD y de la salida, filas, columnas, filtros y nivel de verificación.
+- **Botón Más:** agrupa **Exportar ninguno** y **Limpiar ninguno**.
+- **Corregido:** en la línea de comandos, un nombre de campo con caracteres que la consola no puede mostrar interrumpía la conversión.
+- **Motor:** módulos `recetas.py`, `constancia.py`, `dialogos.py` y `consola.py`. Sin las opciones nuevas, las salidas no cambian.
+
 ## 0.8.0 (28/12/2026)
 
 - **Verificación completa:** la casilla **Verificar todas las filas** (o `--verify-full`) relee la salida y compara todas las filas y todos los campos con el QVD. Sin ella, se compara una muestra, como hasta ahora.

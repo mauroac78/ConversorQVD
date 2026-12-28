@@ -54,6 +54,20 @@ INFO_VERSION = """VSVersionInfo(
 """
 
 
+# Dos programas que comparten las mismas bibliotecas: la ventana y la línea de comandos.
+RECETA_PYINSTALLER = """
+ventana = Analysis([{gui!r}], datas=[({assets!r}, 'assets')])
+consola = Analysis([{consola!r}], excludes=['PyQt5'])
+exes = [
+    EXE(PYZ(a.pure), a.scripts, exclude_binaries=True, name=nombre, console=con, icon={icono!r}, version=info, upx=False)
+    for a, nombre, con, info in (
+        (ventana, 'ConversorQVD', False, {info!r}), (consola, 'ConversorQVD-consola', True, {info_consola!r}),
+    )
+]
+COLLECT(*exes, ventana.binaries, ventana.datas, consola.binaries, consola.datas, name='ConversorQVD', upx=False)
+"""
+
+
 def peso_mb(carpeta: Path) -> float:
     return sum(p.stat().st_size for p in carpeta.rglob("*") if p.is_file()) / 1e6
 
@@ -97,17 +111,27 @@ def main() -> int:
         venv.create(base / "venv", with_pip=True)
     subprocess.run([py, "-m", "pip", "install", "--only-binary=:all:", "--quiet", *PAQUETES], check=True)
 
-    info = base / "version_info.txt"
-    info.write_text(INFO_VERSION.format(t=(*numeros, 0), v=".".join(map(str, numeros))), encoding="utf-8")
+    datos = INFO_VERSION.format(t=(*numeros, 0), v=".".join(map(str, numeros)))
+    info, info_consola = base / "version_info.txt", base / "version_info_consola.txt"
+    info.write_text(datos, encoding="utf-8")
+    info_consola.write_text(
+        datos.replace("'ConversorQVD.exe'", "'ConversorQVD-consola.exe'").replace(
+            "'FileDescription', 'ConversorQVD'", "'FileDescription', 'ConversorQVD (línea de comandos)'"
+        ),
+        encoding="utf-8",
+    )
+    receta = base / "ConversorQVD.spec"
+    receta.write_text(
+        RECETA_PYINSTALLER.format(
+            gui=str(RAIZ / "conversor_qvd_gui.py"), consola=str(RAIZ / "consola.py"), assets=str(RAIZ / "assets"),
+            icono=str(RAIZ / "assets" / "conversor_qvd.ico"), info=str(info), info_consola=str(info_consola),
+        ),
+        encoding="utf-8",
+    )
     subprocess.run(
         [
-            py, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed", "--log-level", "WARN",
-            "--name", "ConversorQVD",
-            "--icon", RAIZ / "assets" / "conversor_qvd.ico",
-            "--version-file", info,
-            "--add-data", f"{RAIZ / 'assets'};assets",
-            "--distpath", base / "dist", "--workpath", base / "work", "--specpath", base / "work",
-            RAIZ / "conversor_qvd_gui.py",
+            py, "-m", "PyInstaller", "--noconfirm", "--clean", "--log-level", "WARN",
+            "--distpath", base / "dist", "--workpath", base / "work", receta,
         ],
         check=True,
     )
@@ -122,6 +146,9 @@ def main() -> int:
     controlar_peso(exe.parent)
     if args.prueba:
         subprocess.run([exe, "--smoke-test", args.prueba.resolve()], check=True, timeout=120)
+        consola = exe.with_name("ConversorQVD-consola.exe")
+        with tempfile.TemporaryDirectory() as salida:
+            subprocess.run([consola, args.prueba.resolve(), "-o", salida, "--verify-full"], check=True, timeout=120)
         print("Prueba integrada: OK")
     print(f"ConversorQVD {'.'.join(map(str, numeros))} listo en: {exe.parent}")
     return 0

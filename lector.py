@@ -16,7 +16,7 @@ import gc
 import mmap
 import struct
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
 
@@ -91,6 +91,7 @@ class PreparedColumn:
     str_pa_buf: Optional[pa.Buffer] = None
     str_array: Optional[pa.LargeBinaryArray] = None
     fallback_values: Optional[list[Any]] = None
+    null_symbols: Optional[np.ndarray] = None  # símbolos que se exportan vacíos (textos sin número)
 
 
 def _xml_text(parent: ET.Element, tag: str, default: str = "") -> str:
@@ -817,6 +818,84 @@ def prepare_symbol_column(mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader) 
     )
 
 
+def dual_number_column(mm: mmap.mmap, header: QvdHeader, col: PreparedColumn) -> PreparedColumn:
+    """Columna con el número de un campo que se lee como texto porque guarda número y texto.
+
+    Los valores que son solo texto quedan vacíos (`null_symbols`). Si el campo ya es numérico, devuelve una copia que
+    comparte sus valores. Lanza `ValueError` si el campo es una fecha o no tiene ningún número.
+    """
+    fh = col.header
+    if pa.types.is_date32(col.arrow_type) or pa.types.is_timestamp(col.arrow_type):
+        raise ValueError(f"«{fh.name}» es una fecha y ya se exporta como fecha.")
+    if col.storage_kind == "empty":
+        return replace(col, header=replace(fh), arrow_type=pa.float64())
+    if not pa.types.is_string(col.arrow_type):
+        return replace(col, header=replace(fh), warnings=list(col.warnings))
+
+    nsym = fh.no_of_symbols
+    values = np.zeros(nsym, dtype=np.float64)
+    missing = np.ones(nsym, dtype=bool)
+    if col.storage_kind == "large_binary_str":
+        if col.str_tags is not None:
+            raw = np.frombuffer(col.str_mv, dtype=np.uint8)
+            try:
+                for tag, dtype in ((5, "<i4"), (6, "<f8")):
+                    found = np.flatnonzero(col.str_tags == tag)
+                    width = np.arange(1, 1 + np.dtype(dtype).itemsize)
+                    for start in range(0, found.size, 1_000_000):
+                        part = found[start : start + 1_000_000]
+                        cells = raw[col.str_offsets[part][:, None] + width]
+                        values[part] = np.ascontiguousarray(cells).view(dtype).ravel()
+                        missing[part] = False
+            finally:
+                del raw
+    else:
+        items, _counts = _parse_mixed_symbols(mm, header.symbol_base_offset + fh.offset, fh.length, nsym, fh.name)
+        for i, (tag, value) in enumerate(items):
+            if tag != 4:
+                values[i], missing[i] = float(value[0] if tag in (5, 6) else value), False
+    if missing.all():
+        raise ValueError(f"«{fh.name}» tiene solo textos: no guarda ningún número.")
+
+    integer = set(col.sym_tag_counts) <= {1, 4, 5}
+    values[missing] = values[~missing].min()  # nunca se exporta; así no altera el mínimo y el máximo
+    only_text = int(missing.sum())
+    return PreparedColumn(
+        header=replace(fh),
+        arrow_type=pa.int32() if integer else pa.float64(),
+        storage_kind="int32" if integer else "float64",
+        sym_tag_counts=dict(col.sym_tag_counts),
+        warnings=["número de un campo con número y texto"]
+        + ([f"{only_text} valores distintos son solo texto: quedan vacíos"] if only_text else []),
+        avg_bytes_per_symbol=9.0,
+        numeric_values=values.astype(np.int32) if integer else values,
+        null_symbols=missing if only_text else None,
+    )
+
+
+def find_dual_fields(header: QvdHeader, sample_bytes: int = 65_536) -> set[str]:
+    """Campos que guardan número y texto y se exportan como texto. Mira solo el comienzo de cada campo."""
+    found: set[str] = set()
+    with header.path.open("rb") as fp:
+        for fh in header.fields:
+            if fh.number_format_type in ("DATE", "TIMESTAMP") or fh.no_of_symbols == 0:
+                continue
+            fp.seek(header.symbol_base_offset + fh.offset)
+            raw, pos = fp.read(min(fh.length, sample_bytes)), 0
+            while pos < len(raw):
+                if raw[pos] in (5, 6):
+                    found.add(fh.name)
+                    break
+                if raw[pos] == 4:
+                    end = raw.find(b"\0", pos)
+                    if end < 0:
+                        break
+                    pos = end + 1
+                else:
+                    pos += 5 if raw[pos] == 1 else 9
+    return found
+
+
 def release_prepared_columns(cols: list[PreparedColumn]) -> None:
     """Libera buffers/memoryviews sobre mmap antes de cerrarlo.
 
@@ -836,6 +915,7 @@ def release_prepared_columns(cols: list[PreparedColumn]) -> None:
         c.str_tags = None
         c.numeric_values = None
         c.fallback_values = None
+        c.null_symbols = None
     gc.collect()
 
 
@@ -928,6 +1008,10 @@ def materialize_column_chunk(col: PreparedColumn, idx: np.ndarray) -> pa.Array:
             raise QvdCorruptError(
                 f"Índice fuera de rango en '{col.header.name}': {max_idx} >= {col.header.no_of_symbols}"
             )
+
+    if col.null_symbols is not None:
+        neg_mask = neg_mask | col.null_symbols[safe_idx]
+        has_nulls = bool(np.any(neg_mask))
 
     if col.storage_kind == "int32":
         vals = col.numeric_values[safe_idx]

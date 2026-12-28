@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 0.8.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 0.9.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -26,6 +26,9 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Limpieza opcional y optimizada de HTML (`--clean-html`):** permite elegir columnas globales (`DETALLE`), por archivo (`NOTAS:DETALLE`) o autodetectar (`auto`) para agregar `<COL>_LIMPIO` sin HTML ni entidades, preservando saltos de párrafo (`\n` / `\n\n`) y acelerando textos repetidos con caché por símbolo.
 - **Usa los núcleos de cada PC:** comprime el ZIP en varios hilos (con zlib-ng) y limpia el HTML en varios procesos desde 4 núcleos lógicos. En una PC con un solo núcleo funciona igual, aunque tarda más. `--workers` limita cuántos usar.
 - **Exportar solo una parte:** elegí campos y filtrá filas con condiciones sobre fechas, números y textos, combinadas con Y, O, NO y paréntesis (`--columns`, `--exclude-columns`, `--filter`, `--filter-combine`). La salida termina en `_filtrado`.
+- **Cambiar campos:** otro nombre en la salida (`--rename`) y, en los campos que guardan número y texto, exportar el texto, el número o los dos (`--dual`).
+- **Recetas y automatización:** una receta (`.receta.json`) guarda los archivos, los campos, los filtros y las opciones de salida. Se repite desde la ventana o con `--recipe`, también desde una tarea programada. Si a un QVD le falta un campo de la receta, no se convierte y se avisa.
+- **Solo lo que cambió y constancia:** `--only-changed` omite los QVD que siguen iguales; `--receipt` deja una constancia con SHA-256, filas, filtros y nivel de verificación.
 - **Estadísticas y vista previa sin convertir:** distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada campo, con exportación a CSV o HTML, y las primeras 100 filas. También estima el tamaño de la salida y avisa si puede no entrar en el disco.
 - **Registro de ejecución:** pasos, tiempos, avisos y errores de cada tarea, con avance en vivo; se puede copiar o guardar.
 - **Verificación automática contra QVD y resumen de campos:** valida encabezados y una muestra de filas contra los bytes crudos del QVD, o todas las filas y campos con `--verify-full` (en la ventana, **Verificar todas las filas**). El resultado siempre indica qué nivel se usó. También muestra la tabla completa de columnas, nulos y recomendaciones.
@@ -39,6 +42,7 @@ ConversorQVD/
 ├── Portable/
 │   └── ConversorQVD/
 │       ├── ConversorQVD.exe   # App gráfica portable de Windows (sin instalación)
+│       ├── ConversorQVD-consola.exe  # Línea de comandos, sin Python
 │       ├── Guia_de_uso_ConversorQVD.html  # Guía de uso (va siempre junto al .exe)
 │       └── _internal/         # Librerías empaquetadas (copiar junto al .exe)
 ├── assets/
@@ -47,6 +51,12 @@ ConversorQVD/
 ├── conversor_qvd_gui.py       # Interfaz gráfica moderna (PyQt5)
 ├── filtros.py                 # Filtro de filas: condiciones, fórmula y evaluación
 ├── panel_filtro.py            # Panel de la vista Filtrar
+├── dialogos.py                # Ventana «Cambiar campo»
+├── recetas.py                 # Recetas: guardar, leer y aplicar una configuración
+├── constancia.py              # Constancia de conversión y detección de cambios
+├── consola.py                 # Entrada de ConversorQVD-consola.exe
+├── lector.py                  # Lector de QVD por lotes
+├── escritores.py              # Escritores de Parquet y CSV
 ├── analisis.py                # Estadísticas por campo, vista previa y tamaño estimado
 ├── registro.py                # Registro de ejecución: tareas, pasos, tiempos y errores
 ├── actualizacion.py           # Búsqueda e instalación de versiones nuevas desde GitHub
@@ -92,6 +102,24 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 .\ConversorQVD\convertir_qvd.bat EJEMPLO.qvd --inspect-only
 ```
 
+El portable incluye `ConversorQVD-consola.exe`, que acepta las mismas opciones y no necesita Python.
+
+### Recetas y tareas programadas
+
+```powershell
+# Convertir lo que indica la receta, solo si cambió, y dejar registro
+.\ConversorQVD-consola.exe --recipe C:\recetas\ventas.receta.json --only-changed --log C:\recetas\ventas.log
+
+# La misma receta sobre otra carpeta: busca ahí los QVD con el mismo nombre
+.\ConversorQVD-consola.exe D:\otra_carpeta --recipe C:\recetas\ventas.receta.json -o D:\salida
+```
+
+La receta se guarda desde la ventana (**Recetas → Guardar como receta…**) y es un JSON que se puede editar. En `archivo` se admiten comodines, como `VENTAS_*.qvd`; en ese caso, `ruta` es la carpeta. Un dato mal escrito se rechaza en lugar de ignorarse.
+
+Código de salida: `0` si todo salió bien o no había cambios, `1` si algún archivo falló, falta o no tiene un campo de la receta, y `2` si no pudo empezar.
+
+`--only-changed` compara el tamaño y la fecha del QVD, las opciones, el nivel de verificación y el tamaño de la salida con los de la constancia. Si se borra la constancia, el archivo se vuelve a convertir.
+
 ### Opciones CLI principales
 
 | Flag | Descripción | Default |
@@ -108,6 +136,12 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 | `--exclude-columns` | Campos que no se exportan. Se pueden usar igual en `--filter`. | — |
 | `--filter` | Condición para filtrar filas; se puede repetir. Formas: `CAMPO > valor` (también `>=`, `<`, `<=`, `=`, `!=`), `CAMPO contiene texto`, `empieza`, `termina`, `CAMPO entre A y B`, `CAMPO lista A;B;C`, `CAMPO vacio`, `CAMPO no vacio`. | — |
 | `--filter-combine` | Cómo se combinan, por número: `"1 AND NOT (2 OR 3)"`. | todas |
+| `--rename` | `CAMPO=NUEVO`: cambia el nombre en la salida. Se puede repetir. | — |
+| `--dual` | `CAMPO=texto`, `numero` o `ambos`: qué exportar de un campo que guarda número y texto. Se puede repetir. | `texto` |
+| `--recipe` | Receta a ejecutar. No se combina con las opciones que ya guarda la receta. | — |
+| `--only-changed` | Omitir los QVD que no cambiaron. | Desactivado |
+| `--receipt` | Guardar `<nombre>.constancia.json` junto a cada salida. | Desactivado |
+| `--log` | Agregar todo lo que se muestra a un archivo de texto. | — |
 | `--workers` | Núcleos a usar: `0` todos, `1` uno solo, `N` como máximo N. | `0` (todos) |
 | `-r`, `--recursive` | Buscar `.qvd` recursivamente en subcarpetas. | Desactivado |
 | `--skip-existing` | Omitir si la salida ya existe. | Desactivado |
@@ -118,7 +152,7 @@ Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta 
 | `--version` | Muestra la versión. | |
 | `--save-report` | Guardar `<nombre>.report.json` junto a cada salida. | Desactivado |
 
-**Nombres repetidos:** si varios `.qvd` con el mismo nombre van a la misma carpeta de salida, se agrega la carpeta de origen (`EVENTO__2024.parquet`, `EVENTO__2025.parquet`) para que no se reemplacen entre sí.
+**Nombres repetidos:** si varios `.qvd` con el mismo nombre van a la misma carpeta de salida, se agrega la carpeta de origen (`VENTAS__2024.parquet`, `VENTAS__2025.parquet`) para que no se reemplacen entre sí.
 
 **Opciones recordadas:** al cerrar, la interfaz gráfica guarda la carpeta de salida, el formato con sus opciones y el tamaño de la ventana en `%APPDATA%\ConversorQVD`. Para volver a los valores iniciales, borrá esa carpeta.
 
@@ -163,7 +197,7 @@ Las pruebas de regresión no necesitan ningún archivo: crean sus propios QVD co
 python tests\test_regresiones_ui.py
 ```
 
-Para terminar antes, se pueden lanzar por partes a la vez: `--parte=1/4`, `--parte=2/4`, etc.
+Para terminar antes, se pueden lanzar por partes a la vez: `--parte=1/4`, `--parte=2/4`, etc. Con `--solo=test_recetas,test_filtro_cli` se corren solo esas.
 
 ---
 

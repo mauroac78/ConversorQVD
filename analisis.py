@@ -411,6 +411,7 @@ def _sample_table(
     cancelled: Callable[[], bool],
     export_cols: Optional[Iterable[str]] = None,
     row_numbers: Optional[np.ndarray] = None,
+    dual_modes: Optional[dict[str, str]] = None,
 ) -> Optional[pa.Table]:
     n = hdr.no_of_records if row_numbers is None else len(row_numbers)
     clean = set(clean_cols)
@@ -431,18 +432,24 @@ def _sample_table(
         if cancelled():
             return None
         ix = cqvd.unpack_field_indices(rec, fh)
-        arr = None
-        if fh.length > _BIG_TABLE_BYTES and fh.length not in (5 * fh.no_of_symbols, 9 * fh.no_of_symbols):
+        arr = number = None
+        mode = (dual_modes or {}).get(fh.name, "texto") if fh.name in export else "texto"
+        if mode == "texto" and fh.length > _BIG_TABLE_BYTES and fh.length not in (5 * fh.no_of_symbols, 9 * fh.no_of_symbols):
             arr = _sample_big_text(mm, hdr, fh, ix, spots)
         if arr is None:
             col = cqvd.prepare_symbol_column(mm, hdr, fh)
             try:
                 arr = cqvd.materialize_column_chunk(col, ix)
+                if mode != "texto":
+                    number = cqvd.materialize_column_chunk(cqvd.dual_number_column(mm, hdr, col), ix)
             finally:
                 cqvd.release_prepared_columns([col])
-        if fh.name in export:
+        if fh.name in export and mode != "numero":
             names.append(fh.name)
             arrays.append(arr)
+        if number is not None:
+            names.append(f"{fh.name}{cqvd.NUMBER_SUFFIX}")
+            arrays.append(number)
         if fh.name in clean:
             names.append(f"{fh.name}_LIMPIO")
             arrays.append(pa.array(cqvd._clean_html_batch(arr.to_pylist()), pa.string()))
@@ -460,6 +467,7 @@ def estimate_output_size(
     cancel_event: Optional[threading.Event] = None,
     export_cols: Optional[Iterable[str]] = None,
     row_numbers: Optional[np.ndarray] = None,
+    dual_modes: Optional[dict[str, str]] = None,
 ) -> Optional[int]:
     """Estima los bytes de la salida escribiendo en memoria una muestra de filas con el formato elegido.
 
@@ -476,7 +484,7 @@ def estimate_output_size(
     with Path(qvd_path).open("rb") as fp:
         mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            table = _sample_table(mm, hdr, clean_cols, cancelled, export_cols, row_numbers)
+            table = _sample_table(mm, hdr, clean_cols, cancelled, export_cols, row_numbers, dual_modes)
         finally:
             _close_map(mm)
     if table is None or cancelled():

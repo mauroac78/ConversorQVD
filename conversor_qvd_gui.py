@@ -55,6 +55,7 @@ from PyQt5.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QProgressDialog,
     QMessageBox,
     QProgressBar,
@@ -83,11 +84,16 @@ if str(_APP_DIR) not in sys.path:
 
 import actualizacion  # noqa: E402
 import analisis  # noqa: E402
+import constancia  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
 import filtros  # noqa: E402
+import recetas  # noqa: E402
 import registro  # noqa: E402
+from dialogos import FieldDialog  # noqa: E402
 from panel_filtro import FilterPanel  # noqa: E402
 
+
+CONSOLE_EXE = "ConversorQVD-consola.exe"
 
 # ============================================================================
 # 1. Utilidades, redirección segura de consola y estilos modernos
@@ -598,6 +604,9 @@ class HelpDialog(QDialog):
               para ver sus columnas a la derecha. Marcá las que tengan código HTML (por ejemplo
               <code>DETALLE</code> en notas) para generar una columna adicional <code>&lt;CAMPO&gt;_LIMPIO</code>
               sin etiquetas HTML y conservando párrafos. También podés usar <i>Autodetectar HTML</i>.</li>
+              <li><b>Cambiar un campo (opcional):</b> con doble clic, o con <i>Cambiar campo…</i>, se le da otro
+              nombre en la salida. Si el campo guarda un número y un texto, como <code>1234,5</code> y
+              <code>$ 1.234,50</code>, se elige cuál exportar, o los dos.</li>
               <li><b>Elegir formato de salida:</b>
                 <ul>
                   <li><b>Parquet (.parquet):</b> ideal para analítica rápida (DuckDB/Python/Spark),
@@ -617,6 +626,13 @@ class HelpDialog(QDialog):
               y exportá el detalle a CSV si lo necesitás. Desde ahí podés volver a la configuración o empezar un
               <i>Nuevo lote</i>, que vacía la lista y conserva las opciones de salida.</li>
             </ol>
+
+            <h3 style="color:#14211B; margin-bottom:4px;">Recetas y conversiones repetidas</h3>
+            <p style="margin-top:4px;"><b>Recetas → Guardar como receta…</b> guarda los archivos incluidos, sus campos y
+            filtros, y las opciones de salida, para repetir la conversión igual. <b>Copiar comando para programarla</b>
+            sirve para ejecutarla desde el Programador de tareas de Windows, sin abrir la ventana.
+            <b>Convertir solo si cambió</b> omite los QVD que siguen iguales. <b>Guardar constancia</b> deja un archivo con
+            la huella SHA-256 del QVD y de la salida, las filas, los filtros y el nivel de verificación.</p>
 
             <h3 style="color:#14211B; margin-bottom:4px;">Atajos de teclado</h3>
             <p style="margin-top:4px;"><b>Ctrl+O</b> agregar archivos · <b>Ctrl+Mayús+O</b> agregar carpeta ·
@@ -880,6 +896,34 @@ QComboBox QAbstractItemView::item:selected, QComboBox QAbstractItemView::item:ho
     background-color: #D5E8DD;
     color: #14211B;
 }
+QPushButton::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: 6px;
+}
+QPushButton#MenuBtn {
+    padding-right: 22px;
+}
+QMenu {
+    background: #FFFFFF;
+    border: 1px solid #A9B5AF;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 18px;
+}
+QMenu::item:selected {
+    background: #D5E8DC;
+    color: #14211B;
+}
+QMenu::item:disabled {
+    color: #87918C;
+}
+QMenu::separator {
+    height: 1px;
+    background: #D5DCD8;
+    margin: 4px 8px;
+}
 QCheckBox {
     spacing: 7px;
 }
@@ -1084,6 +1128,9 @@ class QvdFileItem:
     excluded: set[str] = field(default_factory=set)  # campos que no se exportan
     row_filter: filtros.RowFilter = field(default_factory=filtros.RowFilter)
     kinds: dict[str, str] = field(default_factory=dict)  # tipo de cada campo para el filtro; se lee al usarlo
+    renames: dict[str, str] = field(default_factory=dict)  # nombre original: nombre en la salida
+    duals: dict[str, str] = field(default_factory=dict)  # campos de los que se exporta el número o ambos
+    dual_fields: set[str] = field(default_factory=set)  # campos que guardan número y texto
     matched: Optional[Any] = None  # filas que cumplen el filtro actual (None: sin contar)
 
     @property
@@ -1104,10 +1151,64 @@ class QvdFileItem:
             self.kinds = filtros.field_kinds(self.header)
         return self.kinds
 
+    def output_names(
+        self, renames: Optional[dict[str, str]] = None, duals: Optional[dict[str, str]] = None
+    ) -> dict[str, list[str]]:
+        """Columnas que genera cada campo; lanza `SelectionError` si algún nombre no sirve."""
+        return cqvd.output_field_names(
+            [fh.name for fh in self.header.fields], self.renames if renames is None else renames,
+            self.duals if duals is None else duals, self.clean_cols, self.export_cols,
+        )
+
+    def generated_text(self, name: str) -> str:
+        """Qué se genera a partir de un campo, si no es solo una columna igual al original."""
+        out, mode = self.renames.get(name, name), self.duals.get(name, "texto")
+        parts = [] if name in self.excluded else [out] if out != name or mode != "texto" else []
+        if mode == "ambos" and parts:
+            parts.append(f"{out}{cqvd.NUMBER_SUFFIX}")
+        elif mode == "numero" and parts:
+            parts[0] += " (número)"
+        if name in self.clean_cols:
+            parts.append(f"{out}_LIMPIO")
+        return ", ".join(parts)
+
+    def to_recipe(self) -> recetas.FileRecipe:
+        return recetas.FileRecipe(
+            self.path.name, os.path.abspath(self.path), [fh.name for fh in self.header.fields], self.export_cols,
+            self.ordered_clean_cols, self.active_filter, dict(self.renames), dict(self.duals),
+        )
+
+    def apply_recipe(self, recipe: recetas.FileRecipe) -> None:
+        """Copia la selección de una receta. Hay que comprobar antes que no falten campos."""
+        self.excluded = set() if recipe.export is None else {fh.name for fh in self.header.fields} - set(recipe.export)
+        self.clean_cols = {fh.name for fh in self.header.fields if fh.name in recipe.clean and not self.clean_blocker(fh)}
+        self.row_filter = recipe.row_filter or filtros.RowFilter()
+        self.renames, self.duals, self.matched = dict(recipe.renames), dict(recipe.duals), None
+
+    def copy_selection(self, other: "QvdFileItem") -> list[str]:
+        """Copia los campos, la limpieza, los nombres y el filtro de otro archivo.
+
+        Si a este le falta un campo que se limpia, se filtra, se renombra o se exporta como número, no cambia nada y
+        devuelve cuáles faltan. Los que el otro no tiene se exportan.
+        """
+        recipe = other.to_recipe()
+        names = {fh.name for fh in self.header.fields}
+        recipe.fields = []
+        recipe.export = None
+        missing = recipe.missing_fields(names)
+        if not missing:
+            self.apply_recipe(recipe)
+            self.excluded = other.excluded & names
+        return missing
+
     def selection_problem(self) -> str:
         """Por qué no se puede convertir con los campos y el filtro elegidos ('' si se puede)."""
         if self.export_cols == [] and not self.clean_cols:
             return "No hay ningún campo tildado en «Exportar»."
+        try:
+            self.output_names()
+        except cqvd.SelectionError as exc:
+            return str(exc)
         if self.active_filter is not None:
             try:
                 filtros.validate(self.active_filter, self.load_kinds())
@@ -1205,6 +1306,10 @@ class BatchWorker(QThread):
                         output_stem=item.get("output_stem"),
                         export_cols=item.get("export_cols"),
                         row_filter=item.get("row_filter"),
+                        renames=item.get("renames"),
+                        dual_modes=item.get("duals"),
+                        only_changed=self.options["only_changed"],
+                        save_receipt=self.options["save_receipt"],
                     )
                 except Exception as exc:
                     res = {
@@ -1577,6 +1682,7 @@ class MainWindow(QMainWindow):
         self._current_rows_done: int = 0
         self._syncing_tables: bool = False
         self._closing: bool = False
+        self._recipe_path: Optional[Path] = None  # última receta guardada o abierta
 
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(250)
@@ -1909,6 +2015,21 @@ class MainWindow(QMainWindow):
         self.btn_clear_files.clicked.connect(self._clear_all_files)
         btn_row.addWidget(self.btn_add_files)
         btn_row.addWidget(self.btn_add_folder)
+        self.btn_recipes = QPushButton("Recetas")
+        self.btn_recipes.setObjectName("MenuBtn")
+        self.btn_recipes.setToolTip("Guardar esta configuración para repetirla igual, o abrir una guardada.")
+        menu = QMenu(self.btn_recipes)
+        menu.setToolTipsVisible(True)
+        self.act_open_recipe = menu.addAction("Abrir receta…", self._pick_recipe)
+        self.act_save_recipe = menu.addAction("Guardar como receta…", self._save_recipe_as)
+        self.act_save_recipe.setToolTip("Guarda los archivos incluidos, sus campos y filtros, y las opciones de salida.")
+        self.act_copy_command = menu.addAction("Copiar comando para programarla", self._copy_recipe_command)
+        self.act_copy_command.setToolTip("Para el Programador de tareas de Windows. Primero hay que guardar o abrir una receta.")
+        menu.addSeparator()
+        self.act_copy_selection = menu.addAction("Copiar campos y filtro a los demás archivos…", self._copy_selection)
+        menu.aboutToShow.connect(self._update_recipe_menu)
+        self.btn_recipes.setMenu(menu)
+        btn_row.addWidget(self.btn_recipes)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_remove_file)
         btn_row.addWidget(self.btn_clear_files)
@@ -1991,19 +2112,26 @@ class MainWindow(QMainWindow):
         )
         self.btn_autodetect.clicked.connect(self._run_autodetect)
 
-        self.btn_export_all = QPushButton("Exportar ninguno")
-        self.btn_export_all.setObjectName("GhostBtn")
-        self.btn_export_all.setToolTip("Tilda o destilda todos los campos de la columna Exportar.")
-        self.btn_export_all.clicked.connect(self._toggle_export_all)
-        self.btn_uncheck_cols = QPushButton("Limpiar ninguno")
-        self.btn_uncheck_cols.setObjectName("GhostBtn")
-        self.btn_uncheck_cols.setToolTip("Quita la selección _LIMPIO del archivo actual.")
-        self.btn_uncheck_cols.clicked.connect(self._clear_current_file_clean_cols)
+        self.btn_more = QPushButton("Más")
+        self.btn_more.setObjectName("MenuBtn")
+        self.btn_more.setToolTip("Tildar o destildar todos los campos a la vez.")
+        more = QMenu(self.btn_more)
+        more.setToolTipsVisible(True)
+        self.act_export_all = more.addAction("Exportar ninguno", self._toggle_export_all)
+        self.act_export_all.setToolTip("Tilda o destilda todos los campos de la columna Exportar.")
+        self.act_uncheck_cols = more.addAction("Limpiar ninguno", self._clear_current_file_clean_cols)
+        self.act_uncheck_cols.setToolTip("Quita la selección _LIMPIO del archivo actual.")
+        self.btn_more.setMenu(more)
 
         r_bar.addWidget(self.txt_field_filter, 1)
+        self.btn_rename = QPushButton("Cambiar campo…")
+        self.btn_rename.setToolTip(
+            "Cambia el nombre del campo seleccionado en la salida. Si guarda número y texto, permite elegir cuál exportar."
+        )
+        self.btn_rename.clicked.connect(lambda: self._edit_field())
         r_bar.addWidget(self.btn_autodetect)
-        r_bar.addWidget(self.btn_uncheck_cols)
-        r_bar.addWidget(self.btn_export_all)
+        r_bar.addWidget(self.btn_rename)
+        r_bar.addWidget(self.btn_more)
         self.btn_calc_stats = QPushButton("Calcular")
         self.btn_calc_stats.setObjectName("AccentBtn")
         self.btn_calc_stats.setToolTip(
@@ -2043,6 +2171,9 @@ class MainWindow(QMainWindow):
         )
         self.tbl_fields.horizontalHeaderItem(0).setToolTip("Campos que van a la salida")
         self.tbl_fields.horizontalHeaderItem(1).setToolTip("Genera otra columna, terminada en _LIMPIO, sin etiquetas HTML")
+        self.tbl_fields.horizontalHeaderItem(5).setToolTip(
+            "Columnas de la salida, cuando no es solo una igual a la original.\nDoble clic en un campo para cambiarle el nombre."
+        )
         self.tbl_fields.horizontalHeaderItem(4).setToolTip("Valores distintos del campo, sin contar nulos")
         _align_headers(self.tbl_fields, right=(4,))
         self.tbl_fields.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -2058,6 +2189,9 @@ class MainWindow(QMainWindow):
         c_hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         c_hdr.setSectionResizeMode(5, QHeaderView.Stretch)
         self.tbl_fields.itemChanged.connect(self._on_field_item_changed)
+        # Las dos primeras columnas son casillas: un doble clic ahí no abre la ventana del campo.
+        self.tbl_fields.cellDoubleClicked.connect(lambda r, c: self._edit_field(r) if c >= 2 else None)
+        self.tbl_fields.itemSelectionChanged.connect(self._update_rename_button)
         self.lbl_fields_empty = QLabel("Ningún campo coincide con el filtro.")
         self.lbl_fields_empty.setObjectName("EmptyMsg")
         self.lbl_fields_empty.setVisible(False)
@@ -2267,8 +2401,27 @@ class MainWindow(QMainWindow):
         row3.addWidget(self.chk_verify_full)
         row3.addWidget(self.chk_profile)
         row3.addWidget(self.chk_save_report)
+        self.chk_only_changed = QCheckBox("Convertir solo si cambió")
+        self.chk_only_changed.setToolTip(
+            "Omite los QVD que no cambiaron desde la última conversión con las mismas opciones.\n"
+            "Lo sabe por la constancia que queda junto a la salida."
+        )
+        self.chk_receipt = QCheckBox("Guardar constancia")
+        self.chk_receipt.setToolTip(
+            "Deja junto a la salida un archivo terminado en .constancia.json, con la huella SHA-256 del QVD y de la salida,\n"
+            "las filas, los filtros y el nivel de verificación."
+        )
+        # Omitir lo que existe impediría actualizar lo que cambió: se usa una de las dos.
+        self.chk_only_changed.toggled.connect(lambda on: on and self.chk_skip_existing.setChecked(False))
+        self.chk_skip_existing.toggled.connect(lambda on: on and self.chk_only_changed.setChecked(False))
         row3.addStretch(1)
+        row4 = QHBoxLayout()
+        row4.setSpacing(18)
+        row4.addWidget(self.chk_only_changed)
+        row4.addWidget(self.chk_receipt)
+        row4.addStretch(1)
         o_lay.addLayout(row3)
+        o_lay.addLayout(row4)
 
         # Fila 4: tamaño estimado de la salida y espacio disponible
         self.lbl_estimate = ElidedLabel("")
@@ -2728,7 +2881,9 @@ class MainWindow(QMainWindow):
                 continue
             try:
                 hdr = cqvd.parse_qvd_header(p)
-                self.items.append(QvdFileItem(path=p, header=hdr, numeric_cols=cqvd.find_numeric_fields(hdr)))
+                self.items.append(QvdFileItem(
+                    path=p, header=hdr, numeric_cols=cqvd.find_numeric_fields(hdr), dual_fields=cqvd.find_dual_fields(hdr),
+                ))
                 existing_keys.add(key)
                 added += 1
             except Exception as exc:
@@ -2916,26 +3071,12 @@ class MainWindow(QMainWindow):
                 sym_item = QTableWidgetItem(cqvd.format_number(fh.no_of_symbols))
                 sym_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
-                is_checked = fh.name in file_item.clean_cols
-                gen_txt = f"{fh.name}_LIMPIO" if is_checked else (f"({blocker})" if blocker else "—")
-                gen_item = QTableWidgetItem(gen_txt)
-                gen_item.setToolTip(
-                    {
-                        "no es texto": "Solo se puede limpiar HTML en columnas de texto.",
-                        "ya existe": f"El archivo ya tiene una columna {fh.name}_LIMPIO.",
-                    }.get(blocker, gen_txt if is_checked else "")
-                )
-                if is_checked:
-                    gen_item.setForeground(QColor("#175236"))
-                    gen_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
-                else:
-                    gen_item.setForeground(QColor("#52605A"))
-
                 self.tbl_fields.setItem(r, 1, chk_item)
                 self.tbl_fields.setItem(r, 2, col_item)
                 self.tbl_fields.setItem(r, 3, fmt_item)
                 self.tbl_fields.setItem(r, 4, sym_item)
-                self.tbl_fields.setItem(r, 5, gen_item)
+                self.tbl_fields.setItem(r, 5, QTableWidgetItem())
+                self._fill_generated_cell(r, file_item)
                 self._paint_exported(r, fh.name not in file_item.excluded)
         finally:
             self._syncing_tables = False
@@ -2959,6 +3100,7 @@ class MainWindow(QMainWindow):
             (file_item.excluded.discard if checked else file_item.excluded.add)(col_name)
             self._syncing_tables = True
             self._paint_exported(f_row, checked)
+            self._fill_generated_cell(f_row, file_item)
             self._syncing_tables = False
             self._on_selection_edited(file_item)
             return
@@ -2969,12 +3111,8 @@ class MainWindow(QMainWindow):
 
         self._syncing_tables = True
         try:
-            gen_item = self.tbl_fields.item(f_row, 5)
-            if gen_item is not None:
-                gen_item.setText(f"{col_name}_LIMPIO" if checked else "—")
-                gen_item.setForeground(QColor("#175236" if checked else "#52605A"))
-                gen_item.setFont(QFont("Segoe UI", 9, QFont.Bold if checked else QFont.Normal))
-                self.tbl_fields.fit_flex_column()
+            self._fill_generated_cell(f_row, file_item)
+            self.tbl_fields.fit_flex_column()
             clean_cell = self.tbl_files.item(file_row, 4)
             if clean_cell is not None:
                 self._fill_clean_cell(clean_cell, file_item.ordered_clean_cols)
@@ -2983,6 +3121,53 @@ class MainWindow(QMainWindow):
         self._schedule_estimate()
         self._update_delim_check()
 
+    def _fill_generated_cell(self, row: int, it: QvdFileItem) -> None:
+        fh = it.header.fields[row]
+        text, blocker = it.generated_text(fh.name), it.clean_blocker(fh)
+        cell = self.tbl_fields.item(row, 5)
+        cell.setText(text or (f"({blocker})" if blocker else "—"))
+        cell.setForeground(QColor("#175236" if text else "#52605A"))
+        cell.setFont(QFont("Segoe UI", 9, QFont.Bold if text else QFont.Normal))
+        tips = [text] if text else [{
+            "no es texto": "Solo se puede limpiar HTML en columnas de texto.",
+            "ya existe": f"El archivo ya tiene una columna {fh.name}_LIMPIO.",
+        }.get(blocker, "")]
+        tips.append("Doble clic para cambiar el nombre" + (" o exportar el número." if fh.name in it.dual_fields else "."))
+        cell.setToolTip("\n".join(t for t in tips if t))
+
+    def _edit_field(self, row: Optional[int] = None) -> None:
+        """Cambia el nombre de un campo en la salida y, si guarda número y texto, cuál se exporta."""
+        it = self._current_item()
+        row = self.tbl_fields.currentRow() if row is None else row
+        if it is None or not 0 <= row < len(it.header.fields) or self._is_busy():
+            return
+        name = it.header.fields[row].name
+
+        def changed(new: str, dual: str) -> tuple[dict[str, str], dict[str, str]]:
+            renames = {k: v for k, v in it.renames.items() if k != name} | ({name: new} if new != name else {})
+            duals = {k: v for k, v in it.duals.items() if k != name} | ({name: dual} if dual != "texto" else {})
+            return renames, duals
+
+        def check(new: str, dual: str) -> str:
+            try:
+                it.output_names(*changed(new, dual))
+            except cqvd.SelectionError as exc:
+                return str(exc)
+            return ""
+
+        has_both = name in it.dual_fields or name in it.duals
+        dialog = FieldDialog(
+            self, name, it.renames.get(name, name), it.duals.get(name, "texto") if has_both else None, check
+        )
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        it.renames, it.duals = changed(dialog.name(), dialog.dual())
+        self._syncing_tables = True
+        self._fill_generated_cell(row, it)
+        self._syncing_tables = False
+        self.tbl_fields.fit_flex_column()
+        self._schedule_estimate()
+
     def _paint_exported(self, row: int, exported: bool) -> None:
         name = self.tbl_fields.item(row, 2)
         font = name.font()
@@ -2990,8 +3175,11 @@ class MainWindow(QMainWindow):
         name.setFont(font)
         name.setForeground(QColor("#1B2420" if exported else "#87918C"))
 
+    def _update_rename_button(self) -> None:
+        self.btn_rename.setEnabled(self.tbl_fields.currentRow() >= 0 and not self._is_busy())
+
     def _update_export_button(self, it: QvdFileItem) -> None:
-        self.btn_export_all.setText("Exportar todos" if it.excluded else "Exportar ninguno")
+        self.act_export_all.setText("Exportar todos" if it.excluded else "Exportar ninguno")
 
     def _toggle_export_all(self) -> None:
         it = self._current_item()
@@ -3007,6 +3195,191 @@ class MainWindow(QMainWindow):
         self._refresh_files_table()
         self._schedule_estimate()
         self._update_delim_check()
+
+    # ------------------------------------------------------------------
+    # Recetas y copia de la selección
+    # ------------------------------------------------------------------
+
+    def _update_recipe_menu(self) -> None:
+        self.act_save_recipe.setEnabled(any(it.included for it in self.items))
+        self.act_copy_command.setEnabled(self._recipe_path is not None)
+        self.act_copy_selection.setEnabled(self._current_item() is not None and len(self.items) > 1)
+
+    def _copy_selection(self) -> None:
+        source = self._current_item()
+        if source is None:
+            return
+        others = [it for it in self.items if it is not source]
+        answer = self._ask(
+            "Copiar campos y filtro",
+            f"¿Copiar la selección de {source.path.name} a {_plural('{n} archivo(s)', len(others))}?",
+            "Se copian los campos a exportar, los nombres, la limpieza de HTML y el filtro. "
+            "Reemplaza lo que esos archivos tengan elegido.",
+            "Copiar",
+        )
+        if not answer:
+            return
+        failed = [(it, missing) for it in others if (missing := it.copy_selection(source))]
+        self._after_selection_replaced()
+        if failed:
+            QMessageBox.warning(
+                self, "Algunos archivos no se modificaron",
+                "Les faltan campos que la selección usa:\n\n" + self._list_missing(failed),
+            )
+
+    @staticmethod
+    def _list_missing(failed: list[tuple[QvdFileItem, list[str]]]) -> str:
+        lines = [f"• {it.path.name}: {', '.join(missing[:6])}{'…' if len(missing) > 6 else ''}" for it, missing in failed[:10]]
+        return "\n".join(lines + ([f"… y {len(failed) - 10} más"] if len(failed) > 10 else []))
+
+    def _ask(self, title: str, text: str, info: str, accept: str) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle(title)
+        box.setText(text)
+        box.setInformativeText(info)
+        yes = box.addButton(accept, QMessageBox.AcceptRole)
+        box.setEscapeButton(box.addButton("Cancelar", QMessageBox.RejectRole))
+        box.exec_()
+        return box.clickedButton() is yes
+
+    def _after_selection_replaced(self) -> None:
+        """Cambió la selección de varios archivos a la vez: se vuelve a mostrar todo lo que depende de ella."""
+        self._previews.clear()
+        self._panel_item = None
+        self._refresh_files_table()
+        self._refresh_fields_table(self._current_item())
+        self._update_action_buttons()
+        self._reset_status()
+        self._schedule_delim_scan()
+        self._schedule_estimate()
+
+    def _build_recipe(self, name: str) -> recetas.Recipe:
+        """Receta con los archivos incluidos y las opciones a la vista. Lanza ValueError si el separador no sirve."""
+        out = self._output_settings()
+        if self._is_csv():
+            out["csv_sep"] = self._resolve_selected_csv_sep()
+        folder = self.txt_out_dir.text().strip().strip('"')
+        return recetas.Recipe(
+            name, [it.to_recipe() for it in self.items if it.included], os.path.abspath(folder) if folder else "",
+            verify=self.chk_verify.isChecked(), verify_full=self.chk_verify_full.isChecked(),
+            profile=self.chk_profile.isChecked(), only_changed=self.chk_only_changed.isChecked(),
+            receipt=self.chk_receipt.isChecked(), **out,
+        )
+
+    def _save_recipe_as(self) -> None:
+        for it in self.items:
+            problem = it.selection_problem() if it.included else ""
+            if problem:
+                QMessageBox.warning(self, "Falta corregir la selección", f"{it.path.name}: {problem}")
+                return
+        start = self._recipe_path or Path.home() / "Documents" / f"receta{recetas.SUFFIX}"
+        path, _ = QFileDialog.getSaveFileName(self, "Guardar receta", str(start), f"Recetas (*{recetas.SUFFIX})")
+        if path:
+            self._save_recipe(Path(path))
+
+    def _save_recipe(self, path: Path) -> None:
+        name = re.sub(r"(\.receta)?(\.json)?$", "", path.name, flags=re.I) or "receta"
+        path = path.with_name(name + recetas.SUFFIX)
+        try:
+            recipe = self._build_recipe(name)
+            recetas.save(recipe, path)
+        except ValueError as exc:
+            QMessageBox.warning(self, "No se pudo guardar la receta", str(exc))
+            return
+        except OSError as exc:
+            QMessageBox.warning(self, "No se pudo guardar la receta", cqvd.describe_error(exc))
+            return
+        self._recipe_path = path
+        self._log_message(
+            "Receta guardada", f"{path} · {_plural('{n} archivo(s)', len(recipe.files))}", registro.OK
+        )
+        self._show_status("Receta", f"Guardada como {path.name}.", note=str(path.parent))
+
+    def _pick_recipe(self) -> None:
+        start = self._recipe_path.parent if self._recipe_path else Path.home() / "Documents"
+        path, _ = QFileDialog.getOpenFileName(self, "Abrir receta", str(start), f"Recetas (*{recetas.SUFFIX});;JSON (*.json)")
+        if path:
+            self._open_recipe(Path(path))
+
+    def _open_recipe(self, path: Path) -> None:
+        """Carga los QVD de la receta que falten en la lista y les aplica su selección.
+
+        A un archivo al que le falta un campo no se le aplica nada y queda sin incluir: con un filtro incompleto se
+        exportarían filas de más.
+        """
+        try:
+            recipe = recetas.load(path)
+        except recetas.RecipeError as exc:
+            QMessageBox.warning(self, "No se pudo abrir la receta", str(exc))
+            return
+        absent: list[str] = []
+        for part in recipe.files:
+            if any(recipe.match(it.path) is part for it in self.items):
+                continue
+            try:
+                found, lost = recetas.Recipe(recipe.name, [part]).sources()
+            except (recetas.RecipeError, OSError, ValueError):
+                found, lost = [], [part.name]
+            absent += lost
+            if found:
+                self._add_input_paths([str(p) for p in found])
+        failed: list[tuple[QvdFileItem, list[str]]] = []
+        for it in self.items:
+            part = recipe.match(it.path)
+            it.included = part is not None
+            if part is None:
+                continue
+            missing = part.missing_fields(fh.name for fh in it.header.fields)
+            if missing:
+                it.included = False
+                failed.append((it, missing))
+            else:
+                it.apply_recipe(part)
+        self._apply_recipe_options(recipe)
+        self._recipe_path = path
+        self._after_selection_replaced()
+        used = sum(it.included for it in self.items)
+        problems = []
+        if absent:
+            problems.append("No se encontraron:\n" + "\n".join(f"• {a}" for a in absent[:10]))
+        if failed:
+            problems.append("Quedaron sin incluir, porque les faltan campos:\n" + self._list_missing(failed))
+        self._log_message(
+            "Receta abierta", "\n".join([f"{recipe.name} · {_plural('{n} archivo(s)', used)}", *problems]),
+            registro.WARN if problems else registro.OK,
+        )
+        self._show_status("Receta", f"{recipe.name}: {_plural('{n} archivo(s) listo(s) para convertir', used)}.")
+        if problems:
+            QMessageBox.warning(self, "La receta no se pudo aplicar completa", "\n\n".join(problems))
+
+    def _apply_recipe_options(self, recipe: recetas.Recipe) -> None:
+        self.txt_out_dir.setText(recipe.output_dir)
+        for combo, value in (
+            (self.cmb_format, recipe.output_format), (self.cmb_csv_compression, recipe.csv_compression),
+            (self.cmb_csv_quoting, recipe.csv_quoting),
+        ):
+            combo.setCurrentIndex(combo.findData(value))
+        self.cmb_compression.setCurrentText(recipe.compression)
+        self._select_csv_sep(cqvd.normalize_csv_delimiter(recipe.csv_sep))
+        for box, on in (
+            (self.chk_verify, recipe.verify), (self.chk_verify_full, recipe.verify_full), (self.chk_profile, recipe.profile),
+            (self.chk_skip_existing, False), (self.chk_only_changed, recipe.only_changed), (self.chk_receipt, recipe.receipt),
+        ):
+            box.setChecked(on)
+
+    def _recipe_command(self) -> str:
+        """Comando que ejecuta la última receta sin abrir la ventana y deja un registro al lado."""
+        if getattr(sys, "frozen", False):
+            program = f'"{Path(sys.executable).with_name(CONSOLE_EXE)}"'
+        else:
+            program = f'"{sys.executable}" "{Path(cqvd.__file__).resolve()}"'
+        log = self._recipe_path.with_name(self._recipe_path.name.replace(recetas.SUFFIX, "") + ".log")
+        return f'{program} --recipe "{self._recipe_path}" --log "{log}"'
+
+    def _copy_recipe_command(self) -> None:
+        QApplication.clipboard().setText(self._recipe_command())
+        self._show_status("Receta", "Comando copiado. En la guía está cómo programarlo en Windows.")
 
     def _clear_current_file_clean_cols(self) -> None:
         file_row = self.tbl_files.currentRow()
@@ -3043,8 +3416,8 @@ class MainWindow(QMainWindow):
         self.view_buttons[index].setChecked(True)
         self.fields_stack.setCurrentIndex(index)
         self.btn_autodetect.setVisible(index == 0)
-        self.btn_uncheck_cols.setVisible(index == 0)
-        self.btn_export_all.setVisible(index == 0)
+        self.btn_rename.setVisible(index == 0)
+        self.btn_more.setVisible(index == 0)
         self.txt_field_filter.setVisible(index != FILTER_VIEW)
         for widget in (self.btn_add_condition, self.btn_count, self.btn_clear_filter, self._filter_spacer):
             widget.setVisible(index == FILTER_VIEW)
@@ -3463,7 +3836,8 @@ class MainWindow(QMainWindow):
         settings = self._output_settings()
         included = [it for it in self.items if it.included]
         targets = [
-            (it.path, it.ordered_clean_cols, d, it.export_cols, it.matched if it.active_filter is not None else None)
+            (it.path, it.ordered_clean_cols, d, it.export_cols, it.matched if it.active_filter is not None else None,
+             dict(it.duals))
             for it, d in zip(included, self._output_folders())
         ]
         if not targets:
@@ -3472,9 +3846,10 @@ class MainWindow(QMainWindow):
         def task(ev: threading.Event) -> Optional[list[tuple[int, Optional[tuple[str, int]]]]]:
             # El espacio libre también se consulta aquí: una carpeta de red caída trabaría la ventana.
             sizes = []
-            for path, clean, folder, export, rows in targets:
+            for path, clean, folder, export, rows, duals in targets:
                 size = analisis.estimate_output_size(
-                    path, clean_cols=clean, cancel_event=ev, export_cols=export, row_numbers=rows, **settings
+                    path, clean_cols=clean, cancel_event=ev, export_cols=export, row_numbers=rows, dual_modes=duals,
+                    **settings,
                 )
                 if size is None:
                     return None
@@ -3907,8 +4282,7 @@ class MainWindow(QMainWindow):
             self.btn_use_sep,
             self.btn_scan_ctl,
             self.chk_recursive,
-            self.btn_uncheck_cols,
-            self.btn_export_all,
+            self.btn_more,
             self.filter_panel,
             self.btn_calc_stats,
             *self.view_buttons,
@@ -3920,9 +4294,13 @@ class MainWindow(QMainWindow):
             self.chk_verify_full,
             self.chk_profile,
             self.chk_save_report,
+            self.chk_only_changed,
+            self.chk_receipt,
+            self.btn_recipes,
         ):
             w_ctrl.setEnabled(not busy)
         self.chk_verify_full.setEnabled(not busy and self.chk_verify.isChecked())
+        self.btn_rename.setEnabled(not busy and self.tbl_fields.currentRow() >= 0)
         it = self._current_item()
         self.btn_calc_stats.setEnabled(not busy and it is not None)
         self._show_filter_status()
@@ -4061,6 +4439,8 @@ class MainWindow(QMainWindow):
                 "output_stem": stem,
                 "export_cols": it.export_cols,
                 "row_filter": it.active_filter,
+                "renames": dict(it.renames),
+                "duals": dict(it.duals),
                 "kinds": dict(it.kinds),
             }
             for it, stem in zip(included, stems)
@@ -4074,7 +4454,12 @@ class MainWindow(QMainWindow):
                 )
                 for it, stem in zip(included, stems)
             ]
-            existing = [p for p in outputs if os.path.exists(p)]
+            # Con «solo si cambió», se actualiza sin preguntar lo que generó este programa y tiene su constancia.
+            known = self.chk_only_changed.isChecked()
+            existing = [
+                p for p, stem in zip(outputs, stems)
+                if os.path.exists(p) and not (known and constancia.path_for(p.parent, stem).exists())
+            ]
             if existing:
                 choice = self._ask_existing_outputs(existing)
                 if choice == "cancel":
@@ -4096,6 +4481,8 @@ class MainWindow(QMainWindow):
             "skip_profile": not self.chk_profile.isChecked(),
             "verify_samples": 1000,
             "save_report": self.chk_save_report.isChecked(),
+            "only_changed": self.chk_only_changed.isChecked(),
+            "save_receipt": self.chk_receipt.isChecked(),
         }
 
         # Ponderamos el progreso global por tamaño de cada QVD (evita saltos bruscos en lotes mixtos).
@@ -4213,7 +4600,7 @@ class MainWindow(QMainWindow):
 
         summary = _summarize_batch([r for r in results if r.get("status") != "CANCELLED"])
         warned = any(
-            r.get("clean_html_skipped") or r.get("dual_text_columns") or r.get("status") == "NO_ROWS" for r in results
+            _has_warning(r) or r.get("status") == "NO_ROWS" for r in results
         )
         self._set_state(self.progress_bar, "estado", "error" if has_err else "aviso" if warned else "")
         if not cancelled:
@@ -4264,8 +4651,10 @@ class MainWindow(QMainWindow):
             label = STATUS_TEXT.get(status, STATUS_TEXT["ERROR"])[0]
             if status == "OK" and res.get("inspect_only"):
                 label = "Inspeccionado"
-            elif status == "OK" and (res.get("clean_html_skipped") or res.get("dual_text_columns")):
+            elif status == "OK" and _has_warning(res):
                 label = "Convertido con avisos"
+            elif res.get("skip_reason") == "unchanged":
+                label = "Sin cambios"
             out_sz, qvd_sz = res.get("output_size_bytes"), int(res.get("qvd_size_bytes", 0))
             rows, ver = res.get("no_of_records"), res.get("verification")
             change = "—"
@@ -4369,6 +4758,8 @@ class MainWindow(QMainWindow):
                 steps.append(("verify", "Verificación contra el QVD"))
             if not opts.get("skip_profile"):
                 steps.append(("profile", "Tipos y nulos"))
+            if opts.get("save_receipt") or opts.get("only_changed"):
+                steps.append(("receipt", "Constancia"))
         where = f" · archivo {idx + 1} de {total}" if total > 1 else ""
         self._batch_task = self.log.begin(title, f"{fname} {sub}".rstrip() + where, steps)
         self._batch_task.batch = self._batch_no
@@ -4399,6 +4790,9 @@ class MainWindow(QMainWindow):
                 # Se alternan por lotes: a cada paso se le cuenta solo su tiempo.
                 clean.secs = payload["clean_seconds"]
                 write.secs = max(0.0, time.perf_counter() - write.started - clean.secs)
+        elif stage == "receipt":
+            self._close_write_steps(task)
+            task.start_step("receipt")
         elif stage in ("verifying", "profiling"):
             key = "verify" if stage == "verifying" else "profile"
             self._close_write_steps(task)
@@ -4428,11 +4822,17 @@ class MainWindow(QMainWindow):
             )
         if res.get("excluded_columns"):
             task.note(f"Campos que no se exportan: {', '.join(res['excluded_columns'])}", "info")
+        if res.get("renamed_columns"):
+            task.note("Campos renombrados: " + ", ".join(f"{a} → {b}" for a, b in res["renamed_columns"].items()), "info")
         if status == "NO_ROWS":
             task.finish(registro.WARN, "Ninguna fila cumple el filtro: no se creó el archivo")
         elif status == "SKIPPED":
             task.steps = []
-            task.finish(registro.OK, "Omitido: la salida ya existía")
+            task.finish(
+                registro.OK,
+                "Sin cambios desde la última conversión" if res.get("skip_reason") == "unchanged"
+                else "Omitido: la salida ya existía",
+            )
         elif status == "CANCELLED":
             task.finish(registro.CANCELLED, "Cancelado. No se guardó una salida nueva")
         elif status in ("OK", "VERIFY_FAIL"):
@@ -4516,7 +4916,11 @@ class MainWindow(QMainWindow):
             state = "aviso"
             parts.append("Ninguna fila cumple el filtro: no se creó el archivo de salida.")
         elif status == "SKIPPED":
-            parts.append("La salida ya existía y no se modificó.")
+            parts.append(
+                "El QVD y las opciones no cambiaron desde la última conversión: la salida sigue vigente."
+                if res.get("skip_reason") == "unchanged"
+                else "La salida ya existía y no se modificó."
+            )
         skipped = res.get("clean_html_skipped") or []
         if skipped:
             state = state or "aviso"
@@ -4526,7 +4930,13 @@ class MainWindow(QMainWindow):
             )
         if res.get("dual_text_columns"):
             state = state or "aviso"
-            parts.append(cqvd.describe_dual_text(res["dual_text_columns"]))
+            parts.append(cqvd.describe_dual_text(res["dual_text_columns"]) + " Para conservarlo, usá «Cambiar campo…».")
+        if res.get("dual_only_text"):
+            state = state or "aviso"
+            parts.append(cqvd.describe_only_text(res["dual_only_text"]))
+        if res.get("receipt_error"):
+            state = state or "aviso"
+            parts.append("La salida se guardó, pero no se pudo escribir la constancia.")
         self.lbl_result_msg.setText("\n".join(parts))
         self.lbl_result_msg.setVisible(bool(parts))
         self._set_state(self.lbl_result_msg, "estado", state)
@@ -4913,6 +5323,11 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
 
     win.close()
     return 0
+
+
+def _has_warning(res: dict[str, Any]) -> bool:
+    """Se convirtió, pero hay algo para revisar."""
+    return any(res.get(k) for k in ("clean_html_skipped", "dual_text_columns", "dual_only_text", "receipt_error"))
 
 
 def _level(ver: dict[str, Any]) -> str:
