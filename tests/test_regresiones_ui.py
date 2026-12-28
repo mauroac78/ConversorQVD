@@ -24,6 +24,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PyQt5.QtCore import QSettings, Qt  # noqa: E402
+from PyQt5.QtGui import QFontDatabase  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 import analisis  # noqa: E402
@@ -33,6 +34,9 @@ import conversor_qvd_gui as gui  # noqa: E402
 os.environ["PYTHONIOENCODING"] = "utf-8"  # los programas que lanzan las pruebas escriben en UTF-8
 
 app = QApplication.instance() or QApplication(["test"])
+# Sin pantalla, Qt usa una letra de reemplazo mucho más ancha y las medidas no son las de la ventana real.
+for _letra in ("segoeui.ttf", "segoeuib.ttf", "seguisb.ttf"):
+    QFontDatabase.addApplicationFont(str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / _letra))
 mensajes: list[tuple[str, str]] = []
 
 
