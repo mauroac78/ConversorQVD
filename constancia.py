@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import escritores
+
 SUFFIX = ".constancia.json"
 _BLOCK = 8 * 1024 * 1024
 
@@ -70,7 +72,7 @@ def write(path: Path, data: dict[str, Any]) -> None:
     tmp = path.with_name(path.name + ".tmp")
     try:
         tmp.write_text(json.dumps({"constancia": 1, "generada": now, **data}, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        escritores.replace_file(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 

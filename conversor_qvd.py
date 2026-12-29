@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "0.9.0"
+__version__ = "1.0.0"
 
 import argparse
 import csv
@@ -2225,7 +2225,7 @@ def process_qvd_file(
             _emit("symbols", 0.03 + 0.10 * (i / n), f"Leyendo símbolos ({i + 1}/{n}): {name}")
 
         t_prep = time.perf_counter()
-        with QvdReader(qvd_path, [fh.name for fh in fields], header=header, on_field=_on_field) as reader:
+        with QvdReader(qvd_path, [fh.name for fh in fields], header=header, on_field=_on_field, check=_check_cancel) as reader:
             mm, cols = reader.mm, reader.columns
             try:
                 _check_cancel()
@@ -2561,7 +2561,7 @@ def process_qvd_file(
                 raise SelectionError("El QVD cambió mientras se convertía. Esperá a que termine de copiarse y volvé a convertirlo.")
 
         # Renombrado atómico: la salida definitiva aparece solo si todas las etapas terminaron.
-        os.replace(tmp_output_path, output_path)
+        escritores.replace_file(tmp_output_path, output_path)
         tmp_pending = False
         if write_receipt:
             receipt_path = constancia.path_for(out_base, final_stem)
@@ -2894,6 +2894,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--query",
+        default=None,
+        metavar="CONSULTA",
+        help=(
+            "Consulta SQL, o archivo .sql, sobre los QVD indicados: cada uno es una tabla con su nombre. Sin -o muestra las "
+            "primeras filas. Con -o guarda el resultado en un archivo .parquet, .csv, .zip, .csv.gz, .csv.zst o .duckdb."
+        ),
+    )
+    parser.add_argument(
         "--only-changed",
         action="store_true",
         help="Omitir los QVD que no cambiaron desde la última conversión con las mismas opciones. Usa la constancia.",
@@ -2935,6 +2944,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         repeated = [n for n in _RECIPE_OWNED if getattr(args, n) != parser.get_default(n)]
         if repeated:
             parser.error("con --recipe no se usa " + ", ".join("--" + n.replace("_", "-") for n in repeated) + ": ya lo indica la receta")
+    if args.query is not None:
+        used = ("output_dir", "csv_sep", "csv_quoting", "compression", "recursive", "query", "log", "inputs")
+        extra = [n for n, v in vars(args).items() if n not in used and v != parser.get_default(n)]
+        if extra:
+            parser.error("con --query no se usa " + ", ".join("--" + n.replace("_", "-") for n in extra))
+        if not args.inputs:
+            parser.error("con --query hay que indicar los archivos .qvd o su carpeta")
     if args.log is None:
         return _run_cli(args)
     try:
@@ -2957,6 +2973,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 def _run_cli(args: argparse.Namespace) -> int:
     """Resuelve las entradas, procesa el lote e informa el resultado."""
+    if args.query is not None:
+        import consultas
+
+        return consultas.run_cli(args)
     recipe = None
     recipe_missing: list[str] = []
     if args.recipe is not None:

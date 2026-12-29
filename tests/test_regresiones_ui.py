@@ -24,10 +24,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PyQt5.QtCore import QSettings, Qt  # noqa: E402
-from PyQt5.QtGui import QFontDatabase  # noqa: E402
+from PyQt5.QtGui import QFontDatabase, QTextCursor  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 import analisis  # noqa: E402
+import consultas  # noqa: E402
+import panel_consulta  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
 import conversor_qvd_gui as gui  # noqa: E402
 
@@ -38,6 +40,9 @@ app = QApplication.instance() or QApplication(["test"])
 for _letra in ("segoeui.ttf", "segoeuib.ttf", "seguisb.ttf"):
     QFontDatabase.addApplicationFont(str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / _letra))
 mensajes: list[tuple[str, str]] = []
+# Las ventanas de las pruebas se conservan hasta el final. Si no, Python puede destruir una anterior desde el hilo de una
+# conversión, y eso cierra el proceso. En la aplicación no pasa: hay una sola ventana y vive hasta salir.
+_ventanas: list = []
 
 
 def _fake(_parent, title, text, *_a, **_k):
@@ -144,6 +149,7 @@ respuesta_sep = ["continue"]
 def ventana(out: Path, *qvds: Path) -> "gui.MainWindow":
     mensajes.clear()
     w = gui.MainWindow()
+    _ventanas.append(w)
     preguntas_sep.clear()
     w._ask_delimiter_conflict = lambda texto, info, sug: (preguntas_sep.append((texto, info, sug)), respuesta_sep[0])[1]
     w._ask_existing_outputs = lambda _rutas: "replace"  # sin esto, el aviso espera un clic que nadie hace
@@ -163,6 +169,7 @@ def esperar(cond, seg: float = 90.0) -> None:
 
 def soltar(w) -> None:
     """Oculta la ventana con todas sus tareas detenidas: destruirla con un hilo activo cierra el proceso."""
+    _ventanas.append(w)
     w._closing = True  # nada nuevo arranca al procesar las señales pendientes
     w._delim_timer.stop()
     w._stop_quick_workers()
@@ -487,8 +494,8 @@ def test_recomendaciones(tmp: Path, chico: Path, grande: Path) -> None:
         w.tbl_results.item(r, 0).text(): tuple(w.tbl_results.item(r, c).data(gui.TAG_ROLE) for c in (3, 5))
         for r in range(w.tbl_results.rowCount())
     }
-    assert etiquetas["COD_PRODUCTO"] == ("123", "123") and etiquetas["VIGENTE"] == ("ABC", "S/N"), etiquetas
-    assert etiquetas["FECHA_ALTA"] == ("FECHA", "FECHA") and etiquetas["DESCRIPCION"] == ("ABC", "ABC"), etiquetas
+    assert etiquetas["COD_PRODUCTO"] == ("numero", "numero") and etiquetas["VIGENTE"] == ("texto", "logico"), etiquetas
+    assert etiquetas["FECHA_ALTA"] == ("fecha_hora", "fecha_hora") and etiquetas["DESCRIPCION"] == ("texto", "texto"), etiquetas
     assert w.kpi_size_sub.text().startswith("Reducción del ") and w.kpi_verify_sub.text() == "0 diferencias en 1.200 filas"
 
 
@@ -905,6 +912,80 @@ def test_actualizacion_ventana(tmp: Path, chico: Path, grande: Path) -> None:
         gui.shutil.rmtree(act.WORK_DIR, ignore_errors=True)
 
 
+def test_aviso_de_version_nueva(tmp: Path, chico: Path, grande: Path) -> None:
+    """Al abrir avisa en la cabecera, sin ventanas; sin red o desactivado no muestra nada."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    act = gui.actualizacion
+    destino, pedidos = [""], []
+
+    class Respuesta(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            pedidos.append(self.path)
+            self.send_response(302 if destino[0] else 200)
+            if destino[0]:
+                self.send_header("Location", destino[0])
+            self.end_headers()
+
+        def log_message(self, *_args) -> None:
+            pass
+
+    servidor = HTTPServer(("127.0.0.1", 0), Respuesta)
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    pagina, original, url = act.RELEASES_PAGE, act.latest_version, f"http://127.0.0.1:{servidor.server_port}"
+    saltear = act.urllib.request.proxy_bypass
+    act.urllib.request.proxy_bypass = lambda _host: True  # el servidor es local: no pasa por el proxy de la red
+    try:
+        act.RELEASES_PAGE = f"{url}/latest"
+        for ruta, esperado in (("/releases/tag/v9.1.0", "9.1.0"), ("/releases/tag/otra", ""), ("/login", ""), ("", "")):
+            destino[0] = f"{url}{ruta}" if ruta else ""
+            assert act.latest_version() == esperado, ruta
+        assert set(pedidos) == {"/latest"}, "no sigue la redirección"
+        servidor.shutdown()
+        servidor.server_close()
+        assert act.latest_version(timeout=1) == ""
+    finally:
+        act.RELEASES_PAGE = pagina
+        act.urllib.request.proxy_bypass = saltear
+
+    ajustes = QSettings(str(tmp / "prueba.ini"), QSettings.IniFormat)
+    w = ventana(tmp / "out")
+    w._settings = ajustes
+    antes, llamadas = len(mensajes), []
+
+    def revisar(version: str) -> None:
+        act.latest_version = lambda: (llamadas.append(1), version)[1]
+        w.start_update_check()
+        limite = time.time() + 0.6
+        while time.time() < limite:
+            app.processEvents()
+            time.sleep(0.01)
+
+    try:
+        for version in ("", gui.cqvd.__version__, "0.1.0"):
+            revisar(version)
+            assert w.update_notice.isHidden(), version
+        gui.HelpDialog(w).chk_auto_update.setChecked(False)
+        revisar("9.1.0")
+        assert w.update_notice.isHidden() and len(llamadas) == 3
+        assert not gui.HelpDialog(w).chk_auto_update.isChecked()
+        gui.HelpDialog(w).chk_auto_update.setChecked(True)
+        revisar("9.1.0")
+        aviso = w.update_notice
+        assert aviso.isVisible() and "v9.1.0" in aviso.text() and len(mensajes) == antes
+        assert aviso.width() >= aviso.sizeHint().width()
+        pedidos_ventana = []
+        w.check_for_updates = lambda owner=None: pedidos_ventana.append(owner)
+        aviso.click()
+        assert pedidos_ventana == [w]
+        w.resize(w.minimumSizeHint())
+        app.processEvents()
+        assert aviso.geometry().right() < w.lbl_header_badge.geometry().left()
+    finally:
+        act.latest_version = original
+
+
 def test_tarjetas_resumen(tmp: Path, chico: Path, grande: Path) -> None:
     """Las cinco tarjetas del resumen tienen su ícono verde y los textos centrados."""
     w = ventana(tmp, chico)
@@ -1146,6 +1227,9 @@ def test_vistas_del_panel(tmp: Path, chico: Path, grande: Path) -> None:
     esperar(lambda: w._detect_worker is None)
     campos = len(w.items[0].header.fields)
     assert w.tbl_stats.rowCount() == campos and not w.lbl_stats_msg.isVisible() and w.btn_export_stats.isEnabled()
+    tipos = {w.tbl_stats.verticalHeaderItem(r).text(): w.tbl_stats.item(r, 0) for r in range(campos)}
+    assert tipos["DESCRIPCION"].toolTip() == "Texto" and tipos["FECHA_ALTA"].toolTip() == "Fecha y hora"
+    assert all(c.text() == "" and not c.icon().isNull() for c in tipos.values())
     w.txt_field_filter.setText(w.tbl_stats.verticalHeaderItem(0).text())
     assert not w.tbl_stats.isRowHidden(0) and w.tbl_stats.isRowHidden(1)
     w.txt_field_filter.clear()
@@ -1154,6 +1238,18 @@ def test_vistas_del_panel(tmp: Path, chico: Path, grande: Path) -> None:
     w.view_buttons[2].click()
     esperar(lambda: w.tbl_preview.rowCount() == 100)
     assert w.tbl_preview.columnCount() == campos
+    # Tipos, numeración y orden; un refresco de la ventana no lo pierde y otro archivo empieza de cero.
+    cab, pre = w.tbl_preview.type_header, w.tbl_preview
+    assert pre.horizontalHeaderItem(0).toolTip().startswith("COD_PRODUCTO\nNúmero\n") and pre.verticalHeader().isVisibleTo(pre)
+    antes = [pre.item(r, 0).text() for r in range(100)]
+    cab.sectionClicked.emit(0)
+    assert [pre.item(r, 0).text() for r in range(100)] == sorted(antes, key=int, reverse=True)
+    w._refresh_extra_views()
+    assert cab.sorted_by == (0, True)
+    w.tbl_files.selectRow(0)
+    esperar(lambda: w._preview_worker is None)
+    assert cab.sorted_by is None
+    w.tbl_files.selectRow(1)
     texto = next(f.name for f in w.items[1].header.fields if not w.items[1].clean_blocker(f))
     w.items[1].clean_cols.add(texto)
     w._refresh_fields_table(w.items[1])
@@ -1965,6 +2061,30 @@ def test_renombrar_campos(tmp: Path, chico: Path, grande: Path) -> None:
     assert procesar(q, tmp / "bien", renames={"ID": "MES"}, export_cols=["ID"])["status"] == "OK"
 
 
+def test_salida_tomada_por_un_instante(tmp: Path, chico: Path, grande: Path) -> None:
+    """Otro programa que retiene un momento la salida no arruina la conversión; si no la suelta, se avisa."""
+    import threading
+
+    import escritores
+
+    nuevo, destino = tmp / "nuevo", tmp / "destino"
+    nuevo.write_text("nuevo")
+    destino.write_text("anterior")
+    f = destino.open()
+    threading.Timer(0.4, f.close).start()
+    escritores.replace_file(nuevo, destino)
+    assert destino.read_text() == "nuevo" and not nuevo.exists()
+    nuevo.write_text("otro")
+    if os.name == "nt":  # en otros sistemas un archivo abierto se puede reemplazar
+        with destino.open():
+            try:
+                escritores.replace_file(nuevo, destino, wait=0.3)
+                raise AssertionError("no avisó")
+            except PermissionError:
+                pass
+        assert destino.read_text() == "nuevo"
+
+
 def test_constancia_y_solo_cambios(tmp: Path, chico: Path, grande: Path) -> None:
     import hashlib
 
@@ -2260,6 +2380,431 @@ def test_copiar_seleccion(tmp: Path, chico: Path, grande: Path) -> None:
     assert w.items[1].renames is not it.renames, "cada archivo tiene su copia"
     assert not w.items[2].is_partial and "chico.qvd: ID" in mensajes[-1][1]
     assert "parcial" in w.tbl_files.item(1, 1).text()
+
+
+def tienda(tmp: Path) -> list[Path]:
+    """Cuatro QVD inventados que se relacionan: ventas de dos años, clientes y un archivo con el código como texto."""
+    n = 5000
+    def ventas(base: int) -> dict:
+        return {
+            "NRO": ("FIX", list(range(base, base + n))),
+            "CLIENTE": ("FIX", [None if i % 97 == 0 else i * 7 % 220 for i in range(n)]),
+            "IMPORTE": ("MONEY", [(i % 40 + 0.5, f"$ {i % 40},50") for i in range(n)]),
+            "FECHA": ("DATE", [(45_000 + i % 300, f"día {i % 300}") for i in range(n)]),
+            "NOTA": ("UNKNOWN", [f"nota «{i % 50}»; ok" for i in range(n)]),
+        }
+    otra = dict(reversed(list(ventas(9000).items())))
+    return [
+        crear_qvd(tmp / "VENTAS 2024.qvd", ventas(0)),
+        crear_qvd(tmp / "VENTAS_2025.qvd", otra),
+        crear_qvd(tmp / "CLIENTES.qvd", {
+            "CLIENTE": ("FIX", list(range(200))),
+            "NOMBRE": ("UNKNOWN", [f"Persona {i}" for i in range(200)]),
+            "nombre": ("UNKNOWN", [f"alias {i % 9}" for i in range(200)]),
+            "ORDER": ("FIX", [i % 3 + 1 for i in range(200)]),
+        }),
+        crear_qvd(tmp / "3-zonas.qvd", {
+            "CLIENTE": ("UNKNOWN", [f"{i}" if i % 2 else f"X{i}" for i in range(100)]),
+            "ZONA": ("UNKNOWN", ["norte" if i % 3 else "sur" for i in range(100)]),
+        }),
+    ]
+
+
+CONSULTAS = (
+    "SELECT count(*) FROM VENTAS_2024",
+    "SELECT CLIENTE, sum(IMPORTE_NUMERO) t, count(*) FROM VENTAS_2024 GROUP BY ALL",
+    "SELECT * FROM VENTAS_2024 WHERE NRO < 50",
+    "SELECT c.NOMBRE, count(*) FROM VENTAS_2024 v JOIN CLIENTES c USING (CLIENTE) GROUP BY 1",
+    "SELECT v.*, c.\"ORDER\" FROM VENTAS_2024 v LEFT JOIN CLIENTES c ON v.CLIENTE = c.CLIENTE WHERE v.NRO % 9 = 0",
+    "SELECT count(*) FROM VENTAS_2024 a JOIN VENTAS_2024 b USING (CLIENTE)",
+    "WITH x AS (SELECT * FROM VENTAS_2024) SELECT (SELECT count(*) FROM x), (SELECT max(NRO) FROM x)",
+    "WITH x AS (SELECT CLIENTE FROM VENTAS_2024) SELECT * FROM x WHERE CLIENTE = 7",
+    "SELECT * FROM VENTAS_2024 UNION ALL BY NAME SELECT * FROM VENTAS_2025",
+    "SELECT CLIENTE FROM CLIENTES EXCEPT SELECT CLIENTE FROM VENTAS_2025",
+    "SELECT * FROM CLIENTES NATURAL JOIN (SELECT DISTINCT CLIENTE FROM VENTAS_2025)",
+    "SELECT v FROM CLIENTES v WHERE v.CLIENTE < 3",
+    "SELECT * EXCLUDE (NOTA) FROM VENTAS_2025 WHERE NOTA LIKE '%«7»%'",
+    "SELECT COLUMNS('N.*') FROM VENTAS_2025 WHERE CLIENTE IS NULL",
+    "SELECT t.b FROM CLIENTES AS t(a, b) WHERE t.a < 5",
+    "FROM CLIENTES WHERE CLIENTE IN (SELECT CLIENTE FROM VENTAS_2024 WHERE IMPORTE = '$ 3,50')",
+    "SELECT c.CLIENTE, (SELECT max(FECHA) FROM VENTAS_2025 v WHERE v.CLIENTE = c.CLIENTE) FROM CLIENTES c",
+    "SELECT CLIENTE, NRO, row_number() OVER (PARTITION BY CLIENTE ORDER BY NRO DESC) r FROM VENTAS_2024 QUALIFY r = 1",
+    "SELECT nombre_2, lower(nombre) FROM clientes WHERE nombre_2 = 'alias 3'",
+    "SELECT ZONA, count(*) FROM T_3_zonas z JOIN CLIENTES c ON z.CLIENTE = CAST(c.CLIENTE AS VARCHAR) GROUP BY ALL",
+    "SELECT * FROM (PIVOT (SELECT c.CLIENTE % 3 m, ZONA FROM CLIENTES c JOIN T_3_zonas ON true) ON ZONA IN ('norte','sur') USING count(*))",
+    "DESCRIBE CLIENTES",
+    "SELECT #2 FROM CLIENTES",
+    "VALUES (1), (2)",
+)
+
+
+def test_consultas_contra_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
+    """Leer solo los campos necesarios, y por lotes, da lo mismo que consultar una copia completa de los datos."""
+    import duckdb
+    import pyarrow as pa
+
+    tablas = consultas.make_tables(tienda(tmp))
+    assert [t.name for t in tablas] == ["VENTAS_2024", "VENTAS_2025", "CLIENTES", "T_3_zonas"]
+    assert [c.name for c in tablas[2].columns] == ["CLIENTE", "NOMBRE", "nombre_2", "ORDER"]
+    assert [c.name for c in tablas[0].columns][2:4] == ["IMPORTE", "IMPORTE_NUMERO"]
+    con = duckdb.connect()
+    for t in tablas:
+        origen = consultas._Source(t, {c.name for c in t.columns}, lambda: None, lambda _t: None)
+        completa = pa.Table.from_batches(list(origen.batches()), schema=origen.schema)
+        assert completa.num_rows == t.rows
+        con.execute(f'CREATE TABLE "{t.name}" AS SELECT * FROM completa')
+        del completa
+        origen.close()
+    orden = lambda filas: sorted(map(repr, filas))
+    for sql in CONSULTAS:
+        esperado = [tuple(map(consultas._plain, f)) for f in con.execute(sql).fetchall()]
+        v = consultas.preview(tablas, sql + " ; -- fin", limit=10**6)
+        assert orden(v.rows) == orden(esperado) and not v.more, (sql, v.rows[:3], esperado[:3])
+    con.close()
+    # Qué se lee de cada archivo.
+    with consultas._sandbox() as c:
+        def usa(sql: str) -> dict:
+            return consultas.plan(c, tablas, sql)
+        assert usa("SELECT count(*) FROM VENTAS_2024") == {"VENTAS_2024": set()}
+        assert usa("SELECT v.NRO FROM ventas_2024 v JOIN CLIENTES USING (CLIENTE)") == {
+            "VENTAS_2024": {"NRO", "CLIENTE"}, "CLIENTES": {"CLIENTE"}}
+        assert usa("WITH x AS (SELECT NRO FROM VENTAS_2024) SELECT * FROM x") == {"VENTAS_2024": {"NRO"}}
+    # Los archivos quedan libres.
+    for t in tablas:
+        t.path.rename(t.path.with_suffix(".movido"))
+
+
+def test_consultas_sin_acceso_y_errores(tmp: Path, chico: Path, grande: Path) -> None:
+    """Una consulta no lee ni escribe nada fuera de los QVD, y cada error se explica."""
+    tablas = consultas.make_tables(tienda(tmp))
+    ajeno = tmp / "ajeno.csv"
+    ajeno.write_text("a\n1", encoding="utf-8")
+    nuevo = tmp / "nuevo.csv"
+    casos = {
+        f"SELECT * FROM '{ajeno.as_posix()}'": "solo puede usar los archivos de la lista",
+        f"SELECT * FROM read_csv('{ajeno.as_posix()}')": "solo puede usar los archivos de la lista",
+        f"SELECT * FROM read_text('{ajeno.as_posix()}')": "solo puede usar los archivos de la lista",
+        f"SELECT * FROM glob('{tmp.as_posix()}/*')": "solo puede usar los archivos de la lista",
+        f"SELECT * FROM read_csv('https://example.com/a.csv')": "",
+        f"COPY (SELECT 1) TO '{nuevo.as_posix()}'": "Solo se admiten consultas de lectura",
+        f"ATTACH '{nuevo.as_posix()}'": "Solo se admiten",
+        "SET enable_external_access=true": "Solo se admiten",
+        "INSTALL httpfs": "Solo se admiten",
+        "DROP TABLE CLIENTES": "Solo se admiten",
+        "SELECT 1; SELECT 2": "una sola consulta",
+        "  -- nada": "Escribí una consulta",
+        "SELEC 1": "error de escritura cerca de «SELEC»",
+        "SELECT * FROM tablas": "No hay ninguna tabla «tablas». Las tablas son: VENTAS_2024",
+        "SELECT NOMBR FROM CLIENTES": "No existe el campo «NOMBR»",
+        "SELECT CLIENTE FROM VENTAS_2024 a JOIN CLIENTES b ON a.CLIENTE = b.CLIENTE": "está en más de una tabla",
+        "SELECT CLIENTE, count(*) FROM CLIENTES": "GROUP BY ALL",
+        "SELECT CAST(NOMBRE AS INTEGER) FROM CLIENTES": "TRY_CAST",
+    }
+    for sql, mensaje in casos.items():
+        try:
+            consultas.preview(tablas, sql)
+        except consultas.QueryError as exc:
+            assert mensaje in str(exc), (sql, str(exc))
+        else:
+            raise AssertionError(f"Se permitió: {sql}")
+    assert not nuevo.exists()
+    aviso = consultas.preview(tablas, "SELECT count(*) FROM T_3_zonas z JOIN CLIENTES c ON z.CLIENTE = c.CLIENTE::VARCHAR")
+    assert len(aviso.notices) == 1 and "«CLIENTE» no tiene el mismo tipo" in aviso.notices[0], aviso.notices
+    corta = consultas.preview(tablas, "SELECT NRO FROM VENTAS_2024 ORDER BY NRO DESC", limit=10)
+    assert corta.more and [f[0] for f in corta.rows] == list(range(4999, 4989, -1))
+    # Cancelar durante la lectura y durante el cálculo; después los archivos quedan libres.
+    import threading
+
+    ev = threading.Event()
+    for sql, avisar in (("SELECT max(NRO) FROM VENTAS_2024", lambda _t: ev.set()),
+                        ("SELECT count(*) FROM range(10000000000) a", lambda t: "Resolviendo" in t and threading.Timer(0.4, ev.set).start())):
+        ev.clear()
+        t0 = time.time()
+        try:
+            consultas.preview(tablas, sql, cancel=ev, progress=avisar)
+        except cqvd.ConversionCancelledError:
+            assert time.time() - t0 < 10
+        else:
+            raise AssertionError("no se canceló")
+    for t in tablas:
+        t.path.rename(t.path.with_suffix(".movido"))
+
+
+def test_consultas_exportar(tmp: Path, chico: Path, grande: Path) -> None:
+    """El resultado completo sale igual en Parquet, CSV y DuckDB, y una falla no toca el archivo anterior."""
+    import duckdb
+    import pyarrow.parquet as pq
+
+    tablas = consultas.make_tables(tienda(tmp))
+    sql = "SELECT v.NRO, v.NRO, c.NOMBRE, v.NOTA, sum(v.NRO) OVER () AS TOTAL FROM VENTAS_2024 v JOIN CLIENTES c USING (CLIENTE)"
+    filas = consultas.preview(tablas, sql, limit=10**6).rows
+    out = tmp / "salida"
+    res = consultas.export(tablas, sql, out / "cruce.parquet")
+    t = pq.read_table(res.path)
+    assert res.rows == len(filas) == t.num_rows > 4000 and t.column_names == ["NRO", "NRO_2", "NOMBRE", "NOTA", "TOTAL"]
+    assert str(t.schema.field("TOTAL").type) == "int64"
+    igual = lambda otras: sorted(map(tuple, otras)) == sorted(filas)
+    assert igual(zip(*(c.to_pylist() for c in t.columns)))
+    con = duckdb.connect()
+    for nombre in ("a.csv", "b.csv.gz", "c.csv.zst", "d.zip"):
+        res = consultas.export(tablas, sql, out / nombre, csv_sep="|")
+        ruta = res.path
+        if nombre == "d.zip":
+            import zipfile
+
+            zipfile.ZipFile(ruta).extractall(out / "zip")
+            ruta = out / "zip" / "d.csv"
+        assert igual(con.execute(f"SELECT * FROM read_csv('{ruta.as_posix()}', delim='|', header=true)").fetchall()), nombre
+    res = consultas.export(tablas, sql, out / "e.duckdb")
+    base = consultas.export_database(tablas, out / "todo.duckdb")
+    assert base.rows == sum(t.rows for t in tablas)
+    con.execute(f"ATTACH '{(out / 'e.duckdb').as_posix()}' AS e (READ_ONLY); ATTACH '{(out / 'todo.duckdb').as_posix()}' AS t (READ_ONLY)")
+    assert igual(con.execute("SELECT * FROM e.RESULTADO").fetchall())
+    assert con.execute("SELECT sum(IMPORTE_NUMERO), count(DISTINCT NRO) FROM t.VENTAS_2025").fetchone() == (
+        sum(i % 40 + 0.5 for i in range(5000)), 5000)
+    con.close()
+    antes = (out / "cruce.parquet").read_bytes()
+    for mala, destino in (("SELECT CAST(NOTA AS INTEGER) FROM VENTAS_2024", "cruce.parquet"), ("SELECT [1, 2] a", "a.csv"),
+                          ("SELECT 1", "x.txt"), ("SELECT 1", "../CLIENTES.qvd")):
+        try:
+            consultas.export(tablas, mala, out / destino)
+        except consultas.QueryError:
+            pass
+        else:
+            raise AssertionError(mala)
+    assert (out / "cruce.parquet").read_bytes() == antes
+    assert not [p for p in out.iterdir() if ".parcial" in p.name or p.name.startswith("cqvd_sql_")]
+    vacio = consultas.export(tablas, "SELECT NRO, NOTA FROM VENTAS_2024 WHERE NRO < 0", out / "vacio.parquet")
+    assert vacio.rows == 0 and pq.read_schema(vacio.path).names == ["NRO", "NOTA"]
+
+
+def test_consultas_ejemplos_y_cruces(tmp: Path, chico: Path, grande: Path) -> None:
+    tablas = consultas.make_tables(tienda(tmp))
+    por = {t.name: t for t in tablas}
+    cruces = consultas.suggest_joins(tablas)
+    primero = cruces[0]
+    assert primero.field == "NRO" or primero.unique_b, primero
+    vc = next(j for j in cruces if (j.a, j.b) == ("VENTAS_2024", "CLIENTES"))
+    assert vc.field == "CLIENTE" and not vc.unique_a and vc.unique_b and "no repetirse en CLIENTES" in vc.describe()
+    assert not any("_NUMERO" in j.field for j in cruces)
+    assert [[t.name for t in g] for g in consultas.same_structure(tablas)] == [["VENTAS_2024", "VENTAS_2025"]]
+    union = consultas.preview(tablas, consultas.sql_union(consultas.same_structure(tablas)[0]), limit=10**6)
+    assert len(union.rows) == 10_000 and union.names[0] == "ORIGEN" and {f[0] for f in union.rows} == {"VENTAS_2024", "VENTAS_2025"}
+    nro = union.names.index("NRO")
+    assert sorted(f[nro] for f in union.rows) == [*range(5000), *range(9000, 14000)]
+    assert len(consultas.preview(tablas, consultas.sql_first_rows(por["CLIENTES"])).rows) == 100
+    assert consultas.preview(tablas, consultas.sql_count_by(por["CLIENTES"], "ORDER")).rows[0][1] == 67
+    assert not consultas.preview(tablas, consultas.sql_duplicates(por["VENTAS_2024"], "NRO")).rows
+    assert len(consultas.preview(tablas, consultas.sql_duplicates(por["VENTAS_2024"], "CLIENTE")).rows) == 220
+    j = consultas.preview(tablas, consultas.sql_join(vc), limit=10**6)
+    assert j.names.count("CLIENTE") == 1 and len(j.rows) == sum(
+        1 for i in range(5000) if i % 97 and i * 7 % 220 < 200)
+
+
+def test_consultas_tipos_y_claves(tmp: Path, chico: Path, grande: Path) -> None:
+    """El tipo que se deduce del comienzo del campo es el de la lectura completa; las claves son las esperables."""
+    texto_largo = [f"{i} " + "x" * 90 for i in range(60)]
+    raros = crear_qvd(tmp / "RAROS.qvd", {
+        "ID": ("FIX", list(range(60))),
+        "LARGO": ("UNKNOWN", texto_largo),
+        "ALTA": ("TIMESTAMP", [45_000 + i / 7 for i in range(60)]),
+        "DIA": ("DATE", [45_000.0 + i for i in range(60)]),
+        "DIA_CON_HORA": ("DATE", [45_000.5 + i for i in range(60)]),
+        "DECIMAL": ("REAL", [i % 7 + 0.25 for i in range(60)]),
+        "PRECIO": ("MONEY", [i * 1.5 for i in range(60)]),
+        "VACIO": ("FIX", [None] * 60),
+        "VACIO_TEXTO": ("UNKNOWN", [None] * 60),
+        "CASI": ("UNKNOWN", [None, *(f"c{i}" for i in range(59))]),
+    })
+    tablas = consultas.make_tables([*tienda(tmp), raros, chico])
+    clase = panel_consulta.type_kind
+    for t in tablas:
+        real = consultas.preview(tablas, f"SELECT * FROM {consultas.ident(t.name)}", limit=1)
+        assert [(c.name, clase(c.type)) for c in t.columns] == list(zip(real.names, map(clase, real.types))), t.name
+    claves = consultas.guess_keys(tablas)
+    por_tabla = lambda n: {c: k.kind for (t, c), k in claves.items() if t == n}  # noqa: E731
+    assert por_tabla("RAROS") == {"ID": "PK"}, "ni textos largos, ni fechas, ni decimales, ni campos con vacíos"
+    assert por_tabla("CLIENTES") == {"CLIENTE": "PK", "NOMBRE": "PK"}
+    assert por_tabla("VENTAS_2024") == {"NRO": "PK", "CLIENTE": "FK"}
+    assert "de CLIENTES." in claves["VENTAS_2024", "CLIENTE"].detail and "no van a coincidir" in claves["VENTAS_2024", "CLIENTE"].detail
+    assert por_tabla("T_3_zonas") == {"CLIENTE": "PK"}
+
+
+def esperar_consulta(w) -> None:
+    esperar(lambda: w._detect_worker is None)
+
+
+def test_vista_consultar(tmp: Path, chico: Path, grande: Path) -> None:
+    """La pestaña arma, ejecuta, exporta, cancela y explica los errores, sin mezclar resultados."""
+    import pyarrow.parquet as pq
+
+    w = ventana(tmp / "out", *tienda(tmp))
+    p = w.query_panel
+    assert not p.tables
+    w.tabs.setCurrentWidget(p)
+    assert [t.name for t in p.tables] == ["VENTAS_2024", "VENTAS_2025", "CLIENTES", "T_3_zonas"]
+    campos = {(a := p.tree.topLevelItem(0).child(i)).text(0): a for i in range(p.tree.topLevelItem(0).childCount())}
+    assert (campos["NRO"].text(1), campos["CLIENTE"].text(1), campos["NOTA"].text(1)) == ("PK", "FK", "")
+    assert all(not a.icon(0).isNull() for a in campos.values()) and "FK) de CLIENTES" in campos["CLIENTE"].toolTip(1)
+    assert "PK y FK" in p.lbl_tables.text()
+    assert w.btn_convert.isHidden() and w.btn_cancel.isHidden() and not p.btn_run.isEnabled()
+    assert p.folder() == str(tmp / "out")
+    # Ejemplos: cruce sugerido y unión; Ctrl+Z recupera lo escrito.
+    p.set_sql("SELECT 1")
+    next(a for a in p.menu_join.actions() if a.text().startswith("VENTAS_2024 y CLIENTES")).trigger()
+    assert "JOIN CLIENTES b ON a.CLIENTE = b.CLIENTE" in p.editor.toPlainText()
+    p.editor.undo()
+    assert p.editor.toPlainText() == "SELECT 1"
+    p.menu_union.actions()[0].trigger()
+    assert p.editor.toPlainText().count("UNION ALL BY NAME") == 1
+    p.editor.clear()
+    clientes = p.tree.topLevelItem(2)
+    p._insert_name(clientes.child(3))
+    assert p.editor.toPlainText() == '"ORDER"'
+    # Ejecutar con Ctrl+Enter.
+    p.set_sql("SELECT CLIENTE, sum(IMPORTE_NUMERO) AS TOTAL FROM VENTAS_2024 WHERE CLIENTE < 3 GROUP BY ALL ORDER BY CLIENTE")
+    assert w._estimated is None  # todavía sin calcular: se tiene que retomar después de la consulta
+    w._run_main_action()
+    assert w._is_busy() and not p.btn_run.isEnabled() and w.btn_cancel.isVisibleTo(w)
+    esperar_consulta(w)
+    assert p.results.rowCount() == 3 and p.results.item(2, 0).text() == "2", p.lbl_status.text()
+    assert [w.tabs.tabText(i) for i in range(3)] == ["1. Archivos y Campos", "2. Consultar", "3. Resultado de la conversión"]
+    # Número de registro e ícono del tipo en cada encabezado.
+    assert p.results.verticalHeader().isVisibleTo(p.results)
+    assert p.results.model().headerData(2, gui.Qt.Vertical) == 3
+    assert not p.results.horizontalHeaderItem(1).icon().isNull()
+    assert p.results.horizontalHeaderItem(1).toolTip().startswith("TOTAL\nNúmero\n")
+    assert p.lbl_status.text().startswith("3 filas") and w.progress_bar.maximum() == 1000
+    # Ordenar: solo cambia lo que se ve, con los vacíos al final.
+    p.set_sql("SELECT * FROM (VALUES (1, 'nube', 10), (2, 'Árbol', NULL), (3, 'ñandú', 9), (4, 'azul', 100), (5, NULL, 9)) t(ID, TX, N)")
+    p.btn_run.click()
+    esperar_consulta(w)
+    ids = lambda: [p.results.item(r, 0).text() for r in range(p.results.rowCount())]  # noqa: E731
+    clic = lambda c: p.results.type_header.sectionClicked.emit(c)  # noqa: E731
+    vistos = []
+    for c in (2, 2, 2, 1, 1, 0):
+        clic(c)
+        vistos.append("".join(ids()))
+        assert not p.results.selectedItems()
+    assert vistos == ["41352", "35142", "12345", "31425", "24135", "54321"], vistos
+    assert p.results.type_header.sorted_by == (0, True) and p.results.item(4, 1).text() == "nube"
+    # Arrastrar varios campos: separados por comas y sin pegarse a lo ya escrito.
+    from PyQt5.QtCore import QPoint
+    from PyQt5.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
+    arbol, ventas = p.tree, p.tree.topLevelItem(0)
+    p.editor.setPlainText("SELECT ")
+    datos = arbol.mimeData([ventas.child(1), ventas.child(0)])
+    assert datos.text() == "NRO, CLIENTE"
+    punto = QPoint(p.editor.viewport().width() - 5, 12)
+    for evento in (QDragEnterEvent, QDragMoveEvent, QDropEvent):  # la secuencia que manda Windows
+        e = evento(punto, gui.Qt.CopyAction, datos, gui.Qt.LeftButton, gui.Qt.NoModifier)
+        app.sendEvent(p.editor.viewport(), e)
+        assert e.isAccepted(), evento.__name__
+    assert p.editor.toPlainText() == "SELECT NRO, CLIENTE", p.editor.toPlainText()
+    p.editor.moveCursor(QTextCursor.End)
+    p.editor.insertFromMimeData(arbol.mimeData([ventas.child(5)]))
+    assert p.editor.toPlainText() == "SELECT NRO, CLIENTE, NOTA"
+    p.editor.setPlainText("SELECTFROM VENTAS_2024")
+    cursor = p.editor.textCursor()
+    cursor.setPosition(6)
+    p.editor.setTextCursor(cursor)
+    p._insert_name(ventas.child(0))
+    assert p.editor.toPlainText() == "SELECT NRO FROM VENTAS_2024", p.editor.toPlainText()
+    assert arbol.sql_text([ventas, ventas.child(1), clientes, clientes.child(3)]) == 'VENTAS_2024.CLIENTE, CLIENTES."ORDER"'
+    assert arbol.sql_text([clientes, ventas]) == "VENTAS_2024, CLIENTES"
+    assert ventas.childCount() == 6
+    p.set_sql("SELECT 'a' AS T, 1.5 AS N, 2::HUGEINT AS H, DATE '2024-01-02' AS F, TIMESTAMP '2024-01-02 03:04:05' AS FH, "
+              "TIME '03:04:05' AS HO, true AS L, INTERVAL 1 DAY AS I, [1, 2] AS LI, NULL AS NU")
+    p.btn_run.click()
+    esperar_consulta(w)
+    tipos = [p.results.horizontalHeaderItem(c).toolTip().split("\n")[1] for c in range(p.results.columnCount())]
+    assert tipos[:9] == ["Texto", "Número", "Número", "Fecha", "Fecha y hora", "Hora", "Verdadero o falso", "Otro tipo", "Otro tipo"], tipos
+    p.set_sql("SELECT NRO FROM VENTAS_2024 ORDER BY NRO DESC")
+    p.btn_run.click()
+    esperar_consulta(w)
+    assert p.results.rowCount() == 1000 and "Primeras 1.000 filas" in p.lbl_status.text()
+    # Exportar guarda todas.
+    destino = tmp / "out" / "todas.parquet"
+    p.export_requested.emit(p.editor.toPlainText(), destino)
+    esperar_consulta(w)
+    assert pq.read_metadata(destino).num_rows == 5000 and p.btn_open.isVisibleTo(w), p.lbl_status.text()
+    assert p.results.rowCount() == 1000
+    p.database_requested.emit(tmp / "out" / "todo.duckdb")
+    esperar_consulta(w)
+    assert "10.300 filas" in p.lbl_status.text(), p.lbl_status.text()
+    esperar(lambda: w._estimated is not None, 20)
+    # Un error no deja a la vista el resultado anterior, y el registro para compartir no muestra la consulta.
+    p.set_sql("SELECT NOMBR FROM CLIENTES WHERE NOMBRE = 'Persona Secreta'")
+    p.btn_run.click()
+    esperar_consulta(w)
+    assert "¿Quisiste escribir NOMBRE" in p.lbl_status.text() and p.results.rowCount() == 0, p.lbl_status.text()
+    assert p.lbl_status.property("estado") == "error" and not w._is_busy()
+    assert "Persona Secreta" in w.log.to_text() and "Persona Secreta" not in w.log.to_text(hide=True)
+    # Cancelar.
+    p.set_sql("SELECT count(*) FROM range(100000000000)")
+    p.btn_run.click()
+    for _ in range(20):
+        app.processEvents()
+        time.sleep(0.02)
+    w.btn_cancel.click()
+    esperar_consulta(w)
+    assert p.lbl_status.text() == "Consulta cancelada.", p.lbl_status.text()
+    # Volver a la primera pestaña muestra sus acciones; al quitar un archivo cambian las tablas.
+    w.tabs.setCurrentWidget(w.tab_setup)
+    assert w.btn_convert.isVisibleTo(w)
+    w.tbl_files.selectRow(0)
+    w._remove_selected_file()
+    w.tabs.setCurrentWidget(p)
+    assert [t.name for t in p.tables] == ["VENTAS_2025", "CLIENTES", "T_3_zonas"]
+    w._clear_all_files()
+    w.tabs.setCurrentWidget(w.tab_setup)
+    w.tabs.setCurrentWidget(p)
+    assert not p.tables and not p.btn_run.isEnabled()
+
+
+def test_cli_consulta(tmp: Path, chico: Path, grande: Path) -> None:
+    import subprocess
+
+    tienda(tmp)
+    (tmp / "q.sql").write_text("SELECT CLIENTE, count(*) AS N FROM VENTAS_2024 GROUP BY ALL", encoding="utf-8")
+    raiz = Path(__file__).resolve().parents[1]
+
+    def cli(*args) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-B", str(raiz / "conversor_qvd.py"), *map(str, args)], capture_output=True, encoding="utf-8")
+
+    r = cli(tmp, "--query", "SELECT NOMBRE FROM CLIENTES WHERE CLIENTE = 7")
+    assert r.returncode == 0 and "Persona 7" in r.stdout and "1 fila." in r.stdout, r.stdout + r.stderr
+    r = cli(tmp, "--query", tmp / "q.sql", "-o", tmp / "sal" / "por_cliente.csv", "--log", tmp / "q.log")
+    assert r.returncode == 0 and len((tmp / "sal" / "por_cliente.csv").read_text("utf-8-sig").splitlines()) == 222, r.stderr
+    assert "Código de salida: 0" in (tmp / "q.log").read_text("utf-8")
+    assert cli(tmp, "--query", "SELECT X FROM CLIENTES").returncode == 1
+    assert cli(tmp, "--query", tmp / "no_existe.sql").returncode == 2
+    assert cli(tmp, "--query", "SELECT 1", "-o", tmp / "carpeta").returncode == 2
+    r = cli(tmp, "--query", "SELECT 1", "--rename", "A=B")
+    assert r.returncode == 2 and "--rename" in r.stderr
+    # Convertir como siempre no cambió.
+    assert cli(tmp / "CLIENTES.qvd", "-o", tmp / "sal").returncode == 0 and (tmp / "sal" / "CLIENTES.parquet").exists()
+
+
+def test_consultas_restos_de_un_corte(tmp: Path, chico: Path, grande: Path) -> None:
+    """Si el programa se corta en medio de una consulta, la próxima borra lo que quedó, pero no lo que otra usa."""
+    import subprocess
+
+    raiz = Path(__file__).resolve().parents[1]
+    codigo = (f"import sys, os, pathlib; sys.path.insert(0, {str(raiz)!r}); import consultas\n"
+              f"cm = consultas._sandbox(pathlib.Path({str(tmp)!r})); cm.__enter__()\n"
+              "carpeta = next(pathlib.Path(sys.argv[1]).glob('cqvd_sql_*')); (carpeta / 'datos.tmp').write_text('x')\n"
+              "os._exit(0)")
+    subprocess.run([sys.executable, "-B", "-c", codigo, str(tmp)], check=True)
+    ajena = tmp / "cqvd_sql_ajena"  # sin la marca no se puede saber de quién es
+    ajena.mkdir()
+    assert len(list(tmp.glob("cqvd_sql_*"))) == 2
+    with consultas._sandbox(tmp):
+        assert len(list(tmp.glob("cqvd_sql_*"))) == 2  # la ajena y la propia
+        with consultas._sandbox(tmp):
+            assert len(list(tmp.glob("cqvd_sql_*"))) == 3
+    assert list(tmp.glob("cqvd_sql_*")) == [ajena]
 
 
 def main() -> int:

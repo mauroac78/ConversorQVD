@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import datetime
 import gc
+import math
 import mmap
 import struct
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Optional
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, Optional
 
 import numpy as np
 import pyarrow as pa
@@ -348,7 +349,7 @@ def _try_mixed_numeric(
 
 
 def _try_str_or_dual(
-    mm: mmap.mmap, sym_start: int, sym_len: int, nsym: int
+    mm: mmap.mmap, sym_start: int, sym_len: int, nsym: int, check: Optional[Callable[[], None]] = None
 ) -> Optional[
     tuple[np.ndarray, Optional[np.ndarray], dict[int, int], memoryview, pa.Buffer, pa.LargeBinaryArray]
 ]:
@@ -368,6 +369,8 @@ def _try_str_or_dual(
     pos = 0
     block_size = 64 * 1024 * 1024
     while pos < sym_len:
+        if check is not None:
+            check()
         end = min(pos + block_size, sym_len)
         blk = np.frombuffer(mm, dtype=np.uint8, count=end - pos, offset=sym_start + pos)
         hits = np.flatnonzero(blk == 0)
@@ -587,8 +590,12 @@ def _parse_mixed_symbols(
     return items, tag_counts
 
 
-def prepare_symbol_column(mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader) -> PreparedColumn:
+def prepare_symbol_column(
+    mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader, check: Optional[Callable[[], None]] = None
+) -> PreparedColumn:
     """Inspecciona los símbolos binarios reales de un campo y elige la estrategia óptima.
+
+    `check` se llama cada tanto al recorrer textos muy grandes: puede cancelar lanzando una excepción.
 
     Orden de resolución:
     1. Sin símbolos (`nsym == 0`) -> columna vacía tipada según NumberFormat.
@@ -689,7 +696,7 @@ def prepare_symbol_column(mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader) 
 
     # Fast path 3: string uniforme o mezcla string/dual {4, 5, 6} (zero-copy)
     if nf not in ("DATE", "TIMESTAMP"):
-        str_res = _try_str_or_dual(mm, sym_start, sym_len, nsym)
+        str_res = _try_str_or_dual(mm, sym_start, sym_len, nsym, check)
         if str_res is not None:
             offsets, str_tags, tag_counts, mv, pa_buf, str_arr = str_res
             tags_set = set(tag_counts.keys())
@@ -873,26 +880,52 @@ def dual_number_column(mm: mmap.mmap, header: QvdHeader, col: PreparedColumn) ->
     )
 
 
+def _sample_symbols(fp: BinaryIO, header: QvdHeader, fh: QvdFieldHeader, size: int) -> Iterator[tuple[int, Optional[float]]]:
+    """Marca y número (None si es texto) de los símbolos que entran completos en los primeros `size` bytes del campo."""
+    fp.seek(header.symbol_base_offset + fh.offset)
+    raw, pos = fp.read(min(fh.length, size)), 0
+    while pos < len(raw):
+        tag = raw[pos]
+        fmt = {1: "<i", 5: "<i", 2: "<d", 6: "<d"}.get(tag)
+        end = pos + 1 + (struct.calcsize(fmt) if fmt else 0)
+        if end > len(raw) or (fmt is None and tag != 4):
+            return
+        yield tag, float(struct.unpack_from(fmt, raw, pos + 1)[0]) if fmt else None
+        if tag in (4, 5, 6):
+            end = raw.find(b"\0", end) + 1
+            if end == 0:
+                return
+        pos = end
+
+
 def find_dual_fields(header: QvdHeader, sample_bytes: int = 65_536) -> set[str]:
     """Campos que guardan número y texto y se exportan como texto. Mira solo el comienzo de cada campo."""
-    found: set[str] = set()
+    with header.path.open("rb") as fp:
+        return {
+            fh.name for fh in header.fields
+            if fh.number_format_type not in ("DATE", "TIMESTAMP") and fh.no_of_symbols > 0
+            and any(tag in (5, 6) for tag, _ in _sample_symbols(fp, header, fh, sample_bytes))
+        }
+
+
+def guess_types(header: QvdHeader, sample_bytes: int = 4_096) -> dict[str, str]:
+    """Tipo probable de cada campo, con los nombres de Arrow: int64 (sin decimales), double, string, date32 o timestamp.
+
+    Mira solo el comienzo de cada campo, con las mismas reglas que `prepare_symbol_column`, que lee todos los símbolos.
+    """
+    found = {}
     with header.path.open("rb") as fp:
         for fh in header.fields:
-            if fh.number_format_type in ("DATE", "TIMESTAMP") or fh.no_of_symbols == 0:
-                continue
-            fp.seek(header.symbol_base_offset + fh.offset)
-            raw, pos = fp.read(min(fh.length, sample_bytes)), 0
-            while pos < len(raw):
-                if raw[pos] in (5, 6):
-                    found.add(fh.name)
-                    break
-                if raw[pos] == 4:
-                    end = raw.find(b"\0", pos)
-                    if end < 0:
-                        break
-                    pos = end + 1
-                else:
-                    pos += 5 if raw[pos] == 1 else 9
+            nf = fh.number_format_type
+            sample = list(_sample_symbols(fp, header, fh, sample_bytes)) if fh.no_of_symbols else []
+            tags = {tag for tag, _ in sample}
+            whole = all(v is None or (math.isfinite(v) and v == int(v)) for _, v in sample)
+            if nf in ("DATE", "TIMESTAMP") and (tags <= {1, 2} or tags <= {5, 6}):
+                found[fh.name] = "date32" if nf == "DATE" and whole else "timestamp"
+            elif tags:
+                found[fh.name] = ("int64" if whole else "double") if tags <= {1, 2} else "string"
+            else:
+                found[fh.name] = "double" if nf in ("FIX", "REAL", "MONEY", "TIME", "INTERVAL") else "string"
     return found
 
 
@@ -1101,7 +1134,8 @@ class QvdReader:
     """Abre un QVD y entrega sus filas en lotes de Arrow.
 
     `fields` elige los campos (None: todos; quedan en el orden del archivo). `on_field` se llama antes de preparar
-    cada campo con (posición, total, nombre): sirve para mostrar el avance o cancelar lanzando una excepción.
+    cada campo con (posición, total, nombre): sirve para mostrar el avance o cancelar lanzando una excepción. `check`
+    solo sirve para cancelar, y se llama también durante la preparación de los textos muy grandes.
     Hay que cerrarlo, o usarlo con `with`: en Windows el archivo queda tomado mientras está abierto.
     """
 
@@ -1111,6 +1145,7 @@ class QvdReader:
         fields: Optional[Iterable[str]] = None,
         header: Optional[QvdHeader] = None,
         on_field: Optional[Callable[[int, int, str], None]] = None,
+        check: Optional[Callable[[], None]] = None,
     ) -> None:
         self.header = header if header is not None else parse_qvd_header(path)
         chosen = self.header.fields
@@ -1128,7 +1163,7 @@ class QvdReader:
             for i, fh in enumerate(chosen):
                 if on_field is not None:
                     on_field(i, len(chosen), fh.name)
-                self.columns.append(prepare_symbol_column(self.mm, self.header, fh))
+                self.columns.append(prepare_symbol_column(self.mm, self.header, fh, check))
         except BaseException:
             self.close()
             raise

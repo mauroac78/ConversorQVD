@@ -1,5 +1,6 @@
 """Genera las capturas numeradas de la guía de uso. Uso: python capturas.py RAIZ_PROYECTO QVD_ORIGINAL CARPETA_TRABAJO"""
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -309,9 +310,14 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="1.0.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="1.1.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
+
+
+w.resize(1260, 840)
+w.update_notice.show_version("1.1.0")
+guardar(w, "21_aviso", [w.update_notice], recorte=QRect(0, 0, 1260, 100))
 
 
 def capturar_actualizar() -> None:
@@ -323,6 +329,29 @@ def capturar_actualizar() -> None:
 
 QTimer.singleShot(800, capturar_actualizar)
 w._ask_update(w, info, True)
+w.close()
+
+# 20 · Consultar: cruce con un archivo de categorías inventadas
+categorias = DATOS / "CATEGORIAS.qvd"
+subprocess.run([sys.executable, "-B", "-c", f"""
+import sys; sys.path.insert(0, {str(R / 'tests')!r}); import test_regresiones_ui as p
+rubros = ['Cocina', 'Librería', 'Viaje', 'Jardín', 'Iluminación', 'Textiles', 'Almacén', 'Regalos']
+p.crear_qvd(p.Path({str(categorias)!r}), {{
+    'COD_CATEGORIA': ('FIX', list(range(1, 169))),
+    'CATEGORIA': ('UNKNOWN', [rubros[i % 8] for i in range(168)]),
+}})"""], check=True)
+w = t.ventana(W / "out20", tip, categorias)
+w.resize(1260, 840)
+panel = w.query_panel
+w.tabs.setCurrentWidget(panel)
+panel.set_sql("SELECT c.CATEGORIA, count(*) AS PRODUCTOS, avg(p.PRECIO) AS PRECIO_PROMEDIO\nFROM PRODUCTOS p\n"
+              "JOIN CATEGORIAS c ON p.COD_CATEGORIA = c.COD_CATEGORIA\nGROUP BY ALL\nORDER BY PRODUCTOS DESC")
+panel.btn_run.click()
+t.esperar(lambda: w._detect_worker is None)
+assert panel.results.rowCount() == 8, panel.lbl_status.text()
+guardar(w, "20_consultar", [
+    panel.tree, panel.btn_examples, panel.btn_run, panel.lbl_status, panel.results, panel.btn_export,
+])
 w.close()
 
 # 10 · Ayuda

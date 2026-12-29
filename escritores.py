@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 import time
 import zipfile
@@ -23,6 +24,19 @@ except Exception:  # noqa: BLE001 - sin zlib-ng se usa el zlib estándar, más l
 
 VALID_CSV_QUOTING = ("needed", "all_valid")
 UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def replace_file(source: Path, target: Path, wait: float = 3.0) -> None:
+    """`os.replace`, con reintentos: un antivirus puede tener tomado por un instante un archivo recién escrito."""
+    limit = time.monotonic() + wait
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if time.monotonic() >= limit:
+                raise
+            time.sleep(0.1)
 
 
 def normalize_csv_delimiter(sep: str) -> str:

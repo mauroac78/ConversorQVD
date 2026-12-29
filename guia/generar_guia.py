@@ -44,6 +44,7 @@ CUERPO = f"""
     <li><b>Limpiar textos con código HTML</b>, como notas o comentarios con <code>&lt;p&gt;</code> o
     <code>&lt;br&gt;</code>, para que se lean como texto común.</li>
     <li><b>Exportar solo una parte:</b> las columnas y las filas que elijas.</li>
+    <li><b>Consultar los archivos</b> sin convertirlos: contar, buscar duplicados y cruzar dos o más.</li>
     <li><b>Repetir una conversión</b> siempre igual, con una receta guardada, incluso de forma programada.</li>
     <li><b>Describir cada columna:</b> qué tipo de dato tiene, cuántos valores vacíos hay y cuál sería el tipo
     más adecuado.</li>
@@ -80,8 +81,9 @@ CUERPO = f"""
   <p class="requisitos">Requisitos: Windows de 64 bits. No hace falta instalar nada más.</p>
 
   <h3>La pantalla principal</h3>
-  <p>La ventana tiene dos pestañas: <b>1. Archivos y Campos</b>, donde preparás la conversión, y
-  <b>2. Resultados y Tabla de Campos</b>, donde revisás cómo salió. Al abrirla se ve así:</p>
+  <p>La ventana tiene tres pestañas: <b>1. Archivos y Campos</b>, donde preparás la conversión;
+  <b>2. Consultar</b>, que es opcional y sirve para hacer preguntas sobre los archivos, y <b>3. Resultado de la
+  conversión</b>, donde revisás cómo salió. Al abrirla se ve así:</p>
   {img("01_inicio", "La pantalla principal, todavía sin archivos.")}
   {leyenda(
       "<b>+ Archivos…</b> y <b>+ Carpeta…</b> sirven para elegir qué convertir.",
@@ -137,6 +139,8 @@ CUERPO = f"""
   {img("14_previa", "Vista previa de las primeras 100 filas.")}
   {leyenda(
       "<b>Vista previa</b> lee las primeras filas en el momento, sin convertir.",
+      "Cada columna muestra el tipo de dato. Con un clic en el encabezado, las filas que se ven se ordenan de mayor a "
+      "menor; con otro, al revés, y con el tercero vuelven a su orden. No cambia la conversión. "
       "Si marcaste una columna para limpiar, también aparece su versión <b>_LIMPIO</b>. Dejá el mouse sobre un "
       "texto largo para leerlo completo.",
   )}
@@ -306,7 +310,7 @@ CUERPO = f"""
 
 <section id="paso5">
   <h2><span class="paso">Paso 5</span> Revisar los resultados</h2>
-  <p>Al terminar, la aplicación pasa sola a la pestaña <b>2. Resultados y Tabla de Campos</b>.</p>
+  <p>Al terminar, la aplicación pasa sola a la pestaña <b>3. Resultado de la conversión</b>.</p>
   {img("06_resumen", "Resultado de un lote de tres archivos: dos salieron bien y uno tenía un problema.")}
   {leyenda(
       "<b>Estado general</b> del último proceso. Abajo, en esta guía, se explica qué significa cada uno.",
@@ -336,13 +340,14 @@ CUERPO = f"""
       "<b>Abrir carpeta destino:</b> abre en el Explorador la carpeta donde quedó el archivo.",
       "<b>Exportar tabla CSV…:</b> guarda esta tabla de columnas en un archivo, por ejemplo para documentar los datos.",
   )}
-  <p>Las etiquetas grises al lado de cada tipo ayudan a reconocerlo de un vistazo. Si pasás el mouse por encima,
+  <p>Las etiquetas verdes ayudan a reconocer el tipo de dato de un vistazo. Son las mismas en toda la aplicación. Si pasás el mouse por encima,
   aparece una explicación:</p>
   <table class="etiquetas">
     <tr><td><span class="chip">123</span></td><td>Números: enteros o con decimales.</td></tr>
-    <tr><td><span class="chip">ABC</span></td><td>Texto.</td></tr>
-    <tr><td><span class="chip">FECHA</span></td><td>Fechas, con o sin hora.</td></tr>
-    <tr><td><span class="chip">S/N</span></td><td>Sí o no: columnas con solo dos valores posibles, como 0 y 1.</td></tr>
+    <tr><td><span class="chip">A-Z</span></td><td>Texto.</td></tr>
+    <tr><td><span class="chip"><svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><rect x="2.5" y="3" width="11" height="9.5" rx="1"/><path d="M2.5 6h11M5.5 1.5v2.5M10.5 1.5v2.5"/></svg></span></td><td>Fechas.</td></tr>
+    <tr><td><span class="chip"><svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="7" r="5.5"/><path d="M8 4v3l2.2 1.3"/></svg></span></td><td>Fechas con hora.</td></tr>
+    <tr><td><span class="chip"><svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><path d="M3.5 7.5l3 3 6-7"/></svg></span></td><td>Sí o no: columnas con solo dos valores posibles, como 0 y 1.</td></tr>
   </table>
 
   <h3>Si algo salió mal</h3>
@@ -368,6 +373,60 @@ CUERPO = f"""
       "<b>Guardar…</b> lo deja en un archivo de texto. El registro se pierde al cerrar la aplicación, así que "
       "guardalo si lo necesitás después.",
   )}
+</section>
+
+<section id="consultar">
+  <h2>Consultar los archivos <span class="opcional">opcional</span></h2>
+  <p>La pestaña <b>2. Consultar</b> responde preguntas sobre los archivos de la lista <b>sin convertirlos</b>: cuántas filas
+  hay por categoría, qué valores se repiten o qué datos coinciden entre dos archivos. Las consultas se escriben en
+  <b>SQL</b>, pero no hace falta saberlo para empezar: <b>Ejemplos</b> las escribe por vos.</p>
+  {img("20_consultar", "Productos por categoría, cruzando dos archivos.")}
+  {leyenda(
+      "Cada archivo es una <b>tabla</b>. El ícono de cada campo indica su tipo de dato, y a la derecha se marca si "
+      "puede ser una clave. Con doble clic en una tabla o un campo, su nombre se agrega a la consulta. También podés seleccionar "
+      "varios campos, con <b>Ctrl</b> o <b>Mayús</b>, y arrastrarlos: se agregan separados por comas.",
+      "En <b>Ejemplos</b> elegí qué querés averiguar. Después podés cambiar el texto.",
+      "Apretá <b>Ejecutar</b>, o <b>Ctrl+Enter</b>.",
+      "Acá se ve cuántas filas tiene el resultado y cuánto tardó, o qué hay que corregir.",
+      "Se muestran las primeras 1.000 filas, numeradas. El ícono de cada columna indica su tipo de dato: <b>A-Z</b> es "
+      "texto, <b>123</b> es número, el calendario es fecha y el reloj, fecha y hora. Con un clic en el encabezado, "
+      "las filas que se ven se ordenan de mayor a menor; con otro, al revés, y con el tercero vuelven a su orden. Para "
+      "ordenar el resultado completo, usá <code>ORDER BY</code> en la consulta.",
+      "<b>Exportar</b> guarda el resultado completo en Parquet, CSV o una base DuckDB. También puede guardar todos los "
+      "archivos de la lista en una sola base DuckDB.",
+  )}
+  <h3>Qué significan PK y FK</h3>
+  <ul>
+    <li><b>PK</b> (clave primaria): cada fila parece tener un valor distinto en ese campo, como un número de cliente en el
+    archivo de clientes.</li>
+    <li><b>FK</b> (clave foránea): el campo se llama igual que la posible PK de otro archivo, así que sirve para cruzarlos.</li>
+  </ul>
+  <p>Son <b>sugerencias</b>: la aplicación las deduce de los nombres y de la cantidad de valores distintos, porque el QVD
+  no guarda las claves. No detecta claves formadas por varios campos ni campos relacionados con nombres diferentes. Al dejar
+  el mouse sobre un campo se ve el detalle.</p>
+  <h3>Qué hace cada ejemplo</h3>
+  <ul>
+    <li><b>Ver las primeras filas:</b> muestra 100 filas de un archivo.</li>
+    <li><b>Contar por campo:</b> dice cuántas filas hay de cada valor.</li>
+    <li><b>Buscar duplicados:</b> muestra los valores que aparecen en más de una fila.</li>
+    <li><b>Cruzar dos archivos por:</b> junta las filas que tienen el mismo valor en un campo. Primero aparecen los campos que
+    parecen no repetirse en uno de los archivos: suelen ser los correctos.</li>
+    <li><b>Unir archivos con los mismos campos:</b> pone uno a continuación del otro, por ejemplo ventas de dos años. La
+    columna <b>ORIGEN</b> dice de qué archivo salió cada fila.</li>
+  </ul>
+  <div class="nota">Si el campo del cruce <b>se repite en los dos archivos</b>, cada fila de uno se combina con todas las que
+  coinciden en el otro, y los totales salen más grandes de lo real. El menú lo avisa.</div>
+  <h3>Lo que conviene saber</h3>
+  <ul>
+    <li>Las consultas usan <b>todas las filas y los campos</b> de cada archivo. Los filtros y los campos que elegiste en la
+    primera pestaña no se aplican.</li>
+    <li>Una consulta <b>no modifica</b> los archivos y solo puede leer los de la lista.</li>
+    <li>Si un campo guarda un número y un texto, aparece dos veces: con su nombre está el texto, y terminado en
+    <b>_NUMERO</b>, el número, que es el que sirve para sumar.</li>
+    <li>El CSV sale con el separador y las comillas elegidos en la primera pestaña.</li>
+    <li>El texto de la consulta se pierde al cerrar la aplicación. Para conservarlo, usá <b>Archivo → Guardar consulta…</b></li>
+    <li>Pedí solo los campos que necesites: con archivos de varios GB, <code>SELECT *</code> tarda mucho más.</li>
+  </ul>
 </section>
 
 <section id="recetas">
@@ -467,8 +526,13 @@ CUERPO = f"""
 
 <section id="actualizar">
   <h2>Actualizar la aplicación</h2>
-  <p>Arriba a la derecha, junto a <b>? Ayuda</b>, el botón <b>↻ Actualizar</b> consulta si hay una versión nueva. La aplicación
-  solo se conecta a internet cuando lo apretás.</p>
+  <p>Arriba a la derecha, junto a <b>? Ayuda</b>, el botón <b>↻ Actualizar</b> consulta si hay una versión nueva.
+  Además, al abrirse, la aplicación lo averigua sola y, si la hay, lo avisa junto al nombre, sin interrumpirte. Con un clic
+  en el aviso ves las novedades:</p>
+  {img("21_aviso", "Aviso de versión nueva, junto a la versión que tenés.")}
+  <p>Esa consulta solo pide a GitHub el número de la última versión: no envía datos tuyos ni de los archivos. Sin
+  internet, no aparece nada. Para desactivarla, abrí <b>? Ayuda</b> y destildá <b>Avisar si hay una versión nueva al
+  abrir</b>.</p>
   {img("12_actualizar", "Pregunta antes de instalar una versión nueva.", "520px")}
   <ul>
     <li><b>Actualizar ahora:</b> descarga la versión nueva (unos 70 MB), comprueba que sea la publicada, cierra la
@@ -503,6 +567,16 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.0.0</span><time>29 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Pestaña Consultar:</b> preguntas en SQL sobre uno o varios archivos, sin convertirlos.</li>
+        <li>La pestaña de resultados pasa al tercer lugar y se llama <b>Resultado de la conversión</b>.</li>
+        <li><b>Ejemplos</b> que escriben la consulta: contar, buscar duplicados, cruzar y unir archivos.</li>
+        <li><b>Cruces sugeridos</b> por los campos que los archivos tienen en común.</li>
+        <li><b>Exportar el resultado</b> a Parquet, CSV o una base DuckDB.</li>
+        <li><b>Aviso de versión nueva</b> en la cabecera al abrir. Se puede desactivar desde la Ayuda.</li>
+        <li><b>Cancelar es más rápido</b> con textos muy grandes, también al convertir.</li>
+      </ul></article>
     <article><header><span class="ver">0.9.0</span><time>28 de diciembre de 2026</time></header>
       <ul>
         <li><b>Recetas:</b> guardan los campos, los filtros y las opciones para repetir una conversión igual, también
@@ -611,7 +685,7 @@ CUERPO = f"""
 INDICE = [
     ("que-es", "¿Qué es?"), ("abrir", "Antes de empezar"), ("paso1", "1 · Agregar archivos"),
     ("conocer", "Conocer los datos"), ("paso2", "2 · Limpiar HTML"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
-    ("paso5", "5 · Revisar resultados"), ("recetas", "Recetas"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
+    ("paso5", "5 · Revisar resultados"), ("consultar", "Consultar"), ("recetas", "Recetas"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
     ("actualizar", "Actualizar"), ("atajos", "Atajos de teclado"), ("versiones", "Historial de versiones"),
 ]
 
@@ -669,7 +743,7 @@ th, td { text-align:left; vertical-align:top; padding:9px 12px; border-bottom:1p
 table.comparar thead th { background:#EEF3F0; }
 table.comparar tbody th { width:170px; color:var(--suave); font-weight:600; }
 table.etiquetas td:first-child, table.estados td:first-child { width:150px; }
-.chip { display:inline-block; min-width:52px; text-align:center; background:#DFE6E2; color:#3A4741;
+.chip { display:inline-block; min-width:52px; text-align:center; background:#1F6B45; color:#fff;
        font-size:.78rem; font-weight:600; padding:2px 8px; border-radius:4px; }
 .est { display:inline-block; padding:2px 10px; border-radius:999px; background:#E7ECE9; font-weight:600;
        font-size:.88rem; }
@@ -733,13 +807,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet o CSV, paso a paso.</p>
-  <span class="version">Versión 0.9.0</span>
+  <span class="version">Versión 1.0.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 0.9.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.0.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

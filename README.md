@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 0.9.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.0.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -18,7 +18,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 
 ## Características principales
 
-- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), marcar columnas `<COL>_LIMPIO` por archivo, alternar salida Parquet o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú `? Ayuda`). El botón **Actualizar**, junto a **Ayuda**, consulta los releases de GitHub y, si la persona acepta, descarga la versión nueva, comprueba su SHA-256 y reemplaza la carpeta del programa. La versión anterior queda al lado, en una carpeta terminada en `.anterior`, hasta la próxima actualización.
+- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), marcar columnas `<COL>_LIMPIO` por archivo, alternar salida Parquet o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú `? Ayuda`). Al abrirse, consulta el número de la última versión y avisa en la cabecera si hay una nueva (se desactiva desde **Ayuda**). El botón **Actualizar**, junto a **Ayuda**, consulta los releases de GitHub y, si la persona acepta, descarga la versión nueva, comprueba su SHA-256 y reemplaza la carpeta del programa. La versión anterior queda al lado, en una carpeta terminada en `.anterior`, hasta la próxima actualización.
 - **Salida dual Parquet o CSV en streaming:**
   - **Parquet (`--format parquet`):** compresión `zstd`, `snappy`, `gzip` o sin compresión, respetando `int32`, `float64`, `date32`, `timestamp[us]` y `string`.
   - **CSV (`--format csv`):** permite elegir delimitador (`;`, `,`, `TAB`, `|` o personalizado), encierra texto entre comillas dobles RFC-4180 para que los saltos de línea o separadores dentro de un texto **no rompan filas ni columnas**, agrega la marca UTF-8 (BOM) para que Excel muestre bien tildes y eñes al abrirlo con doble clic, y soporta compresión directa a `.zip` (compatible con archivos > 4 GB vía Zip64), `.csv.gz` o `.csv.zst`.
@@ -27,6 +27,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Usa los núcleos de cada PC:** comprime el ZIP en varios hilos (con zlib-ng) y limpia el HTML en varios procesos desde 4 núcleos lógicos. En una PC con un solo núcleo funciona igual, aunque tarda más. `--workers` limita cuántos usar.
 - **Exportar solo una parte:** elegí campos y filtrá filas con condiciones sobre fechas, números y textos, combinadas con Y, O, NO y paréntesis (`--columns`, `--exclude-columns`, `--filter`, `--filter-combine`). La salida termina en `_filtrado`.
 - **Cambiar campos:** otro nombre en la salida (`--rename`) y, en los campos que guardan número y texto, exportar el texto, el número o los dos (`--dual`).
+- **Consultar sin convertir:** SQL sobre uno o varios QVD (pestaña **2. Consultar** o `--query`), con consultas de ejemplo, cruces sugeridos y unión de archivos con los mismos campos. El resultado se exporta a Parquet, CSV o DuckDB. Las consultas no tienen acceso a otros archivos.
 - **Recetas y automatización:** una receta (`.receta.json`) guarda los archivos, los campos, los filtros y las opciones de salida. Se repite desde la ventana o con `--recipe`, también desde una tarea programada. Si a un QVD le falta un campo de la receta, no se convierte y se avisa.
 - **Solo lo que cambió y constancia:** `--only-changed` omite los QVD que siguen iguales; `--receipt` deja una constancia con SHA-256, filas, filtros y nivel de verificación.
 - **Estadísticas y vista previa sin convertir:** distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada campo, con exportación a CSV o HTML, y las primeras 100 filas. También estima el tamaño de la salida y avisa si puede no entrar en el disco.
@@ -52,6 +53,8 @@ ConversorQVD/
 ├── filtros.py                 # Filtro de filas: condiciones, fórmula y evaluación
 ├── panel_filtro.py            # Panel de la vista Filtrar
 ├── dialogos.py                # Ventana «Cambiar campo»
+├── consultas.py               # Consultas SQL sobre los QVD, cruces y exportación
+├── panel_consulta.py          # Pestaña «2. Consultar»
 ├── recetas.py                 # Recetas: guardar, leer y aplicar una configuración
 ├── constancia.py              # Constancia de conversión y detección de cambios
 ├── consola.py                 # Entrada de ConversorQVD-consola.exe
@@ -120,6 +123,18 @@ Código de salida: `0` si todo salió bien o no había cambios, `1` si algún ar
 
 `--only-changed` compara el tamaño y la fecha del QVD, las opciones, el nivel de verificación y el tamaño de la salida con los de la constancia. Si se borra la constancia, el archivo se vuelve a convertir.
 
+### Consultas SQL
+
+```powershell
+# Ver las primeras filas del resultado
+.\ConversorQVD-consola.exe C:\datos --query "SELECT CLIENTE, count(*) AS VENTAS FROM VENTAS GROUP BY ALL"
+
+# Guardar todo el resultado de una consulta escrita en un archivo
+.\ConversorQVD-consola.exe C:\datos\VENTAS.qvd C:\datos\CLIENTES.qvd --query cruce.sql -o C:\salida\cruce.parquet
+```
+
+Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del nombre pasan a `_`, y si empieza con un número se le antepone `T_`: `VENTAS 2024.qvd` es `VENTAS_2024`. El formato sale de la extensión: `.parquet`, `.csv`, `.zip`, `.csv.gz`, `.csv.zst` o `.duckdb`. Las consultas usan la sintaxis de DuckDB. Solo se admite una consulta de lectura por vez, sin acceso a otros archivos.
+
 ### Opciones CLI principales
 
 | Flag | Descripción | Default |
@@ -138,6 +153,7 @@ Código de salida: `0` si todo salió bien o no había cambios, `1` si algún ar
 | `--filter-combine` | Cómo se combinan, por número: `"1 AND NOT (2 OR 3)"`. | todas |
 | `--rename` | `CAMPO=NUEVO`: cambia el nombre en la salida. Se puede repetir. | — |
 | `--dual` | `CAMPO=texto`, `numero` o `ambos`: qué exportar de un campo que guarda número y texto. Se puede repetir. | `texto` |
+| `--query` | Consulta SQL o archivo `.sql` sobre los QVD indicados. Con `-o`, guarda el resultado en ese archivo. | — |
 | `--recipe` | Receta a ejecutar. No se combina con las opciones que ya guarda la receta. | — |
 | `--only-changed` | Omitir los QVD que no cambiaron. | Desactivado |
 | `--receipt` | Guardar `<nombre>.constancia.json` junto a cada salida. | Desactivado |

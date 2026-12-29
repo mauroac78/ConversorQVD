@@ -1,5 +1,25 @@
 # Cambios de ConversorQVD
 
+## 1.0.0 (29/12/2026)
+
+- **Consultar:** la pestaña **2. Consultar** ejecuta SQL sobre los QVD de la lista, sin convertirlos. Cada archivo es una tabla. Solo se leen los archivos y los campos que la consulta usa.
+- **Resultado de la consulta:** filas numeradas, el tipo de dato de cada columna y orden con un clic en el encabezado (solo de las filas que se ven).
+- **Arrastrar campos:** se pueden seleccionar varios en la lista de tablas y arrastrarlos a la consulta; se agregan separados por comas.
+- **Tipos y claves:** la lista de tablas muestra el tipo de cada campo y marca las posibles claves primarias (PK) y foráneas (FK), según los nombres y la cantidad de valores distintos.
+- **Mismos íconos en toda la aplicación:** Estadísticas, Vista previa y Tabla de campos muestran el tipo de dato con la misma etiqueta. La Vista previa también numera las filas y se ordena con un clic.
+- **Pestañas:** la de resultados pasa al tercer lugar y se llama **3. Resultado de la conversión**.
+- **Ejemplos:** consultas ya armadas para ver las primeras filas, contar por campo, buscar duplicados, cruzar dos archivos y unir los que tienen los mismos campos.
+- **Cruces sugeridos:** según los campos en común; avisa cuando el campo se repite en los dos archivos y el cruce puede multiplicar filas.
+- **Exportar el resultado** a Parquet, CSV (también ZIP, GZIP o ZSTD) o DuckDB. También se pueden guardar todos los archivos de la lista en una base DuckDB.
+- **Sin acceso a otros archivos:** una consulta solo puede leer los QVD de la lista. No escribe, no se conecta a internet y no carga extensiones.
+- **Memoria acotada:** DuckDB usa hasta la cuarta parte de la memoria de la PC, con un máximo de 4 GiB, y sigue en disco si no alcanza. Lo que se guarda en disco se borra al terminar; si el programa se corta, lo borra la próxima consulta.
+- **Línea de comandos:** `--query` ejecuta una consulta o un archivo `.sql`, y con `-o` guarda el resultado.
+- **Campos con número y texto:** en las consultas aparecen dos veces; `<CAMPO>_NUMERO` es el número.
+- **Archivos tomados por un instante:** si otro programa, como un antivirus, retiene la salida al terminar, se reintenta unos segundos antes de dar error.
+- **Aviso de versión nueva:** al abrir, la aplicación consulta en segundo plano el número de la última versión y, si hay una nueva, lo avisa junto al nombre. Sin conexión no muestra nada. Se desactiva desde **Ayuda**.
+- **Cancelar más rápido:** la preparación de textos muy grandes ya no demora la cancelación, tampoco al convertir.
+- **Motor:** módulos `consultas.py` y `panel_consulta.py`. Las conversiones no cambian.
+
 ## 0.9.0 (28/12/2026)
 
 - **Recetas:** el menú **Recetas** guarda los archivos incluidos, sus campos, filtros, nombres y limpieza de HTML, y las opciones de salida, en un `.receta.json`. Al abrirla, todo queda igual. El nombre del QVD admite comodines, como `VENTAS_*.qvd`.

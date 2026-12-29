@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import dataclasses
+import datetime
 import html
 import io
 import mmap
@@ -28,7 +30,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from PyQt5.QtCore import QEventLoop, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import (
+    QEasingCurve,
+    QEventLoop,
+    QPointF,
+    QRectF,
+    QSettings,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    QVariantAnimation,
+    pyqtSignal,
+)
 from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
@@ -85,11 +100,21 @@ if str(_APP_DIR) not in sys.path:
 import actualizacion  # noqa: E402
 import analisis  # noqa: E402
 import constancia  # noqa: E402
+import consultas  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
 import filtros  # noqa: E402
 import recetas  # noqa: E402
 import registro  # noqa: E402
 from dialogos import FieldDialog  # noqa: E402
+from panel_consulta import (  # noqa: E402
+    TYPE_ICON_SIZE,
+    TYPE_NAMES,
+    DataTable,
+    QueryPanel,
+    QueryWorker,
+    paint_type,
+    type_icon,
+)
 from panel_filtro import FilterPanel  # noqa: E402
 
 
@@ -243,26 +268,26 @@ class CleanTabBar(QTabBar):
         return QSize(width, height)
 
 
-# Por comienzo del nombre del tipo: (etiqueta corta, explicación para el tooltip).
+# Por comienzo del nombre del tipo: (clase de dato, explicación para el tooltip).
 TYPE_INFO = {
-    "BOOLEAN": ("S/N", "Sí o no: ocupa muy poco y evita valores inesperados."),
-    "int": ("123", "Número entero, sin decimales."),
-    "INTEGER": ("123", "Número entero de hasta unos 2.147 millones, positivo o negativo."),
-    "BIGINT": ("123", "Número entero muy grande, para valores que no entran en INTEGER."),
-    "double": ("123", "Número con decimales."),
-    "DOUBLE": ("123", "Número con decimales. Para importes exactos conviene DECIMAL."),
-    "date": ("FECHA", "Fecha sin hora."),
-    "DATE": ("FECHA", "Fecha sin hora."),
-    "timestamp": ("FECHA", "Fecha y hora, con precisión de microsegundos."),
-    "TIMESTAMP": ("FECHA", "Fecha y hora."),
-    "string": ("ABC", "Texto de cualquier largo."),
-    "VARCHAR": ("ABC", "Texto de cualquier largo."),
+    "BOOLEAN": ("logico", "Sí o no: ocupa muy poco y evita valores inesperados."),
+    "int": ("numero", "Número entero, sin decimales."),
+    "INTEGER": ("numero", "Número entero de hasta unos 2.147 millones, positivo o negativo."),
+    "BIGINT": ("numero", "Número entero muy grande, para valores que no entran en INTEGER."),
+    "double": ("numero", "Número con decimales."),
+    "DOUBLE": ("numero", "Número con decimales. Para importes exactos conviene DECIMAL."),
+    "date": ("fecha", "Fecha sin hora."),
+    "DATE": ("fecha", "Fecha sin hora."),
+    "timestamp": ("fecha_hora", "Fecha y hora, con precisión de microsegundos."),
+    "TIMESTAMP": ("fecha_hora", "Fecha y hora."),
+    "string": ("texto", "Texto de cualquier largo."),
+    "VARCHAR": ("texto", "Texto de cualquier largo."),
 }
 TAG_ROLE = Qt.UserRole + 1
 
 
 def _type_info(type_name: str) -> tuple[str, str]:
-    """Etiqueta y explicación de un tipo ('' si no es un tipo conocido)."""
+    """Clase y explicación de un tipo ('' si no es un tipo conocido)."""
     for prefix, info in TYPE_INFO.items():
         if type_name.startswith(prefix):
             return info
@@ -290,10 +315,10 @@ def _split_recommendation(rec: str, notes: str) -> tuple[str, str]:
 
 
 class TypeDelegate(QStyledItemDelegate):
-    """Dibuja el tipo de dato precedido por una etiqueta corta (123, ABC, FECHA, S/N)."""
+    """Dibuja el tipo de dato precedido por la misma etiqueta verde de las consultas."""
 
     MARGIN = 6
-    CHIP_WIDTH = 44
+    CHIP_WIDTH = TYPE_ICON_SIZE.width()
 
     def sizeHint(self, option, index) -> QSize:
         size = super().sizeHint(option, index)
@@ -310,18 +335,11 @@ class TypeDelegate(QStyledItemDelegate):
         opt.widget.style().drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
 
         painter.save()
-        painter.setRenderHint(QPainter.Antialiasing)
         area = option.rect.adjusted(self.MARGIN, 0, -self.MARGIN, 0)
-        chip = QRectF(area.left(), area.center().y() - 7.5, self.CHIP_WIDTH, 16)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#DFE6E2"))
-        painter.drawRoundedRect(chip, 3, 3)
-        font = QFont(opt.font)
-        font.setPointSizeF(7.5)
-        font.setWeight(QFont.DemiBold)
-        painter.setFont(font)
-        painter.setPen(QColor("#3A4741"))
-        painter.drawText(chip, Qt.AlignCenter, tag)
+        painter.save()
+        painter.translate(area.left(), area.top() + (area.height() - TYPE_ICON_SIZE.height()) // 2)
+        paint_type(painter, tag)
+        painter.restore()
         painter.setFont(opt.font)
         painter.setPen(opt.palette.color(QPalette.Text))
         area.setLeft(area.left() + self.CHIP_WIDTH + self.MARGIN)
@@ -565,6 +583,73 @@ class ElidedLabel(QLabel):
         self._refresh()
 
 
+def _animations_enabled() -> bool:
+    """Si Windows tiene activados los efectos de animación (Accesibilidad → Efectos visuales)."""
+    if sys.platform != "win32":
+        return True
+    enabled = ctypes.c_int(1)
+    ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)  # SPI_GETCLIENTAREAANIMATION
+    return bool(enabled.value)
+
+
+class UpdateNotice(QPushButton):
+    """Aviso de versión nueva en la cabecera, con una flecha hacia la versión actual. Se mueve unos segundos y para."""
+
+    ARROW_SPACE = 28  # coincide con el margen izquierdo de #UpdateNotice
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("UpdateNotice")
+        self.setCursor(Qt.PointingHandCursor)
+        self.version = ""
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(0.0)
+        self._anim.setKeyValueAt(0.5, 1.0)
+        self._anim.setEndValue(0.0)
+        self._anim.setDuration(900)
+        self._anim.setEasingCurve(QEasingCurve.InOutSine)
+        self._anim.valueChanged.connect(self._repaint_arrow)
+        self.hide()
+
+    def _repaint_arrow(self, _value=None) -> None:
+        self.update(0, 0, self.ARROW_SPACE, self.height())
+
+    def show_version(self, version: str) -> None:
+        self.version = version
+        self.setText(f"Hay una nueva actualización: v{version}")
+        self.setAccessibleName(self.text())
+        self.setToolTip("Hacé clic para ver las novedades. Antes de instalarla, pregunta.")
+        self.show()
+        self._play(8)
+
+    def clear(self) -> None:
+        self.version = ""
+        self._anim.stop()
+        self.hide()
+
+    def _play(self, loops: int) -> None:
+        if self._anim.state() != QVariantAnimation.Running and _animations_enabled():
+            self._anim.setLoopCount(loops)
+            self._anim.start()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self._play(2)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor("#FFD98A"), 2.2)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        x, y = 8.0 - 6.0 * float(self._anim.currentValue() or 0.0), self.height() / 2
+        p.drawLine(QPointF(x, y), QPointF(x + 14, y))
+        p.drawPolyline(QPointF(x + 5, y - 5), QPointF(x, y), QPointF(x + 5, y + 5))
+        p.end()
+
+
 class HelpDialog(QDialog):
     """Ventana modal de ayuda explicando qué hace ConversorQVD y cómo usar cada función."""
 
@@ -622,7 +707,7 @@ class HelpDialog(QDialog):
               </li>
               <li><b>Ejecutar y revisar:</b> hacé clic en <i>Convertir</i> (o <i>Solo inspeccionar</i>
               para revisar estructura sin escribir archivos). Seguí el progreso en tiempo real o cancelá
-              sin dejar archivos corruptos. Al terminar, consultá la pestaña <i>2. Resultados y Tabla de Campos</i>
+              sin dejar archivos corruptos. Al terminar, consultá la pestaña <i>3. Resultado de la conversión</i>
               y exportá el detalle a CSV si lo necesitás. Desde ahí podés volver a la configuración o empezar un
               <i>Nuevo lote</i>, que vacía la lista y conserva las opciones de salida.</li>
             </ol>
@@ -634,9 +719,16 @@ class HelpDialog(QDialog):
             <b>Convertir solo si cambió</b> omite los QVD que siguen iguales. <b>Guardar constancia</b> deja un archivo con
             la huella SHA-256 del QVD y de la salida, las filas, los filtros y el nivel de verificación.</p>
 
+            <h3 style="color:#14211B; margin-bottom:4px;">Consultar sin convertir</h3>
+            <p style="margin-top:4px;">En la pestaña <i>2. Consultar</i>, cada archivo de la lista es una tabla y se puede
+            consultar con SQL. <b>Ejemplos</b> escribe consultas frecuentes: contar por campo, buscar duplicados, cruzar dos
+            archivos o unir varios con los mismos campos. Se muestran las primeras 1.000 filas; <b>Exportar</b> guarda todas
+            en Parquet, CSV o una base DuckDB. Los filtros y campos elegidos en la primera pestaña no se aplican. Una
+            consulta solo puede leer los archivos de la lista.</p>
+
             <h3 style="color:#14211B; margin-bottom:4px;">Atajos de teclado</h3>
             <p style="margin-top:4px;"><b>Ctrl+O</b> agregar archivos · <b>Ctrl+Mayús+O</b> agregar carpeta ·
-            <b>Supr</b> quitar el archivo seleccionado · <b>Ctrl+Enter</b> convertir ·
+            <b>Supr</b> quitar el archivo seleccionado · <b>Ctrl+Enter</b> convertir, o ejecutar la consulta ·
             <b>Mayús+Esc</b> cancelar el proceso · <b>F1</b> ayuda</p>
 
             <h3 style="color:#14211B; margin-bottom:4px;">Rendimiento</h3>
@@ -649,8 +741,9 @@ class HelpDialog(QDialog):
             Si la hay, muestra las novedades y pregunta antes de instalarla. Al aceptar, descarga la versión,
             comprueba que el archivo sea el publicado, cierra la aplicación, la actualiza con su guía y la
             vuelve a abrir. Si algo falla, vuelve a la versión anterior. Además, conserva la versión anterior
-            en una carpeta al lado, terminada en <code>.anterior</code>. La aplicación no se conecta a
-            internet salvo que aprietes ese botón.</p>
+            en una carpeta al lado, terminada en <code>.anterior</code>. Al abrirse, la aplicación
+            consulta el número de la última versión y, si hay una nueva, lo avisa junto al nombre, sin interrumpir. No
+            envía datos tuyos ni de los archivos. Se puede desactivar acá abajo.</p>
 
             <h3 style="color:#14211B; margin-bottom:4px;">Portabilidad</h3>
             <p style="margin-top:4px;">Copiando la carpeta completa donde está <code>ConversorQVD.exe</code>
@@ -666,6 +759,13 @@ class HelpDialog(QDialog):
             self.btn_guide.setToolTip(f"Abre {GUIDE_NAME} en el navegador: paso a paso, con capturas.")
             self.btn_guide.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(guide))))
             btn_row.addWidget(self.btn_guide)
+        if isinstance(parent, MainWindow):
+            self.chk_auto_update = QCheckBox("Avisar si hay una versión nueva al abrir")
+            self.chk_auto_update.setToolTip("Al abrir la aplicación, consulta en GitHub el número de la última versión.")
+            self.chk_auto_update.setChecked(parent.auto_update_check())
+            self.chk_auto_update.toggled.connect(parent.set_auto_update_check)
+            btn_row.addSpacing(8)
+            btn_row.addWidget(self.chk_auto_update)
         btn_row.addStretch(1)
         btn_close = QPushButton("Cerrar")
         btn_close.setObjectName("PrimaryBtn")
@@ -693,6 +793,22 @@ QFrame#HeaderCard QLabel {
     background: transparent;
     color: #FFFFFF;
 }
+QPushButton#UpdateNotice {
+    margin-left: 28px;
+    padding: 3px 12px;
+    background-color: #FFE3A6;
+    color: #4A2C00;
+    border: none;
+    border-radius: 9px;
+    font-weight: 600;
+}
+QPushButton#UpdateNotice:hover, QPushButton#UpdateNotice:focus {
+    background-color: #FFF1CF;
+}
+QPushButton#UpdateNotice:disabled {
+    background-color: #C9D8CF;
+    color: #3A4741;
+}
 QLabel#HeaderBadge {
     padding: 4px 10px;
 }
@@ -701,7 +817,7 @@ QFrame.Card, QFrame.KpiCard {
     border: 1px solid #D5DBD8;
     border-radius: 4px;
 }
-QFrame.Card QLabel, QFrame.Card QCheckBox, QFrame.KpiCard QLabel, QWidget#InlineOpts {
+QFrame.Card QLabel, QFrame.Card QCheckBox, QFrame.KpiCard QLabel, QWidget#InlineOpts, QFrame.Card QSplitter {
     background-color: transparent;
 }
 QLabel.CardTitle {
@@ -988,6 +1104,12 @@ QHeaderView::section {
     border-bottom: 1px solid #7C8983;
     padding: 4px 6px;
 }
+QHeaderView::section:vertical {
+    color: #52605A;
+    font-weight: 400;
+    border-bottom: 1px solid #C3CBC7;
+    padding: 1px 6px;
+}
 QProgressBar {
     background-color: #CFD6D2;
     color: #14211B;
@@ -1022,6 +1144,39 @@ QLabel#FieldError {
 QLineEdit[invalido="true"] {
     border: 2px solid #A32018;
     padding: 2px 7px;
+}
+QTreeWidget, QPlainTextEdit#SqlEditor {
+    background-color: #FFFFFF;
+    color: #14211B;
+    border: 1px solid #C3CBC7;
+    border-radius: 4px;
+    selection-background-color: #D5E8DD;
+    selection-color: #14211B;
+}
+QTreeWidget::item {
+    padding: 2px;
+}
+QTreeWidget::item:selected {
+    background-color: #D5E8DD;
+    color: #14211B;
+}
+QPlainTextEdit#SqlEditor {
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 10pt;
+    padding: 6px;
+}
+QTreeWidget:focus, QPlainTextEdit#SqlEditor:focus {
+    border-color: #1F6B45;
+}
+QLabel#lbl_query_status[estado="ok"] {
+    color: #1F6B45;
+    font-weight: 600;
+}
+QLabel#lbl_query_status[estado="aviso"] {
+    color: #8A4B00;
+}
+QLabel#lbl_query_status[estado="error"] {
+    color: #A32018;
 }
 QScrollArea#FilterScroll, QWidget#FilterRows {
     background-color: #FFFFFF;
@@ -1647,6 +1802,8 @@ class MainWindow(QMainWindow):
         self._batch_task: Optional[registro.Task] = None
         self._batch_no = 0
         self._count_item: Optional[QvdFileItem] = None
+        self._query_kind = ""  # «ver», «exportar» o «base» mientras corre una consulta
+        self._query_status: Optional[dict[str, str]] = None  # último cierre, para la barra inferior
         self._panel_item: Optional[QvdFileItem] = None
         self._panel_kinds: dict[str, str] = {}
         self._detect_task: Optional[registro.Task] = None
@@ -1737,6 +1894,9 @@ class MainWindow(QMainWindow):
 
         hdr_lay.addWidget(lbl_title)
         hdr_lay.addWidget(lbl_version)
+        self.update_notice = UpdateNotice()
+        self.update_notice.clicked.connect(lambda: self.check_for_updates(self))
+        hdr_lay.addWidget(self.update_notice)
         hdr_lay.addStretch(1)
         hdr_lay.addWidget(self.lbl_header_badge)
         hdr_lay.addWidget(self.btn_update)
@@ -1749,7 +1909,13 @@ class MainWindow(QMainWindow):
         self.tab_setup = self._build_setup_tab()
         self.tab_results = self._build_results_tab()
         self.tabs.addTab(self.tab_setup, "1. Archivos y Campos")
-        self.tabs.addTab(self.tab_results, "2. Resultados y Tabla de Campos")
+        self.query_panel = QueryPanel(self._build_data_table(typed=True))
+        self.query_panel.folder = lambda: str(next(iter(self._output_folders()), ""))
+        self.query_panel.run_requested.connect(self._run_query)
+        self.query_panel.export_requested.connect(self._export_query)
+        self.query_panel.database_requested.connect(self._export_database)
+        self.tabs.addTab(self.query_panel, "2. Consultar")
+        self.tabs.addTab(self.tab_results, "3. Resultado de la conversión")
         root.addWidget(self.tabs, 1)
 
         # Barra de ejecución y progreso persistente
@@ -1871,6 +2037,7 @@ class MainWindow(QMainWindow):
         self._settings.sync()
 
     def _on_tab_changed(self) -> None:
+        self._refresh_query_tables()
         self._update_bottom_bar()
         self._reset_status()
 
@@ -1878,12 +2045,13 @@ class MainWindow(QMainWindow):
         """Muestra las acciones de la pestaña activa, y la barra de progreso solo durante un proceso."""
         busy = self._is_busy() if busy is None else busy
         in_results = self.tabs.currentWidget() is self.tab_results
+        in_setup = self.tabs.currentWidget() is self.tab_setup
         for widget, visible in (
             (self.progress_bar, busy),
             (self.lbl_note, not busy),
-            (self.btn_inspect, not in_results),
-            (self.btn_convert, not in_results),
-            (self.btn_cancel, busy or not in_results),
+            (self.btn_inspect, in_setup),
+            (self.btn_convert, in_setup),
+            (self.btn_cancel, busy or in_setup),
             (self.btn_back, in_results),
             (self.btn_new_batch, in_results and not busy),
         ):
@@ -1957,8 +2125,6 @@ class MainWindow(QMainWindow):
         for keys, button, desc in (
             ("Ctrl+O", self.btn_add_files, "Agregar archivos .qvd"),
             ("Ctrl+Shift+O", self.btn_add_folder, "Agregar los .qvd de una carpeta"),
-            ("Ctrl+Return", self.btn_convert, "Convertir los archivos incluidos"),
-            ("Ctrl+Enter", self.btn_convert, None),
             ("Shift+Esc", self.btn_cancel, "Cancelar el proceso en curso"),
             ("F1", self.btn_help, "Abrir la ayuda"),
         ):
@@ -1967,8 +2133,17 @@ class MainWindow(QMainWindow):
             if desc:
                 shown = keys.replace("Shift", "Mayús").replace("Return", "Enter")
                 button.setToolTip(f"{desc} ({shown})")
+        for keys in ("Ctrl+Return", "Ctrl+Enter"):  # ejecuta la acción principal de la pestaña que se ve
+            QShortcut(QKeySequence(keys), self, activated=self._run_main_action)
+        self.btn_convert.setToolTip("Convertir los archivos incluidos (Ctrl+Enter)")
         QShortcut(QKeySequence("Del"), self.tbl_files, activated=self.btn_remove_file.click, context=Qt.WidgetShortcut)
         self.btn_remove_file.setToolTip("Quitar de la lista el archivo seleccionado (Supr)")
+
+    def _run_main_action(self) -> None:
+        for button in (self.btn_convert, self.query_panel.btn_run):
+            if button.isVisible():
+                button.click()
+                return
 
     def _build_setup_tab(self) -> QWidget:
         w = QWidget()
@@ -2207,7 +2382,9 @@ class MainWindow(QMainWindow):
         self.tbl_stats.verticalHeader().setVisible(True)
         self.tbl_stats.verticalHeader().setMaximumWidth(220)
         self.tbl_stats.setCornerButtonEnabled(False)
-        self.tbl_preview = self._build_data_table()
+        self.tbl_stats.setIconSize(TYPE_ICON_SIZE)
+        self.tbl_preview = self._build_data_table(typed=True)
+        self._shown_preview: Optional[tuple[Any, list[str]]] = None  # lo que ya está en la tabla
         self.lbl_stats_msg = QLabel("")
         self.lbl_preview_msg = QLabel("")
         for table, label in ((self.tbl_stats, self.lbl_stats_msg), (self.tbl_preview, self.lbl_preview_msg)):
@@ -2438,15 +2615,15 @@ class MainWindow(QMainWindow):
         return w
 
     @staticmethod
-    def _build_data_table() -> QTableWidget:
-        """Tabla de solo lectura con desplazamiento horizontal (estadísticas y vista previa)."""
-        table = QTableWidget(0, 0)
+    def _build_data_table(typed: bool = False) -> QTableWidget:
+        """Tabla de solo lectura con desplazamiento horizontal. `typed`: numerada, con tipos y orden por columna."""
+        table = DataTable() if typed else QTableWidget(0, 0)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setAlternatingRowColors(True)
         table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         table.setWordWrap(False)
-        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setVisible(typed)
         table.verticalHeader().setDefaultSectionSize(26)
         return table
 
@@ -2652,8 +2829,36 @@ class MainWindow(QMainWindow):
         dlg.exec_()
 
     # ------------------------------------------------------------------
-    # Actualización desde GitHub (solo cuando la persona la pide)
+    # Actualización desde GitHub: al abrir solo avisa; instala cuando la persona lo pide
     # ------------------------------------------------------------------
+
+    def auto_update_check(self) -> bool:
+        return self._settings is None or self._settings.value("actualizaciones/avisar_al_abrir", True, type=bool)
+
+    def set_auto_update_check(self, enabled: bool) -> None:
+        if self._settings is not None:
+            self._settings.setValue("actualizaciones/avisar_al_abrir", enabled)
+            self._settings.sync()
+
+    def start_update_check(self) -> None:
+        """Averigua en segundo plano si hay una versión nueva. Sin conexión no muestra nada."""
+        if not self.auto_update_check():
+            return
+        found: list[str] = []
+        # Un hilo común, sin Qt: si se cierra la ventana con la consulta en curso, no hay que esperarlo.
+        thread = threading.Thread(target=lambda: found.append(actualizacion.latest_version()), daemon=True)
+        timer = QTimer(self)
+
+        def look() -> None:
+            if thread.is_alive():
+                return
+            timer.stop()
+            if found and found[0] and actualizacion.is_newer(found[0], cqvd.__version__):
+                self.update_notice.show_version(found[0])
+
+        timer.timeout.connect(look)
+        thread.start()
+        timer.start(250)
 
     @staticmethod
     def _can_self_update() -> bool:
@@ -2745,6 +2950,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(owner, "Actualizar", error)
             return
         if not actualizacion.is_newer(info.version, cqvd.__version__):
+            self.update_notice.clear()
             QMessageBox.information(
                 owner, "Actualizar", f"Tenés la última versión ({cqvd.__version__})."
             )
@@ -2945,8 +3151,13 @@ class MainWindow(QMainWindow):
         if self._outcome is not None and self.tabs.currentWidget() is self.tab_results:
             self._show_status(**self._outcome)
             return
+        if self._query_status is not None and self.tabs.currentWidget() is self.query_panel:
+            self._show_status(**self._query_status)
+            return
         note = ""
-        if not self.items:
+        if self.items and self.tabs.currentWidget() is self.query_panel:
+            text = _plural("{n} tabla(s) para consultar.", len(self.items))
+        elif not self.items:
             text = "Agregá archivos .qvd o una carpeta (o arrastralos aquí) para comenzar."
         elif not included:
             text = "Marcá al menos un archivo para convertir."
@@ -3589,6 +3800,7 @@ class MainWindow(QMainWindow):
             self.lbl_stats_msg.setText("Apretá Calcular para ver las estadísticas de los campos de este archivo.")
         self.lbl_stats_msg.setVisible(not stats)
         self.tbl_stats.setRowCount(len(stats or ()))
+        icons = {k: type_icon(k, self.devicePixelRatioF()) for k in TYPE_NAMES} if stats else {}
         for r, s in enumerate(stats or ()):
             # El nombre va en el encabezado de fila: queda fijo al desplazarse hacia la derecha.
             name_item = QTableWidgetItem(s.name)
@@ -3598,6 +3810,11 @@ class MainWindow(QMainWindow):
             for c, (text, tip) in enumerate(_stats_cells(s)):
                 cell = QTableWidgetItem(text)
                 cell.setToolTip(tip or text)
+                if c == 0:  # el tipo se ve como ícono y su nombre, al pasar el mouse
+                    kind = "fecha_hora" if isinstance(s.minimum, datetime.datetime) else s.kind
+                    cell = QTableWidgetItem(icons[kind], "")
+                    cell.setToolTip(TYPE_NAMES[kind])
+                    cell.setData(Qt.AccessibleTextRole, TYPE_NAMES[kind])
                 if 2 <= c <= 11:
                     cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if c == 1:
@@ -3718,6 +3935,7 @@ class MainWindow(QMainWindow):
         if isinstance(data, analisis.Preview):
             self._fill_preview(it, data)
             return
+        self._shown_preview = None
         self.tbl_preview.setRowCount(0)
         self.tbl_preview.setColumnCount(0)
         self.lbl_preview_msg.setVisible(True)
@@ -3761,25 +3979,39 @@ class MainWindow(QMainWindow):
 
     def _fill_preview(self, it: QvdFileItem, data: "analisis.Preview") -> None:
         columns: list[tuple[str, list[Any]]] = []
-        for name, values in zip(data.names, data.columns):
+        types = []
+        for name, values, kind in zip(data.names, data.columns, data.types):
             if name not in it.excluded:
+                types.append(kind)
                 columns.append((name, values))
             if name in it.clean_cols:
+                types.append("string")
                 columns.append((f"{name}_LIMPIO", [cqvd.clean_html_text(v) for v in values]))
         self.lbl_preview_msg.setVisible(data.rows == 0)
         self.lbl_preview_msg.setText(
             "Ninguna fila cumple el filtro." if it.active_filter is not None else "El archivo no tiene filas."
         )
-        self.tbl_preview.setColumnCount(len(columns))
-        self.tbl_preview.setRowCount(data.rows)
-        self.tbl_preview.setHorizontalHeaderLabels([name for name, _values in columns])
+        names = [name for name, _values in columns]
+        if self._shown_preview is not None and self._shown_preview[0] is data and self._shown_preview[1] == names:
+            return  # se llama cada vez que algo cambia en la ventana: no hay que perder el orden elegido
+        self._shown_preview = (data, names)
+        self._fill_data_table(self.tbl_preview, columns)
+        self.tbl_preview.show_types(
+            types, [values for _name, values in columns], "Ordena solo las filas que se ven. No cambia la conversión."
+        )
+
+    def _fill_data_table(self, table: QTableWidget, columns: list[tuple[str, list[Any]]]) -> None:
+        """Muestra filas de datos; cada columna es (nombre, valores)."""
+        table.setColumnCount(len(columns))
+        table.setRowCount(len(columns[0][1]) if columns else 0)
+        table.setHorizontalHeaderLabels([name for name, _values in columns])
         null_font = QFont("Segoe UI", 9)
         null_font.setItalic(True)
         for c, (name, values) in enumerate(columns):
             numeric = any(isinstance(v, (int, float)) for v in values)
             side = Qt.AlignRight if numeric else Qt.AlignLeft
-            self.tbl_preview.horizontalHeaderItem(c).setTextAlignment(side | Qt.AlignVCenter)
-            self.tbl_preview.horizontalHeaderItem(c).setToolTip(name)
+            table.horizontalHeaderItem(c).setTextAlignment(side | Qt.AlignVCenter)
+            table.horizontalHeaderItem(c).setToolTip(name)
             for r, v in enumerate(values):
                 if v is None:
                     cell = QTableWidgetItem("nulo")
@@ -3791,8 +4023,133 @@ class MainWindow(QMainWindow):
                     if isinstance(v, str) and (len(text) > 25 or "\n" in text):
                         cell.setToolTip(_plain_tooltip(text, 1500))
                 cell.setTextAlignment(side | Qt.AlignVCenter)
-                self.tbl_preview.setItem(r, c, cell)
-        self._fit_data_columns(self.tbl_preview)
+                table.setItem(r, c, cell)
+        self._fit_data_columns(table)
+
+    # ------------------------------------------------------------------
+    # Consultas SQL sobre los archivos de la lista
+    # ------------------------------------------------------------------
+
+    def _refresh_query_tables(self) -> None:
+        if self.tabs.currentWidget() is not self.query_panel or self._is_busy():
+            return
+        if [t.header for t in self.query_panel.tables] != [it.header for it in self.items]:
+            try:
+                self.query_panel.set_tables(consultas.make_tables([it.header for it in self.items]))
+            except (OSError, ValueError) as exc:  # el archivo se movió o se dañó después de agregarlo
+                self.query_panel.set_tables([])
+                self.query_panel.show_message(cqvd.describe_error(exc), "error")
+            self._query_status = None
+
+    def _start_query(self, kind: str, title: str, sql: str, func: Callable[..., Any]) -> None:
+        if self._is_busy() or not self.items:
+            return
+        paths = [it.path for it in self.items]
+        self._query_kind = kind
+        self._query_status = None
+        self._show_status("Procesando", f"{title}...")
+        self._set_state(self.progress_bar, "estado", "")
+        self.progress_bar.setRange(0, 0)  # no se puede saber cuánto falta
+        self.query_panel.show_message(f"{title}…")
+        if kind == "ver":
+            self._fill_data_table(self.query_panel.results, [])  # que no quede a la vista el resultado anterior
+        self._stop_delim_scan()
+        # Las cabeceras se leen de nuevo: el archivo pudo cambiar desde que se agregó.
+        worker = QueryWorker(lambda cancel, report: func(consultas.make_tables(paths), cancel, report))
+        self._detect_worker = worker
+        self._detect_task = self.log.begin("Consulta SQL", title, [("query", title)])
+        if sql.strip():
+            self._detect_task.note(sql.strip(), "info", without_values="(texto de la consulta oculto)")
+        self._detect_task.start_step("query")
+        self.txt_log.refresh()
+        worker.progress.connect(self._on_query_progress)
+        worker.finished_task.connect(self._on_query_finished)
+        self._update_action_buttons(detecting=True)
+        worker.start()
+
+    def _run_query(self, sql: str) -> None:
+        self._start_query(
+            "ver", "Ejecutando la consulta", sql,
+            lambda tables, cancel, report: consultas.preview(tables, sql, cancel=cancel, progress=report),
+        )
+
+    def _export_query(self, sql: str, path: Path) -> None:
+        opts = {}
+        if consultas.output_kind(path)[0] == "csv":
+            try:
+                sep = self._resolve_selected_csv_sep()
+            except ValueError as exc:
+                QMessageBox.warning(self, "Separador CSV inválido", str(exc))
+                return
+            opts = {"csv_sep": sep, "csv_quoting": self.cmb_csv_quoting.currentData() or "needed"}
+        self._start_query(
+            "exportar", f"Exportando a {path.name}", sql,
+            lambda tables, cancel, report: consultas.export(tables, sql, path, cancel, report, **opts),
+        )
+
+    def _export_database(self, path: Path) -> None:
+        self._start_query(
+            "base", f"Exportando a {path.name}", "",
+            lambda tables, cancel, report: consultas.export_database(tables, path, cancel, report),
+        )
+
+    def _on_query_progress(self, text: str) -> None:
+        if self._detect_worker is None or self._detect_worker.cancel_event.is_set():
+            return
+        self.lbl_stage.setText(text)
+        if self._detect_task is not None:
+            self._detect_task.start_step("query", detail=text)
+
+    def _on_query_finished(self, result: Any, error: str, cancelled: bool) -> None:
+        self._release_detect_worker()
+        kind, self._query_kind = self._query_kind, ""
+        task, self._detect_task = self._detect_task, None
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        num = cqvd.format_number
+        path = None
+        if cancelled:
+            text, state, badge = "Consulta cancelada.", "", "Cancelado"
+        elif error:
+            text, state, badge = error, "error", "Con errores"
+        else:
+            secs = registro.format_secs(result.seconds)
+            state, badge = ("aviso", "Con avisos") if result.notices else ("ok", "Completado")
+            if kind == "ver":
+                rows = len(result.rows)
+                text = (
+                    f"Primeras {num(rows)} filas, en {secs}. Para tener todas, usá Exportar." if result.more
+                    else _plural("{n} fila(s)", rows) + f", en {secs}."
+                )
+            else:
+                path = result.path
+                text = f"{path.name}: {num(result.rows)} filas, {cqvd._format_size(result.size)}, en {secs}."
+            text = "\n".join([text, *result.notices])
+        if task is not None:
+            if error:
+                task.note(error, registro.ERROR)
+            elif not cancelled:
+                task.end_step("query", registro.OK, text.split("\n")[0])
+                for notice in result.notices:
+                    task.note(notice)
+        self._finish_task(task, cancelled, bool(error), "Terminado sin errores")
+        if self._closing:
+            self.close()
+            return
+        if kind == "ver" and result is not None:
+            columns = [list(v) for v in zip(*result.rows)] or [[] for _ in result.names]
+            self._fill_data_table(self.query_panel.results, list(zip(result.names, columns)))
+            self.query_panel.show_result(result.types, columns, result.more)
+            self._fit_data_columns(self.query_panel.results)
+        self.query_panel.show_message(text, state, path)
+        closing = "Consulta cancelada." if cancelled else "La consulta no se pudo completar." if error else "Consulta terminada."
+        self._query_status = {"badge": badge, "text": closing, "state": state if state == "error" else ""}
+        self._update_action_buttons()
+        self._refresh_extra_views()
+        self._reset_status()
+        if not self._delim_stopped:
+            self._schedule_delim_scan()
+        self._schedule_estimate()
 
     # ------------------------------------------------------------------
     # Tamaño estimado de la salida y espacio libre
@@ -4264,6 +4621,7 @@ class MainWindow(QMainWindow):
         self.btn_inspect.setEnabled(not busy and has_included)
         self.btn_autodetect.setEnabled(not busy and has_included)
         self.btn_cancel.setEnabled(busy)
+        self.query_panel.set_busy(busy)
         self._update_bottom_bar(busy)
         for w_ctrl in (
             self.btn_add_files,
@@ -4279,6 +4637,7 @@ class MainWindow(QMainWindow):
             self.cmb_csv_compression,
             self.cmb_csv_quoting,
             self.btn_update,
+            self.update_notice,
             self.btn_use_sep,
             self.btn_scan_ctl,
             self.chk_recursive,
@@ -4526,6 +4885,8 @@ class MainWindow(QMainWindow):
                 if isinstance(self._detect_worker, StatsWorker)
                 else "Cancelando el conteo de filas..."
                 if isinstance(self._detect_worker, CountWorker)
+                else "Cancelando la consulta..."
+                if isinstance(self._detect_worker, QueryWorker)
                 else "Cancelando la autodetección...",
             ),
         ):
@@ -5257,6 +5618,22 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
     with tempfile.TemporaryDirectory() as tmp_out:
         win.txt_out_dir.setText(tmp_out)
 
+        # Consulta SQL: cuenta las filas y exporta el resultado
+        win.tabs.setCurrentWidget(win.query_panel)
+        table = consultas.ident(win.query_panel.tables[0].name)
+        sql = f"SELECT count(*) AS FILAS FROM {table}"
+        for ask in (lambda: win._run_query(sql), lambda: win._export_query(sql, Path(tmp_out) / "consulta.parquet")):
+            ask()
+            deadline = time.time() + 60
+            while time.time() < deadline and win._detect_worker is not None:
+                QApplication.processEvents()
+                time.sleep(0.02)
+        counted = win.query_panel.results.item(0, 0)
+        if counted is None or counted.text() != str(item.header.no_of_records) or not (Path(tmp_out) / "consulta.parquet").exists():
+            print(f"[SMOKE FAIL] La consulta SQL falló: {win.query_panel.lbl_status.text()}", file=sys.stderr)
+            return 1
+        win.tabs.setCurrentWidget(win.tab_setup)
+
         # 1) Probar conversión Parquet
         loop1 = QEventLoop()
         win.start_batch(inspect_only=False)
@@ -5378,6 +5755,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if remaining:
         win._add_input_paths(remaining)
     win.show()
+    win.start_update_check()
     update = actualizacion.read_result()
     if update is not None:
         QTimer.singleShot(400, lambda: _show_update_result(win, update))

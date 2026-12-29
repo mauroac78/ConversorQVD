@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -98,6 +99,30 @@ def fetch_latest(timeout: float = 15.0) -> ReleaseInfo:
     except ValueError as exc:
         raise UpdateError("GitHub respondió algo que no se pudo leer.") from exc
     return release_from_json(data)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def latest_version(timeout: float = 8.0) -> str:
+    """Número de la última versión publicada, o '' si no se pudo saber. Es la consulta que se hace al abrir.
+
+    Lee a dónde lleva la página de la última versión. No usa la API: GitHub la limita por hora y por conexión, y en una
+    red de trabajo todas las PC comparten la misma.
+    """
+    request = urllib.request.Request(RELEASES_PAGE, headers={"User-Agent": USER_AGENT}, method="HEAD")
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+            target = response.headers.get("Location")
+    except urllib.error.HTTPError as exc:  # sin seguirla, la redirección llega como error
+        target = exc.headers.get("Location")
+        exc.close()
+    except (OSError, ValueError):
+        return ""
+    match = re.search(r"/releases/tag/v?(\d+\.\d+\.\d+)$", target or "")
+    return match[1] if match else ""
 
 
 def download_asset(

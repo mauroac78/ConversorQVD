@@ -29,6 +29,7 @@ import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
 import conversor_qvd as cqvd
+import lector
 
 _CHUNK_ROWS = 500_000
 _CHUNK_TEXT_BYTES = 32 * 1024 * 1024
@@ -292,6 +293,7 @@ class Preview:
     columns: list[list[Any]]
     rows: int
     total_rows: int
+    types: list[str] = field(default_factory=list)  # nombres de Arrow
 
 
 def _prefix_header(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, needed: int) -> cqvd.QvdFieldHeader:
@@ -343,6 +345,7 @@ def preview_rows(
     prev = Preview([fh.name for fh in hdr.fields], [], rows, total)
     if rows == 0:
         prev.columns = [[] for _ in hdr.fields]
+        prev.types = list(lector.guess_types(hdr).values())
         return prev
     with Path(qvd_path).open("rb") as fp:
         mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
@@ -354,7 +357,9 @@ def preview_rows(
             for fh in hdr.fields:
                 if cancel_event is not None and cancel_event.is_set():
                     return None
-                prev.columns.append(_materialize_rows(mm, hdr, fh, cqvd.unpack_field_indices(rec, fh)).to_pylist())
+                values = _materialize_rows(mm, hdr, fh, cqvd.unpack_field_indices(rec, fh))
+                prev.columns.append(values.to_pylist())
+                prev.types.append(str(values.type))
             return prev
         finally:
             _close_map(mm)
