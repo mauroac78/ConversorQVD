@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
 
 import filtros
 
+NO_VALUE = ("empty", "not_empty", "unique")
 _HINTS = {filtros.FECHA: "dd/mm/aaaa", filtros.NUMERO: "número", filtros.TEXTO: "texto a buscar"}
 
 
@@ -30,8 +31,12 @@ class ConditionRow(QWidget):
     changed = pyqtSignal()
     removed = pyqtSignal(object)
 
-    def __init__(self, kinds: dict[str, str], cond: filtros.Condition) -> None:
+    def __init__(
+        self, kinds: dict[str, str], cond: filtros.Condition,
+        operators: dict[str, list[tuple[str, str]]] = filtros.OPERATORS, noun: str = "Condición",
+    ) -> None:
         super().__init__()
+        self._operators, self._noun = operators, noun
         self._kinds = kinds
         self._list_text = cond.value if cond.op == "in" else ""
         lay = QHBoxLayout(self)
@@ -61,7 +66,7 @@ class ConditionRow(QWidget):
         self.btn_remove = QPushButton("×")
         self.btn_remove.setObjectName("GhostBtn")
         self.btn_remove.setFixedWidth(30)
-        self.btn_remove.setToolTip("Quitar esta condición")
+        self.btn_remove.setToolTip(f"Quitar esta {noun.lower()}")
         for widget, stretch in (
             (self.lbl_number, 0), (self.cmb_field, 3), (self.cmb_op, 3), (self.txt_value, 4), (self.lbl_and, 0),
             (self.txt_value2, 4), (self.btn_list, 4), (self.chk_exact, 0), (self.btn_remove, 0),
@@ -86,12 +91,12 @@ class ConditionRow(QWidget):
             (self.txt_value2, "segundo valor"), (self.btn_list, "lista de valores"),
             (self.chk_exact, "coincidencia exacta"), (self.btn_remove, "quitar"),
         ):
-            widget.setAccessibleName(f"Condición {n}: {name}")
+            widget.setAccessibleName(f"{self._noun} {n}: {name}")
 
     def _fill_operators(self, op: str = "") -> None:
         self.cmb_op.blockSignals(True)
         self.cmb_op.clear()
-        for key, label in filtros.OPERATORS[self.kind()]:
+        for key, label in self._operators[self.kind()]:
             self.cmb_op.addItem(label, key)
         self.cmb_op.setCurrentIndex(max(0, self.cmb_op.findData(op)))
         self.cmb_op.blockSignals(False)
@@ -99,14 +104,15 @@ class ConditionRow(QWidget):
 
     def _sync_inputs(self) -> None:
         op, kind = self.cmb_op.currentData(), self.kind()
-        needs_value = op not in ("empty", "not_empty", "in")
+        needs_value = op not in (*NO_VALUE, "in")
         self.txt_value.setVisible(needs_value)
-        self.txt_value.setPlaceholderText(_HINTS[kind])
+        by_length = op in ("length", "max_length")
+        self.txt_value.setPlaceholderText("caracteres" if by_length else _HINTS[kind])
         self.txt_value2.setPlaceholderText(_HINTS[kind])
         self.lbl_and.setVisible(op == "between")
         self.txt_value2.setVisible(op == "between")
         self.btn_list.setVisible(op == "in")
-        self.chk_exact.setVisible(kind == filtros.TEXTO and op not in ("empty", "not_empty"))
+        self.chk_exact.setVisible(kind == filtros.TEXTO and op not in NO_VALUE and not by_length)
         self._show_list_count()
 
     def _show_list_count(self) -> None:
@@ -138,10 +144,10 @@ class ConditionRow(QWidget):
 
     def condition(self) -> filtros.Condition:
         op = self.cmb_op.currentData()
-        value = self._list_text if op == "in" else "" if op in ("empty", "not_empty") else self.txt_value.text()
+        value = self._list_text if op == "in" else "" if op in NO_VALUE else self.txt_value.text()
         return filtros.Condition(
             self.cmb_field.currentText(), op, value, self.txt_value2.text() if op == "between" else "",
-            self.chk_exact.isChecked() and self.kind() == filtros.TEXTO,
+            self.chk_exact.isChecked() and not self.chk_exact.isHidden(),
         )
 
 

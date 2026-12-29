@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 import argparse
 import csv
@@ -2903,6 +2903,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--quality",
+        type=Path,
+        default=None,
+        metavar="INFORME.html",
+        help=(
+            "Con --recipe: comprueba las reglas de calidad de la receta y guarda un informe, sin convertir. Termina con 1 si "
+            "hay errores o reglas sin comprobar; los avisos no cuentan."
+        ),
+    )
+    parser.add_argument(
         "--only-changed",
         action="store_true",
         help="Omitir los QVD que no cambiaron desde la última conversión con las mismas opciones. Usa la constancia.",
@@ -2951,6 +2961,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             parser.error("con --query no se usa " + ", ".join("--" + n.replace("_", "-") for n in extra))
         if not args.inputs:
             parser.error("con --query hay que indicar los archivos .qvd o su carpeta")
+    if args.quality is not None:
+        used = ("recipe", "quality", "log", "inputs", "recursive")
+        extra = [n for n, v in vars(args).items() if n not in used and v != parser.get_default(n)]
+        if args.recipe is None:
+            parser.error("--quality necesita --recipe: las reglas de calidad se guardan en la receta")
+        if extra:
+            parser.error("con --quality no se usa " + ", ".join("--" + n.replace("_", "-") for n in extra))
+        if args.quality.suffix.lower() not in (".html", ".htm"):
+            parser.error("el informe de --quality tiene que terminar en .html")
     if args.log is None:
         return _run_cli(args)
     try:
@@ -2969,6 +2988,43 @@ def main(argv: Optional[list[str]] = None) -> int:
                 code = 1
         log.write(f"Código de salida: {code}\n")
     return code
+
+
+def _run_quality(recipe: Any, qvd_files: list[Path], out_path: Path, incomplete: bool) -> int:
+    """Comprueba las reglas de calidad de la receta y guarda el informe."""
+    import calidad
+
+    reports, failed = [], incomplete
+    for qvd_path in qvd_files:
+        rules = recipe.match(qvd_path).rules
+        if not rules:
+            print(f"[AVISO] La receta no tiene reglas de calidad para {qvd_path.name}.")
+            continue
+        try:
+            report = calidad.check_file(qvd_path, rules)
+        except Exception as exc:
+            print(f"[ERROR] {qvd_path.name}: {describe_error(exc)}", file=sys.stderr)
+            failed = True
+            continue
+        reports.append(report)
+        failed = failed or report.has_errors
+        print(f"\n{qvd_path.name}: {report.summary}")
+        for res in report.results:
+            print(
+                f"  [{calidad.STATE_LABELS[res.state]}] {res.rule.field} {calidad.describe(res.rule, res.kind)}: "
+                f"{calidad.result_text(res, report.rows)}"
+            )
+    if not reports:
+        print("No se comprobó ninguna regla de calidad.", file=sys.stderr)
+        return 1
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        calidad.export_html(reports, out_path)
+    except OSError as exc:
+        print(f"[ERROR] No se pudo guardar el informe: {describe_error(exc)}", file=sys.stderr)
+        return 1
+    print(f"\nInforme: {out_path}")
+    return 1 if failed else 0
 
 
 def _run_cli(args: argparse.Namespace) -> int:
@@ -3055,7 +3111,7 @@ def _run_cli(args: argparse.Namespace) -> int:
             recipe_missing += [f.name for f in recipe.files if f.name not in seen]
         ignored = [p.name for p in qvd_files if recipe.match(p) is None]
         if ignored:
-            print(f"[AVISO] No están en la receta y no se convierten: {', '.join(ignored)}.")
+            print(f"[AVISO] No están en la receta y no se {'comprueban' if args.quality else 'convierten'}: {', '.join(ignored)}.")
         qvd_files = [p for p in qvd_files if recipe.match(p) is not None]
         for name in recipe_missing:
             print(f"[ERROR] No se encontró {name}, que está en la receta.", file=sys.stderr)
@@ -3067,6 +3123,9 @@ def _run_cli(args: argparse.Namespace) -> int:
     print(f"Archivos QVD detectados ({len(qvd_files)}):")
     for f in qvd_files:
         print(f"  - {f}")
+
+    if args.quality is not None:
+        return _run_quality(recipe, qvd_files, args.quality, bool(recipe_missing))
 
     interactive_per_file_auto: set[str] = set()
     clean_html_auto, clean_global_cols, clean_per_file_cols = _parse_clean_html_spec(clean_html_raw)

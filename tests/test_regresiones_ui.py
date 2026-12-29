@@ -1106,10 +1106,10 @@ def test_cli_workers(tmp: Path, chico: Path, grande: Path) -> None:
     assert _csv_de_zip(out / f"{chico.stem}.zip")[0] == [f"{chico.stem}.csv"]
 
 
-def _duck(parquet: Path, sql: str):
+def _duck(parquet: Path, sql: str, params: "list | None" = None):
     import duckdb
 
-    return duckdb.connect().execute(sql.replace("@", f"read_parquet('{parquet.as_posix()}')")).fetchone()
+    return duckdb.connect().execute(sql.replace("@", f"read_parquet('{parquet.as_posix()}')"), params or []).fetchone()
 
 
 def _parquet(qvd: Path, out: Path, **kw) -> Path:
@@ -2805,6 +2805,361 @@ def test_consultas_restos_de_un_corte(tmp: Path, chico: Path, grande: Path) -> N
         with consultas._sandbox(tmp):
             assert len(list(tmp.glob("cqvd_sql_*"))) == 3
     assert list(tmp.glob("cqvd_sql_*")) == [ajena]
+
+
+def test_distribucion_contra_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
+    """Las barras suman todas las filas con dato, y los más frecuentes son los de DuckDB."""
+    for q in (chico, grande):
+        pq_out = _parquet(q, tmp / "out")
+        for s in analisis.compute_field_stats(q):
+            if s.kind != "texto" and s.distinct > 1:
+                assert s.bars and sum(b.count for b in s.bars) == s.rows - s.nulls, s.name
+                assert 2 <= len(s.bars) <= 60 and len({b.label for b in s.bars}) == len(s.bars), s.name
+            for valor, n in s.top:
+                assert _duck(pq_out, f'SELECT count(*) FROM @ WHERE "{s.name}" = ?', [valor])[0] == n, (s.name, valor)
+            assert [n for _v, n in s.top] == sorted((n for _v, n in s.top), reverse=True)
+        meses = {s.name: s for s in analisis.compute_field_stats(q)}["FECHA_ALTA"].bars
+        assert [b.label for b in meses][0] == "2019" and all(
+            _duck(pq_out, f"SELECT count(*) FROM @ WHERE year(FECHA_ALTA) = {b.label}")[0] == b.count for b in meses
+        )
+
+
+def test_distribucion_casos_limite(tmp: Path, chico: Path, grande: Path) -> None:
+    n = 2_000
+    q = crear_qvd(tmp / "D.qvd", {
+        # Un valor absurdo no aplasta el resto del gráfico: queda en una barra aparte.
+        "IMPORTE": ("REAL", [float(i % 100) + 0.5 for i in range(n - 1)] + [1e12]),
+        "FECHA": ("DATE", [45_292 + i % 366 for i in range(n - 1)] + [2_958_465]),  # 2024 y 31/12/9999
+        "DIA": ("DATE", [45_292 + i % 10 for i in range(n)]),
+        "NACE": ("DATE", [18_264 + (i * 17) % 25_000 for i in range(n)]),
+        "UNICO": ("FIX", [7] * n),
+        "ENORME": ("REAL", [1e300 if i % 2 else -1e300 for i in range(n)]),
+        "SIGNO": ("FIX", [i % 7 - 3 for i in range(n)]),
+        "TEXTO": ("UNKNOWN", [f"cliente {i}" for i in range(n)]),
+        "LARGO": ("UNKNOWN", ["x" * 5000 if i % 2 else "y" for i in range(n)]),
+    })
+    s = {x.name: x for x in analisis.compute_field_stats(q)}
+    imp = s["IMPORTE"].bars
+    assert imp[-1].tail and imp[-1].count == 1 and len(imp) > 10 and sum(b.count for b in imp) == n, imp
+    fec = s["FECHA"].bars
+    assert [b.label for b in fec[:12]] == [f"{m:02d}/2024" for m in range(1, 13)] and fec[-1].tail and fec[-1].count == 1, fec
+    assert [b.label for b in s["DIA"].bars] == [f"{d:02d}/01/2024" for d in range(1, 11)] and s["DIA"].bars[0].count == 200
+    assert s["NACE"].bars[0].detail.count(" a ") == 1 and sum(b.count for b in s["NACE"].bars) == n
+    assert s["UNICO"].bars == [] and s["UNICO"].top == [(7, n)]
+    assert s["ENORME"].top and isinstance(s["ENORME"].bars, list)
+    assert [(b.label, b.count) for b in s["SIGNO"].bars][0] == ("-3", 286)
+    assert s["TEXTO"].top == [] and s["TEXTO"].bars == [], "si ninguno se repite no hay más frecuentes"
+    assert max(len(v) for v, _ in s["LARGO"].top) == 301, "los textos largos se recortan"
+
+
+def _datos_calidad(dst: Path) -> Path:
+    n = 400
+    return crear_qvd(dst, {
+        "ID": ("FIX", [1 if i < 3 else i for i in range(n)]),
+        "EDAD": ("FIX", [-4 if i == 5 else None if i == 6 else 20 + i % 60 for i in range(n)]),
+        "ALTA": ("DATE", [109_575 if i == 9 else 45_000 + i for i in range(n)]),  # una fecha del año 2200
+        "ESTADO": ("UNKNOWN", ["Activo", "Baja", "activo", " "] * (n // 4)),
+        "CODIGO": ("UNKNOWN", ["AB12"] * (n - 2) + ["ABC123", "ñandú"]),
+        "VACIO": ("UNKNOWN", [None] * n),
+    })
+
+
+def test_calidad_reglas(tmp: Path, chico: Path, grande: Path) -> None:
+    import calidad
+    from calidad import Rule
+
+    q = _datos_calidad(tmp / "PERSONAS.qvd")
+
+    def probar(*args, **kw):
+        res = calidad.check_file(q, [Rule(*args, **kw)]).results[0]
+        assert not res.problem, res.problem
+        return res.failed, res.examples
+
+    assert probar("ID", "unique") == (3, [(1, 3)])
+    assert probar("ID", "not_empty") == (0, [])
+    assert probar("EDAD", "not_empty") == (1, [])
+    assert probar("EDAD", "ge", "0") == (1, [(-4, 1)]), "la fila vacía no cuenta como negativa"
+    assert probar("EDAD", "between", "0", "50")[0] == sum(1 for i in range(400) if i != 6 and (i == 5 or 20 + i % 60 > 50))
+    assert probar("ALTA", "between", "01/01/1900", "hoy")[0] == 1 and probar("ALTA", "le", "Hoy")[0] == 1
+    assert probar("ESTADO", "not_empty") == (100, []), "un texto con solo espacios está vacío"
+    assert probar("ESTADO", "in", "Activo\nBaja") == (0, [])
+    assert probar("ESTADO", "in", "Activo\nBaja", exact=True) == (100, [("activo", 100)])
+    assert probar("CODIGO", "length", "4") == (2, [("ABC123", 1), ("ñandú", 1)]), "el largo se cuenta en caracteres"
+    assert probar("CODIGO", "max_length", "5") == (1, [("ABC123", 1)])
+    assert probar("CODIGO", "starts", "AB")[0] == 1
+    assert probar("VACIO", "not_empty")[0] == 400 and probar("VACIO", "unique")[0] == 0
+
+    rep = calidad.check_file(q, [
+        Rule("ID", "unique"), Rule("EDAD", "ge", "0", severity="aviso"), Rule("ID", "not_empty"), Rule("NO_ESTA", "unique"),
+        Rule("EDAD", "contains", "x"),
+    ])
+    assert [r.state for r in rep.results] == ["error", "aviso", "ok", "sin_comprobar", "sin_comprobar"]
+    assert rep.summary == "1 error · 1 aviso · 2 sin comprobar · 1 regla cumplida" and rep.has_errors
+    assert not calidad.check_file(q, [Rule("EDAD", "ge", "0", severity="aviso")]).has_errors, "un aviso no es un error"
+    con, sin = tmp / "con.html", tmp / "sin.html"
+    calidad.export_html([rep], con)
+    calidad.export_html([rep], sin, examples=False)
+    assert "«-4» (1)" in con.read_text(encoding="utf-8") and "«" not in sin.read_text(encoding="utf-8").split("<table>")[1]
+    ev = cqvd.threading.Event()
+    ev.set()
+    assert calidad.check_file(q, [Rule("ID", "unique")], ev) is None
+    for regla in (Rule("ID", "contains", "1"), Rule("EDAD", "ge", "x"), Rule("CODIGO", "length", "4,5"), Rule("X", "unique")):
+        try:
+            calidad.validate_rule(regla, {"ID": "numero", "EDAD": "numero", "CODIGO": "texto"})
+        except ValueError:
+            continue
+        raise AssertionError(regla)
+
+
+def test_calidad_sugerencias(tmp: Path, chico: Path, grande: Path) -> None:
+    import calidad
+
+    q = _datos_calidad(tmp / "PERSONAS.qvd")
+    sug = {(r.field, r.check): r for r in calidad.suggest_rules(analisis.compute_field_stats(q))}
+    assert sug["ID", "not_empty"].severity == "error" and sug["ID", "unique"].severity == "aviso"
+    assert sug["EDAD", "not_empty"].severity == "aviso" and sug["EDAD", "ge"].severity == "aviso"
+    assert sug["ALTA", "between"].value2 == "hoy"
+    assert not any(c == "VACIO" for c, _ in sug)
+    rep = calidad.check_file(q, sug.values())
+    assert not rep.count("sin_comprobar"), [r.problem for r in rep.results]
+    # Lo sugerido sobre el catálogo también se puede comprobar.
+    otro = calidad.suggest_rules(analisis.compute_field_stats(chico))
+    assert otro and not calidad.check_file(chico, otro).count("sin_comprobar")
+
+
+def test_calidad_en_recetas(tmp: Path, chico: Path, grande: Path) -> None:
+    import calidad
+    import recetas
+
+    q = _datos_calidad(tmp / "PERSONAS.qvd")
+    reglas = [calidad.Rule("ID", "unique"), calidad.Rule("EDAD", "between", "0", "120", severity="aviso"),
+              calidad.Rule("ESTADO", "in", "Activo\nBaja", exact=True)]
+    receta = recetas.Recipe("Control", [recetas.FileRecipe(q.name, str(q), rules=reglas)], str(tmp / "sal"))
+    ruta, informe = tmp / "control.receta.json", tmp / "inf" / "calidad.html"
+    recetas.save(receta, ruta)
+    assert recetas.load(ruta) == receta
+    codigo, texto = cli("--recipe", ruta, "--quality", informe)
+    assert codigo == 1 and "2 errores · 1 aviso" in texto and informe.exists(), texto
+    assert not (tmp / "sal").exists(), "controlar no convierte"
+    receta.files[0].rules = reglas[1:2]
+    recetas.save(receta, ruta)
+    assert cli("--recipe", ruta, "--quality", informe)[0] == 0, "con solo avisos termina bien"
+    # Una regla sobre un campo que ya no está no frena la conversión.
+    receta.files[0].rules = [calidad.Rule("NO_ESTA", "unique")]
+    recetas.save(receta, ruta)
+    assert cli("--recipe", ruta)[0] == 0 and (tmp / "sal" / "PERSONAS.parquet").exists()
+    assert cli("--recipe", ruta, "--quality", informe)[0] == 1
+    assert cli(q, "--quality", informe)[0] == 2 and cli("--recipe", ruta, "--quality", tmp / "x.txt")[0] == 2
+    datos = json.loads(ruta.read_text(encoding="utf-8"))
+    for mal in ({"campo": "ID", "regla": "inventada"}, {"campo": "ID", "regla": "unique", "gravedad": "grave"},
+                {"regla": "unique"}, {"campo": "ID", "regla": "unique", "otra": 1}):
+        datos["archivos"][0]["calidad"] = [mal]
+        try:
+            recetas.from_dict(datos)
+        except recetas.RecipeError:
+            continue
+        raise AssertionError(mal)
+
+
+def test_comparar_estadisticas(tmp: Path, chico: Path, grande: Path) -> None:
+    base = {"ID": ("FIX", list(range(100))), "MONTO": ("REAL", [float(i) + 0.5 for i in range(100)]),
+            "NOTA": ("UNKNOWN", ["a"] * 100), "VIEJO": ("FIX", [1] * 100)}
+    a = analisis.compute_field_stats(crear_qvd(tmp / "A.qvd", base))
+    assert all(d.status == "Igual" for d in analisis.compare_stats(a, a))
+    otro = {"NOTA": ("UNKNOWN", ["a"] * 80 + [None] * 20), "ID": ("FIX", list(range(1, 101))),
+            "MONTO": ("UNKNOWN", ["x"] * 100), "NUEVO": ("FIX", [1] * 100)}
+    d = {x.name: x for x in analisis.compare_stats(a, analisis.compute_field_stats(crear_qvd(tmp / "B.qvd", otro)))}
+    assert {n: x.status for n, x in d.items()} == {
+        "ID": "Cambió", "MONTO": "Revisar", "NOTA": "Revisar", "VIEJO": "Solo en el primero", "NUEVO": "Solo en el segundo",
+    }
+    assert "Nulos: 0 % → 20 %" in d["NOTA"].notes and "Mínimo: 0 → 1" in d["ID"].notes and d["MONTO"].notes[0] == "Tipo: Número → Texto"
+
+
+def test_informacion_tecnica(tmp: Path, chico: Path, grande: Path) -> None:
+    q = tmp / "T.qvd"
+    raw = chico.read_bytes()
+    origen = (b"<QvBuildNo>50500</QvBuildNo><CreatorDoc>C:\\demo\\ventas.qvw</CreatorDoc><Lineage><LineageInfo><Discriminator>"
+              b"RESIDENT T;</Discriminator><Statement>SELECT 1 &lt; 2</Statement></LineageInfo></Lineage></QvdTableHeader>")
+    q.write_bytes(raw.replace(b"</QvdTableHeader>", origen, 1))
+    info = analisis.technical_info(q)
+    general = dict(info.general)
+    assert general["Filas"] == "1.200" and general["Documento que lo generó"].endswith("ventas.qvw")
+    assert info.lineage == [("RESIDENT T;", "SELECT 1 < 2")]
+    assert [f[0] for f in info.fields][:2] == ["COD_PRODUCTO", "DESCRIPCION"] and info.fields[1][2] == "640"
+    assert all(len(f) == len(analisis.TECH_HEADERS) for f in info.fields)
+    assert "Documento que lo generó" not in dict(analisis.technical_info(chico).general), "lo que falta no se muestra"
+
+
+def _ventanas_abiertas(gui_mod) -> list:
+    """Reemplaza `exec_` en las ventanas de datos: se guardan sin esperar a que alguien las cierre."""
+    abiertas: list = []
+    for clase in (gui_mod.FieldExplorer, gui_mod.CompareDialog, gui_mod.TechnicalDialog):
+        clase.exec_ = lambda self: (self.show(), app.processEvents(), abiertas.append(self), 0)[-1]
+    return abiertas
+
+
+def test_vista_calidad(tmp: Path, chico: Path, grande: Path) -> None:
+    import calidad
+
+    q = _datos_calidad(tmp / "PERSONAS.qvd")
+    w = ventana(tmp / "s", q, chico)
+    w.resize(1040, 700)
+    w.tbl_files.selectRow(0)
+    w.view_buttons[gui.QUALITY_VIEW].click()
+    panel = w.quality_panel
+    assert panel.lbl_empty.isVisible() and w.btn_add_rule.isVisible() and not w.btn_check.isEnabled()
+    assert not w.txt_field_filter.isVisible() and not w.btn_add_condition.isVisible() and not w.btn_calc_stats.isVisible()
+    # Una regla incompleta dice qué falta y no deja comprobar.
+    w.btn_add_rule.click()
+    fila = panel.rows[0]
+    fila.line.cmb_field.setCurrentText("EDAD")
+    fila.line.cmb_op.setCurrentIndex(fila.line.cmb_op.findData("ge"))
+    assert not w.btn_check.isEnabled() and "Falta el número" in fila.lbl_result.text()
+    fila.line.txt_value.setText("0")
+    assert w.btn_check.isEnabled() and w.items[0].rules == [calidad.Rule("EDAD", "ge", "0")]
+    w.btn_check.click()
+    assert w._is_busy() and not panel.isEnabled()
+    esperar(lambda: w._detect_worker is None)
+    assert panel.rows[0] is fila, "no se rearma mientras se usa"
+    assert fila.lbl_result.property("estado") == "error" and "1 fila no cumple" in fila.lbl_result.text() and "«-4»" in fila.lbl_result.text()
+    assert panel.lbl_status.text() == "1 error" and w.btn_quality_report.isEnabled()
+    assert "EDAD es mayor o igual a 0" in w._log_full_text()
+    # El informe se guarda con o sin ejemplos.
+    for ejemplos in (True, False):
+        panel.chk_examples.setChecked(ejemplos)
+        QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(tmp / "c.html"), "Página HTML (*.html)"))
+        w.btn_quality_report.click()
+        assert mensajes[-1][0] == "Exportado" and ("«-4»" in (tmp / "c.html").read_text(encoding="utf-8")) == ejemplos
+    # Al cambiar una regla, su resultado deja de valer.
+    fila.cmb_severity.setCurrentIndex(1)
+    assert fila.lbl_result.text() == "" and not w.btn_quality_report.isEnabled() and "Comprobar" in panel.lbl_status.text()
+    # Sugerir calcula las estadísticas si hace falta, y no repite lo que ya está.
+    w.btn_suggest.click()
+    esperar(lambda: w._detect_worker is None)
+    reglas = [(r.field, r.check) for r in w.items[0].rules]
+    assert len(reglas) > 4 and len(set(reglas)) == len(reglas) == len(panel.rows) and reglas[0] == ("EDAD", "ge")
+    w.btn_suggest.click()
+    assert len(panel.rows) == len(reglas) and w.lbl_stage.text() == "No hay más reglas para sugerir."
+    app.processEvents()
+    ancho = panel.scroll.viewport().width()
+    assert all(f.line.btn_remove.mapTo(panel.scroll, f.line.btn_remove.rect().topRight()).x() < ancho for f in panel.rows), \
+        "en la ventana más chica se ve el botón de quitar"
+    # Cada archivo tiene sus reglas.
+    w.tbl_files.selectRow(1)
+    assert panel.rows == [] and w.items[1].rules == []
+    w.tbl_files.selectRow(0)
+    assert len(panel.rows) == len(reglas)
+    panel.rows[0].line.btn_remove.click()
+    assert len(w.items[0].rules) == len(reglas) - 1
+    # Viajan en la receta y no cambian la conversión.
+    w.items[1].included = False
+    receta = w._build_recipe("r")
+    assert receta.files[0].rules == w.items[0].rules and not w.items[0].is_partial
+    w2 = ventana(tmp / "s2")
+    gui.recetas.save(receta, tmp / "r.receta.json")
+    w2._open_recipe(tmp / "r.receta.json")
+    assert w2.items[0].rules == w.items[0].rules
+    # Una regla sobre un campo que no está se conserva y se avisa.
+    w.items[0].rules = [calidad.Rule("OTRO", "unique"), calidad.Rule("ID", "not_empty")]
+    w._refresh_extra_views()
+    assert len(panel.rows) == 1 and "OTRO" in panel.lbl_status.text()
+    panel.rows[0].cmb_severity.setCurrentIndex(1)
+    assert {r.field for r in w.items[0].rules} == {"OTRO", "ID"}
+
+
+def test_calidad_cancelar_y_cerrar(tmp: Path, chico: Path, grande: Path) -> None:
+    import calidad
+
+    w = ventana(tmp / "s", grande)
+    w.tbl_files.selectRow(0)
+    w.view_buttons[gui.QUALITY_VIEW].click()
+    w.items[0].rules = [calidad.Rule(f.name, "not_empty") for f in w.items[0].header.fields]
+    w._refresh_extra_views()
+    w.btn_check.click()
+    w._cancel_batch()
+    esperar(lambda: w._detect_worker is None)
+    assert w.items[0].quality is None and "cancelada" in w.lbl_stage.text(), w.lbl_stage.text()
+    w._confirm_close = lambda: True
+    w.btn_check.click()
+    w.close()
+    esperar(lambda: not w.isVisible())
+
+
+def test_vista_graficos_y_comparar(tmp: Path, chico: Path, grande: Path) -> None:
+    from PyQt5.QtCore import QPoint
+
+    otro = crear_qvd(tmp / "OTRO.qvd", {"ORDEN": ("FIX", [1, 2, None, None]), "NUEVO": ("UNKNOWN", ["a", "b", "c", "d"])})
+    w = ventana(tmp / "s", chico, otro)
+    abiertas = _ventanas_abiertas(gui)
+    w.tbl_files.selectRow(0)
+    w.view_buttons[1].click()
+    assert not w.btn_charts.isEnabled() and w.btn_compare.isEnabled()
+    w._show_charts()
+    assert abiertas == [], "sin estadísticas no hay gráficos"
+    # Comparar calcula lo que falte de los dos archivos y abre la ventana una sola vez.
+    w._fill_compare_menu()
+    accion, = w.menu_compare.actions()
+    assert accion.text() == "Con OTRO.qvd"
+    accion.trigger()
+    esperar(lambda: abiertas and w._detect_worker is None)
+    d = abiertas.pop()
+    filas = {d.table.item(r, 0).text(): d.table.item(r, 1).text() for r in range(d.table.rowCount())}
+    assert filas["ORDEN"] == "Revisar" and filas["NUEVO"] == "Solo en el segundo" and filas["VIGENTE"] == "Solo en el primero"
+    assert d.table.item(0, 0).text() == "ORDEN", "primero, los campos que están en los dos"
+    visibles = lambda: {d.table.item(r, 0).text() for r in range(d.table.rowCount()) if not d.table.isRowHidden(r)}  # noqa: E731
+    total = len(filas)
+    for i, (cuantos, esperado) in enumerate(((total, set(filas)), (1, {"ORDEN"}), (0, set()), (total - 2, set(filas) - {"ORDEN", "NUEVO"}),
+                                             (1, {"NUEVO"}))):
+        assert d.cmb_show.itemText(i).endswith(f"({cuantos})") and d.cmb_show.model().item(i).isEnabled() == (cuantos > 0)
+        d.cmb_show.setCurrentIndex(i)
+        assert visibles() == esperado, d.cmb_show.itemText(i)
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(tmp / "dif.csv"), "CSV para Excel (*.csv)"))
+    w._export_comparison(d.diffs, "a.qvd", "b.qvd")
+    lineas = (tmp / "dif.csv").read_text(encoding="utf-8-sig").splitlines()
+    assert lineas[0] == "Primer archivo;a.qvd" and lineas[3].startswith("Campo;Resultado;Qué cambió;Tipo (1.º);Tipo (2.º)")
+    assert len(lineas) == 4 + len(d.diffs) and len({len(x.split(";")) for x in lineas[3:4]}) == 1
+    # Gráficos: abre en el campo elegido, sin volver a leer el archivo.
+    fila = [f.name for f in w.items[0].header.fields].index("FECHA_ALTA")
+    w.tbl_stats.cellDoubleClicked.emit(fila, 2)
+    g = abiertas.pop()
+    assert g.lbl_name.text() == "FECHA_ALTA" and g.histogram.isVisible() and g.top_values.isVisible()
+    assert "2019" in g.histogram.accessibleDescription() and "filas" in g.histogram._tip(0)
+    assert g.histogram._bar_at(QPoint(g.histogram.width() // 2, 5)) >= 0 and g.histogram._bar_at(QPoint(0, 5)) == -1
+    g.lst_fields.setCurrentRow(0)  # COD_PRODUCTO: nunca se repite
+    assert g.histogram.isVisible() and not g.top_values.isVisible() and "Ningún valor se repite" in g.lbl_none.text()
+    for r in range(g.lst_fields.count()):
+        g.lst_fields.setCurrentRow(r)
+        assert not g.grab().isNull()
+    # Información técnica.
+    w._show_technical()
+    x = abiertas.pop()
+    assert x.table.rowCount() == len(w.items[0].header.fields) and "1.200" in x.browser.toPlainText()
+    x._copy()
+    assert "COD_PRODUCTO\tFIX" in app.clipboard().text()
+    for ventana_abierta in (d, g, x):
+        ventana_abierta.close()
+
+
+def test_ventanas_sin_boton_de_ayuda(tmp: Path, chico: Path, grande: Path) -> None:
+    """Ninguna ventana secundaria muestra el «?» de Qt, que no hace nada."""
+    from PyQt5.QtWidgets import QInputDialog, QProgressDialog
+
+    w = ventana(tmp / "s", chico)
+    w.tabs.setCurrentWidget(w.query_panel)  # carga la lista de tablas
+    stats = analisis.compute_field_stats(chico)
+    ventanas = [
+        gui.HelpDialog(w), gui.FieldDialog(w, "A", "A", None, lambda _n, _m: ""), gui.FieldExplorer(w, "x", stats),
+        gui.CompareDialog(w, ("a", stats), ("b", stats), None),
+        gui.TechnicalDialog(w, chico, analisis.technical_info(chico)),
+        panel_consulta.PickDialog(w, "x", w.query_panel.tables, True), QProgressDialog(w), QInputDialog(w), QMessageBox(w),
+    ]
+    propias = {c for m in list(sys.modules.values()) if getattr(m, "__file__", None)
+               and Path(m.__file__).parent == Path(gui.__file__).parent
+               for c in vars(m).values() if isinstance(c, type) and issubclass(c, gui.QDialog) and c.__module__ == m.__name__}
+    assert propias <= {type(v) for v in ventanas}, "hay una ventana nueva sin revisar"
+    for v in ventanas:
+        assert not v.windowFlags() & Qt.WindowContextHelpButtonHint, type(v).__name__
+        v.close()
 
 
 def main() -> int:

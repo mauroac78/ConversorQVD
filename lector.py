@@ -103,16 +103,8 @@ def _xml_text(parent: ET.Element, tag: str, default: str = "") -> str:
     return node.text.strip()
 
 
-def parse_qvd_header(path: Path) -> QvdHeader:
-    """Lee la cabecera XML terminada en byte NUL (\x00) del archivo QVD.
-
-    Args:
-        path: Ruta al archivo .qvd de origen.
-
-    Returns:
-        Instancia QvdHeader con los offsets absolutos de símbolos/registros y los campos.
-    """
-    file_size = path.stat().st_size
+def read_header_xml(path: Path) -> bytes:
+    """XML del comienzo del QVD, que termina en un byte NUL."""
     hdr_bytes = bytearray()
     with path.open("rb") as fp:
         # Leemos en bloques de 64 KiB hasta hallar el \x00 que separa el XML de los símbolos.
@@ -123,10 +115,23 @@ def parse_qvd_header(path: Path) -> QvdHeader:
             nul_idx = chunk.find(b"\x00")
             if nul_idx != -1:
                 hdr_bytes.extend(chunk[:nul_idx])
-                break
+                return bytes(hdr_bytes)
             hdr_bytes.extend(chunk)
             if len(hdr_bytes) > 64 * 1024 * 1024:
                 raise QvdCorruptError(f"Cabecera XML inesperadamente grande (>64 MiB) en {path}")
+
+
+def parse_qvd_header(path: Path) -> QvdHeader:
+    """Lee la cabecera XML terminada en byte NUL (\x00) del archivo QVD.
+
+    Args:
+        path: Ruta al archivo .qvd de origen.
+
+    Returns:
+        Instancia QvdHeader con los offsets absolutos de símbolos/registros y los campos.
+    """
+    file_size = path.stat().st_size
+    hdr_bytes = read_header_xml(path)
 
     # Inmediatamente después del \x00 comienzan las tablas de símbolos (offset base 0 en XML).
     symbol_base_offset = len(hdr_bytes) + 1

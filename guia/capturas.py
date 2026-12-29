@@ -73,6 +73,10 @@ def guardar(w, nombre, marcas, recorte=None) -> None:
     t.esperar(lambda: not any(it.included for it in w.items) or w._estimated is not None or w._is_busy()
               or w.lbl_estimate.text().startswith("No se pudo"))
     pausa()
+    guardar_ventana(w, nombre, marcas, recorte)
+
+
+def guardar_ventana(w, nombre, marcas, recorte=None) -> None:
     pix = w.grab()
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
@@ -148,8 +152,35 @@ w.view_buttons[1].click()
 w.btn_calc_stats.click()
 t.esperar(lambda: w._detect_worker is None)
 guardar(w, "13_estadisticas", [
-    w.view_buttons[1], w.btn_calc_stats, encabezado(w.tbl_stats, 1), encabezado(w.tbl_stats, 3), w.btn_export_stats,
+    w.view_buttons[1], w.btn_calc_stats, encabezado(w.tbl_stats, 1), encabezado(w.tbl_stats, 3), w.btn_charts,
+    w.btn_compare, w.btn_export_stats,
 ], recorte=QRect(0, 96, 1260, 400))
+
+# 22 · Gráficos de un campo
+actual = w._current_item()
+explorar = gui.FieldExplorer(w, actual.path.name, w._stats[w._scan_key(actual.path)], "FECHA_ALTA")
+explorar.resize(860, 640)
+explorar.show()
+pausa()
+guardar_ventana(explorar, "22_graficos", [explorar.lst_fields, explorar.histogram, explorar.lbl_top])
+explorar.close()
+
+# 23 · Reglas de calidad
+w.view_buttons[gui.QUALITY_VIEW].click()
+R_ = gui.calidad.Rule
+actual.rules = [
+    R_("COD_PRODUCTO", "unique"), R_("PRECIO", "ge", "1000", severity="aviso"),
+    R_("FECHA_ALTA", "between", "01/01/2019", "hoy"),
+]
+w._refresh_extra_views()
+w.btn_check.click()
+t.esperar(lambda: w._detect_worker is None)
+fila = w.quality_panel.rows[1]
+guardar(w, "23_calidad", [
+    w.view_buttons[gui.QUALITY_VIEW], w.btn_add_rule, w.btn_suggest, w.btn_check, fila.cmb_severity, fila.lbl_result,
+    w.btn_quality_report,
+], recorte=QRect(0, 96, 1260, 460))
+actual.rules = []
 w.view_buttons[2].click()
 t.esperar(lambda: w.tbl_preview.rowCount() > 0)
 guardar(w, "14_previa", [w.view_buttons[2], w.tbl_preview], recorte=QRect(0, 96, 1260, 400))

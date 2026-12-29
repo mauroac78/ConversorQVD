@@ -1,5 +1,20 @@
 # Cambios de ConversorQVD
 
+## 1.1.0 (29/12/2026)
+
+- **Gráficos de cada campo:** en **Estadísticas**, el botón **Gráficos…** o un doble clic muestran la distribución de números y fechas, y los 20 valores más frecuentes. Las fechas se agrupan por día, mes o año, según cuánto abarcan. Los valores muy alejados se juntan en una barra aparte para que no aplasten el resto.
+- **Reglas de calidad:** la vista **Calidad** indica qué tiene que cumplir cada campo: no está vacío, no se repite, está entre dos valores o en una lista, tiene cierto largo, y otras. Cada regla es un **error** o un **aviso**. **Comprobar** cuenta las filas que no cumplen, con ejemplos.
+- **Sugerir reglas:** propone algunas según las estadísticas del archivo.
+- **Informe de calidad** en una página HTML, con o sin ejemplos de valores.
+- **Fechas relativas:** en una regla, `hoy` es la fecha en que se comprueba.
+- **Reglas en las recetas:** se guardan con el resto de la configuración. En la línea de comandos, `--recipe` con `--quality INFORME.html` las comprueba sin convertir y termina con `1` si hay errores.
+- **Comparar estadísticas** de dos archivos de la lista: campos que faltan, tipos, nulos, mínimos, máximos y promedios que cambiaron. Se exporta a CSV.
+- **Información técnica** (menú **Más**): quién generó el QVD, cuándo, de dónde salieron los datos y cuánto ocupa cada campo.
+- **Ventanas:** se quitó de la barra de título el botón «?», que no hacía nada.
+- **Estadísticas en HTML:** el archivo exportado incluye el detalle de cada campo.
+- **Recetas:** una receta con reglas de calidad necesita esta versión o una posterior. Las demás siguen sirviendo.
+- **Motor:** módulos `calidad.py`, `panel_calidad.py`, `graficos.py` y `ventanas_datos.py`. Las conversiones no cambian.
+
 ## 1.0.0 (29/12/2026)
 
 - **Consultar:** la pestaña **2. Consultar** ejecuta SQL sobre los QVD de la lista, sin convertirlos. Cada archivo es una tabla. Solo se leen los archivos y los campos que la consulta usa.

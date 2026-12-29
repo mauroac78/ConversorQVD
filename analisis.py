@@ -17,6 +17,7 @@ import mmap
 import os
 import shutil
 import threading
+import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,11 +39,24 @@ _SAMPLE_TARGET_BYTES = 4 * 1024 * 1024
 _SAMPLE_MAX_ROWS = 20_000
 _SAMPLE_SPOTS = 64  # muchas zonas chicas: el largo de los textos varía a lo largo del archivo
 PREVIEW_ROWS = 100
+TOP_VALUES = 20  # valores más frecuentes que se guardan de cada campo
+_TOP_CHARS = 300
+_BARS = 18  # barras que se buscan en un histograma
 
 
 # ============================================================================
 # 1. Estadísticas por campo
 # ============================================================================
+
+
+@dataclass(frozen=True)
+class Bar:
+    """Un tramo del histograma."""
+
+    label: str          # corto, para el eje
+    detail: str         # tramo completo, para leerlo
+    count: int
+    tail: bool = False  # junta los valores alejados del resto
 
 
 @dataclass
@@ -66,6 +80,18 @@ class FieldStats:
     empties: Optional[int] = None   # filas con texto de largo 0 (no son nulos)
     top_value: Any = None           # None si ningún valor se repite
     top_count: int = 0
+    top: list[tuple[Any, int]] = field(default_factory=list)  # más frecuentes; vacío si ningún valor se repite
+    bars: list[Bar] = field(default_factory=list)  # solo números y fechas
+
+    @property
+    def repeated(self) -> list[tuple[Any, int]]:
+        """Los más frecuentes que aparecen en más de una fila."""
+        return [(v, n) for v, n in self.top if n > 1]
+
+    @property
+    def icon_kind(self) -> str:
+        """Clase de dato para el ícono: distingue las fechas con hora."""
+        return "fecha_hora" if isinstance(self.minimum, datetime.datetime) else self.kind
 
     @property
     def null_pct(self) -> float:
@@ -113,12 +139,120 @@ def _numeric_stats(st: FieldStats, values: np.ndarray, counts: np.ndarray, date_
     if date_type is not None:
         conv = cqvd._serial_days_to_date if pa.types.is_date32(date_type) else cqvd._serial_days_to_datetime
         st.minimum, st.maximum = conv(float(lo)), conv(float(hi))
+        st.bars = _date_bars(np.floor(values.astype(np.float64)).astype(np.int64) - cqvd.QLIK_EPOCH_OFFSET_DAYS, counts)
         return
     st.minimum, st.maximum = lo.item(), hi.item()
     st.median = _weighted_median(values, counts)
     st.mean = float(np.dot(values.astype(np.float64), counts.astype(np.float64)) / counts.sum())
     st.zeros = int(counts[values == 0].sum())
     st.negatives = int(counts[values < 0].sum())
+    st.bars = _number_bars(values, counts)
+
+
+def _bar_window(values: np.ndarray, counts: np.ndarray) -> tuple[float, float]:
+    """Tramo que muestra el histograma: todo o, si hay valores muy alejados, donde está el 99 % de las filas."""
+    order = np.argsort(values, kind="stable")
+    acc = np.cumsum(counts[order], dtype=np.int64)
+    lo, hi = float(values[order[0]]), float(values[order[-1]])
+    a = float(values[order[np.searchsorted(acc, 0.005 * acc[-1], side="right")]])
+    b = float(values[order[min(np.searchsorted(acc, 0.995 * acc[-1], side="left"), len(order) - 1)]])
+    return (a, b) if b > a and hi - lo > 5 * (b - a) else (lo, hi)
+
+
+def _bin_counts(bins: np.ndarray, counts: np.ndarray, first: int, last: int) -> tuple[int, np.ndarray, int]:
+    """Filas por tramo, y las que quedan antes y después."""
+    inside = (bins >= first) & (bins <= last)
+    main = np.bincount((bins[inside] - first).astype(np.int64), weights=counts[inside], minlength=last - first + 1)
+    return int(counts[bins < first].sum()), main.astype(np.int64), int(counts[bins > last].sum())
+
+
+def _number_bars(values: np.ndarray, counts: np.ndarray) -> list[Bar]:
+    lo, hi = _bar_window(values, counts)
+    if not hi > lo or not np.isfinite(hi - lo):
+        return []
+    raw = (hi - lo) / _BARS
+    power = 10.0 ** np.floor(np.log10(raw))
+    whole = values.dtype.kind in "iu" or bool((values == np.floor(values)).all())
+    step = next(m * power for m in (1, 2, 5, 10) if m * power >= raw * 0.999)
+    if whole:
+        step = max(1.0, round(step))
+    first, last = int(np.floor(lo / step + 1e-9)), int(np.floor(hi / step + 1e-9))
+    # Con números enormes y casi iguales, los tramos no se distinguen.
+    if last - first > 3 * _BARS or first * step + step == first * step:
+        return []
+    before, main, after = _bin_counts(np.floor(values / step + 1e-9), counts, first, last)
+
+    def text(edge: int) -> str:
+        return format_value(round(edge * step, 10))
+
+    def detail(edge: int) -> str:
+        if whole and step == 1:
+            return text(edge)
+        if whole:
+            return f"de {text(edge)} a {format_value(int(edge * step + step - 1))}"
+        return f"desde {text(edge)} hasta menos de {text(edge + 1)}"
+
+    bars = [Bar(text(first + i), detail(first + i), int(n)) for i, n in enumerate(main)]
+    if before:
+        bars.insert(0, Bar(f"< {text(first)}", f"menores que {text(first)}", before, True))
+    if after:
+        bars.append(Bar(f"≥ {text(last + 1)}", f"desde {text(last + 1)}", after, True))
+    return bars
+
+
+def _date_bars(days: np.ndarray, counts: np.ndarray) -> list[Bar]:
+    """Filas por día, mes, año o grupo de años, según cuánto abarcan. `days` se cuenta desde 1970."""
+    lo, hi = _bar_window(days, counts)
+    if not hi > lo:
+        return []
+    dates = days.astype("datetime64[D]")
+    limits = np.array([int(lo), int(hi)]).astype("datetime64[D]")
+    if hi - lo <= 31:
+        unit, step = "D", 1
+    elif hi - lo <= 366 * 3:
+        unit, step = "M", 1
+    else:
+        years = (hi - lo) / 365.25
+        unit, step = "Y", next((m for m in (1, 2, 5, 10, 20, 50, 100, 500) if years / m <= 2 * _BARS), 1000)
+    base = 1970 if unit == "Y" else 0
+
+    def number(values: np.ndarray) -> np.ndarray:
+        return (values.astype(f"datetime64[{unit}]").astype(np.int64) + base) // step
+
+    first, last = (int(v) for v in number(limits))
+    before, main, after = _bin_counts(number(dates), counts, first, last)
+
+    def text(edge: int) -> str:
+        if unit == "Y":
+            return str(edge * step)
+        iso = str(np.datetime64(edge, unit))
+        return "/".join(reversed(iso.split("-")))
+
+    def detail(edge: int) -> str:
+        return f"{edge * step} a {edge * step + step - 1}" if step > 1 else text(edge)
+
+    bars = [Bar(text(first + i), detail(first + i), int(n)) for i, n in enumerate(main)]
+    if before:
+        bars.insert(0, Bar(f"< {text(first)}", f"antes de {text(first)}", before, True))
+    if after:
+        bars.append(Bar(f"> {text(last)}", f"después de {detail(last).split(' a ')[-1]}", after, True))
+    return bars
+
+
+def top_indices(counts: np.ndarray, limit: int, at_least: int = 1) -> np.ndarray:
+    """Posiciones de los valores más repetidos; entre iguales, el que aparece primero."""
+    found = np.flatnonzero(counts >= at_least)
+    if found.size > limit:
+        edge = np.partition(counts[found], found.size - limit)[found.size - limit]
+        above = found[counts[found] > edge]
+        found = np.concatenate([above, found[counts[found] == edge][: limit - above.size]])
+    return found[np.argsort(-counts[found].astype(np.int64), kind="stable")]
+
+
+def read_values(col: cqvd.PreparedColumn, indices: np.ndarray, chars: int = _TOP_CHARS) -> list[Any]:
+    """Valores de la tabla de símbolos, con los textos recortados."""
+    values = cqvd.materialize_column_chunk(col, indices.astype(np.int64)).to_pylist()
+    return [v[:chars] + "…" if isinstance(v, str) and len(v) > chars else v for v in values]
 
 
 def _length_stats(st: FieldStats, chunks: Iterable[tuple[np.ndarray, np.ndarray]]) -> None:
@@ -268,6 +402,8 @@ def _fill_stats(
             st.kind = "fecha"
             if pairs:
                 st.minimum, st.maximum = min(v for v, _ in pairs), max(v for v, _ in pairs)
+                days = np.array([v.toordinal() - datetime.date(1970, 1, 1).toordinal() for v, _ in pairs], dtype=np.int64)
+                st.bars = _date_bars(days, np.array([c for _, c in pairs], dtype=np.int64))
         elif pairs:
             st.kind = "numero"
             _numeric_stats(st, np.array([v for v, _ in pairs]), np.array([c for _, c in pairs]), None)
@@ -278,6 +414,119 @@ def _fill_stats(
     if cnt[top] > 1:
         st.top_count = int(cnt[top])
         st.top_value = cqvd.materialize_column_chunk(col, np.array([top], dtype=np.int64))[0].as_py()
+        best = top_indices(cnt, TOP_VALUES)
+        st.top = [(v, int(cnt[i])) for v, i in zip(read_values(col, best), best) if v is not None]
+
+
+# ============================================================================
+# Comparación de estadísticas entre dos archivos
+# ============================================================================
+
+
+@dataclass
+class FieldDiff:
+    """Un campo en dos archivos. `first` o `second` es None si en ese archivo no está."""
+
+    name: str
+    first: Optional[FieldStats]
+    second: Optional[FieldStats]
+    notes: list[str] = field(default_factory=list)  # qué cambió; vacío si las estadísticas son iguales
+    notable: bool = False  # conviene mirarlo
+
+    @property
+    def status(self) -> str:
+        if self.first is None or self.second is None:
+            return "Solo en el segundo" if self.first is None else "Solo en el primero"
+        return "Revisar" if self.notable else "Cambió" if self.notes else "Igual"
+
+
+def _relative_change(a: Optional[float], b: Optional[float]) -> float:
+    if a is None or b is None or a == b:
+        return 0.0
+    return abs(b - a) / max(abs(a), abs(b))
+
+
+def compare_stats(first: list[FieldStats], second: list[FieldStats]) -> list[FieldDiff]:
+    """Compara campo por campo. Estadísticas iguales no aseguran que los datos lo sean."""
+    others = {s.name: s for s in second}
+    out: list[FieldDiff] = []
+    for a in first:
+        b = others.pop(a.name, None)
+        diff = FieldDiff(a.name, a, b)
+        out.append(diff)
+        if b is None:
+            diff.notes.append("No está en el segundo archivo")
+            diff.notable = True
+            continue
+        if a.kind != b.kind:
+            diff.notes.append(f"Tipo: {KIND_LABELS[a.kind]} → {KIND_LABELS[b.kind]}")
+            diff.notable = True
+        if (a.nulls, a.rows) != (b.nulls, b.rows) and round(a.null_pct, 2) != round(b.null_pct, 2):
+            diff.notes.append(f"Nulos: {format_value(round(a.null_pct, 2))} % → {format_value(round(b.null_pct, 2))} %")
+            diff.notable |= abs(a.null_pct - b.null_pct) >= 5
+        if a.distinct != b.distinct:
+            diff.notes.append(f"Distintos: {format_value(a.distinct)} → {format_value(b.distinct)}")
+        if a.kind == b.kind:
+            for label, va, vb in (("Mínimo", a.minimum, b.minimum), ("Máximo", a.maximum, b.maximum)):
+                if va != vb:
+                    diff.notes.append(f"{label}: {format_value(va) or '—'} → {format_value(vb) or '—'}")
+            if a.mean != b.mean:
+                diff.notes.append(f"Promedio: {format_value(a.mean) or '—'} → {format_value(b.mean) or '—'}")
+                diff.notable |= _relative_change(a.mean, b.mean) >= 0.5
+            if (a.len_min, a.len_max) != (b.len_min, b.len_max):
+                diff.notes.append(
+                    f"Largo: {format_value(a.len_min)} a {format_value(a.len_max)} → "
+                    f"{format_value(b.len_min)} a {format_value(b.len_max)}"
+                )
+    out += [FieldDiff(b.name, None, b, ["No está en el primer archivo"], True) for b in others.values()]
+    return out
+
+
+# ============================================================================
+# Información técnica
+# ============================================================================
+
+
+@dataclass
+class TechnicalInfo:
+    """Lo que el encabezado del QVD dice de sí mismo."""
+
+    general: list[tuple[str, str]]
+    fields: list[tuple[str, ...]]  # en el orden de TECH_HEADERS
+    lineage: list[tuple[str, str]]  # origen y sentencia con que se cargó
+
+
+TECH_HEADERS = ("Campo", "Formato", "Valores distintos", "Peso de los valores", "% del archivo", "Bits por fila", "Etiquetas", "Comentario")
+
+
+def technical_info(path: Path) -> TechnicalInfo:
+    hdr = cqvd.parse_qvd_header(Path(path))
+    root = ET.fromstring(lector.read_header_xml(Path(path)).decode("utf-8", errors="replace"))
+
+    def text(tag: str, node: Any = root) -> str:
+        return (node.findtext(tag) or "").strip()
+
+    number, rows_bytes = cqvd.format_number, hdr.no_of_records * hdr.record_byte_size
+    general = [
+        ("Archivo", str(hdr.path)), ("Tabla", hdr.table_name),
+        ("Creado (UTC)", text("CreateUtcTime")), ("Versión de QlikView o Qlik Sense", text("QvBuildNo")),
+        ("Documento que lo generó", text("CreatorDoc")), ("Comentario", text("Comment")),
+        ("Tamaño", f"{cqvd._format_size(hdr.file_size)} ({number(hdr.file_size)} bytes)"),
+        ("Filas", number(hdr.no_of_records)), ("Campos", number(len(hdr.fields))),
+        ("Bytes por fila", number(hdr.record_byte_size)),
+        ("Peso de las filas", cqvd._format_size(rows_bytes)),
+        ("Peso de los valores distintos", cqvd._format_size(sum(f.length for f in hdr.fields))),
+    ]
+    comments = [text("Comment", node) for node in root.findall(".//QvdFieldHeader")]
+    fields = [
+        (
+            f.name, f.number_format_type, number(f.no_of_symbols), cqvd._format_size(f.length),
+            number(100 * f.length / max(1, hdr.file_size), 1), number(f.bit_width), ", ".join(f.tags), comment,
+        )
+        for f, comment in zip(hdr.fields, comments)
+    ]
+    lineage = [(text("Discriminator", n), text("Statement", n)) for n in root.findall(".//LineageInfo")]
+    return TechnicalInfo([(k, v) for k, v in general if v], fields, [pair for pair in lineage if any(pair)])
 
 
 # ============================================================================
@@ -586,6 +835,48 @@ def export_stats_csv(stats: list[FieldStats], out_path: Path) -> None:
         writer.writerows(_export_row(s, thousands=False) for s in stats)
 
 
+def export_diff_csv(diffs: list[FieldDiff], out_path: Path, first: str, second: str) -> None:
+    """La comparación, con el valor de cada archivo en columnas separadas."""
+    metrics = list(range(1, len(EXPORT_HEADERS)))
+    with open(out_path, "w", newline="", encoding="utf-8-sig") as fp:
+        writer = csv.writer(fp, delimiter=";")
+        writer.writerow(["Primer archivo", first])
+        writer.writerow(["Segundo archivo", second])
+        writer.writerow([])
+        writer.writerow(
+            ["Campo", "Resultado", "Qué cambió", *(f"{EXPORT_HEADERS[i]} ({n}.º)" for i in metrics for n in (1, 2))]
+        )
+        for d in diffs:
+            rows = [_export_row(s, thousands=False) if s is not None else [""] * len(EXPORT_HEADERS) for s in (d.first, d.second)]
+            writer.writerow([d.name, d.status, "; ".join(d.notes), *(row[i] for i in metrics for row in rows)])
+
+
+def _export_details(stats: list[FieldStats]) -> str:
+    """Los gráficos de cada campo como tablas con barras, que se leen igual sin color."""
+    esc, parts = html.escape, []
+
+    def block(title: str, rows: list[tuple[str, int]], total: int) -> str:
+        top = max((n for _t, n in rows), default=0) or 1
+        lines = "".join(
+            f'<tr class="d"><td class="v">{esc(t if len(t) <= 80 else t[:80] + "…") or "(vacío)"}</td><td class="b"><i style="width:{100 * n / top:.1f}%"></i></td>'
+            f"<td class=n>{cqvd.format_number(n)}</td><td class=n>{cqvd.format_number(100 * n / max(1, total), 1)} %</td></tr>"
+            for t, n in rows
+        )
+        return f'<div><h3>{title}</h3><table class="g">{lines}</table></div>'
+
+    for s in stats:
+        used = s.rows - s.nulls
+        blocks = []
+        if s.bars:
+            title = "Filas por fecha" if s.kind == "fecha" else "Distribución de los valores"
+            blocks.append(block(title, [(b.detail, b.count) for b in s.bars], used))
+        if s.repeated:
+            blocks.append(block("Valores más frecuentes", [(format_value(v), n) for v, n in s.repeated[:10]], used))
+        if blocks:
+            parts.append(f'<details><summary>{esc(s.name)}</summary><div class="gs">{"".join(blocks)}</div></details>')
+    return "<h2>Detalle por campo</h2>\n" + "\n".join(parts) if parts else ""
+
+
 def export_stats_html(stats: list[FieldStats], out_path: Path, title: str) -> None:
     """Página autónoma, sin recursos externos, para documentar o compartir."""
     esc = html.escape
@@ -612,12 +903,21 @@ th, td {{ border: 1px solid #D5DBD8; padding: 5px 9px; text-align: left; vertica
 th {{ background: #E3EFE8; white-space: nowrap; }}
 td.n {{ text-align: right; white-space: nowrap; }}
 tr:nth-child(even) td {{ background: #F6F8F7; }}
+h2 {{ font-size: 16px; color: #175236; margin: 24px 0 8px; }}
+h3 {{ font-size: 13px; margin: 8px 0 6px; }}
+summary {{ cursor: pointer; padding: 5px 0; font-weight: 600; }}
+.gs {{ display: flex; flex-wrap: wrap; gap: 32px; padding: 0 0 16px 16px; }}
+table.g td {{ border: 0; padding: 2px 8px 2px 0; background: none; }}
+td.v {{ max-width: 280px; overflow-wrap: anywhere; }}
+td.b {{ width: 220px; }}
+td.b i {{ display: block; height: 14px; min-width: 2px; background: #2F8A5B; border-radius: 0 4px 4px 0; }}
 </style></head><body>
 <h1>Estadísticas de {esc(title)}</h1>
 <p>{rows} filas · {len(stats)} campos · ConversorQVD {esc(cqvd.__version__)} · {datetime.datetime.now():%d/%m/%Y %H:%M}</p>
 <div class="tabla"><table><thead><tr>{head}</tr></thead><tbody>
 {body}
 </tbody></table></div>
+{_export_details(stats)}
 </body></html>
 """,
         encoding="utf-8",

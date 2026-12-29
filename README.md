@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 1.0.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.1.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -30,6 +30,8 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Consultar sin convertir:** SQL sobre uno o varios QVD (pestaña **2. Consultar** o `--query`), con consultas de ejemplo, cruces sugeridos y unión de archivos con los mismos campos. El resultado se exporta a Parquet, CSV o DuckDB. Las consultas no tienen acceso a otros archivos.
 - **Recetas y automatización:** una receta (`.receta.json`) guarda los archivos, los campos, los filtros y las opciones de salida. Se repite desde la ventana o con `--recipe`, también desde una tarea programada. Si a un QVD le falta un campo de la receta, no se convierte y se avisa.
 - **Solo lo que cambió y constancia:** `--only-changed` omite los QVD que siguen iguales; `--receipt` deja una constancia con SHA-256, filas, filtros y nivel de verificación.
+- **Reglas de calidad:** qué tiene que cumplir cada campo (no está vacío, no se repite, está entre dos valores, está en una lista, tiene cierto largo…), con cuántas filas no cumplen, ejemplos e informe HTML. Distingue errores de avisos, y las reglas se guardan en la receta.
+- **Gráficos, comparación e información técnica:** distribución y valores más frecuentes de cada campo, diferencias de estadísticas entre dos archivos, y origen y peso de cada campo del QVD.
 - **Estadísticas y vista previa sin convertir:** distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada campo, con exportación a CSV o HTML, y las primeras 100 filas. También estima el tamaño de la salida y avisa si puede no entrar en el disco.
 - **Registro de ejecución:** pasos, tiempos, avisos y errores de cada tarea, con avance en vivo; se puede copiar o guardar.
 - **Verificación automática contra QVD y resumen de campos:** valida encabezados y una muestra de filas contra los bytes crudos del QVD, o todas las filas y campos con `--verify-full` (en la ventana, **Verificar todas las filas**). El resultado siempre indica qué nivel se usó. También muestra la tabla completa de columnas, nulos y recomendaciones.
@@ -53,6 +55,10 @@ ConversorQVD/
 ├── filtros.py                 # Filtro de filas: condiciones, fórmula y evaluación
 ├── panel_filtro.py            # Panel de la vista Filtrar
 ├── dialogos.py                # Ventana «Cambiar campo»
+├── calidad.py                 # Reglas de calidad: comprobación, sugerencias e informe
+├── panel_calidad.py           # Panel de la vista Calidad
+├── graficos.py                # Histograma y valores más frecuentes
+├── ventanas_datos.py          # Ventanas de gráficos, comparación e información técnica
 ├── consultas.py               # Consultas SQL sobre los QVD, cruces y exportación
 ├── panel_consulta.py          # Pestaña «2. Consultar»
 ├── recetas.py                 # Recetas: guardar, leer y aplicar una configuración
@@ -123,6 +129,15 @@ Código de salida: `0` si todo salió bien o no había cambios, `1` si algún ar
 
 `--only-changed` compara el tamaño y la fecha del QVD, las opciones, el nivel de verificación y el tamaño de la salida con los de la constancia. Si se borra la constancia, el archivo se vuelve a convertir.
 
+### Control de calidad
+
+```powershell
+# Comprobar las reglas de la receta y guardar el informe, sin convertir
+.\ConversorQVD-consola.exe --recipe C:\recetas\ventas.receta.json --quality C:\informes\ventas.html
+```
+
+Las reglas se arman en la vista **Calidad** y se guardan con la receta. Termina con `0` si no hay errores, aunque haya avisos, y con `1` si hay algún error, una regla que no se pudo comprobar o un archivo que falta. El informe incluye ejemplos de los valores que no cumplen: tenelo en cuenta antes de compartirlo. Una conversión con `--recipe` no comprueba las reglas.
+
 ### Consultas SQL
 
 ```powershell
@@ -155,6 +170,7 @@ Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del no
 | `--dual` | `CAMPO=texto`, `numero` o `ambos`: qué exportar de un campo que guarda número y texto. Se puede repetir. | `texto` |
 | `--query` | Consulta SQL o archivo `.sql` sobre los QVD indicados. Con `-o`, guarda el resultado en ese archivo. | — |
 | `--recipe` | Receta a ejecutar. No se combina con las opciones que ya guarda la receta. | — |
+| `--quality` | Con `--recipe`: comprueba las reglas de calidad y guarda el informe `.html`, sin convertir. | — |
 | `--only-changed` | Omitir los QVD que no cambiaron. | Desactivado |
 | `--receipt` | Guardar `<nombre>.constancia.json` junto a cada salida. | Desactivado |
 | `--log` | Agregar todo lo que se muestra a un archivo de texto. | — |

@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+import calidad
 import conversor_qvd as cqvd
 import filtros
 
@@ -37,6 +38,7 @@ class FileRecipe:
     row_filter: Optional[filtros.RowFilter] = None
     renames: dict[str, str] = field(default_factory=dict)
     duals: dict[str, str] = field(default_factory=dict)
+    rules: list[calidad.Rule] = field(default_factory=list)  # no cambian la conversión: se comprueban aparte
 
     @property
     def is_partial(self) -> bool:
@@ -143,6 +145,8 @@ def to_dict(recipe: Recipe) -> dict[str, Any]:
             item["renombrar"] = f.renames
         if f.duals:
             item["numero_o_texto"] = f.duals
+        if f.rules:
+            item["calidad"] = [calidad.to_dict(r) for r in f.rules]
         files.append(item)
     out = {k: v for k, v in asdict(recipe).items() if k not in ("name", "files")}
     return {
@@ -195,7 +199,8 @@ def _file_from_dict(data: Any) -> FileRecipe:
     if not isinstance(data, dict) or not isinstance(data.get("archivo"), str) or not data["archivo"].strip():
         raise RecipeError("Falta el nombre de un archivo.")
     _reject_unknown(
-        data, ("archivo", "ruta", "campos", "exportar", "limpiar_html", "filtro", "renombrar", "numero_o_texto"),
+        data, ("archivo", "ruta", "campos", "exportar", "limpiar_html", "filtro", "renombrar", "numero_o_texto",
+         "calidad"),
         data["archivo"],
     )
     export = None if data.get("exportar", "todos") == "todos" else _names(data, "exportar")
@@ -223,9 +228,16 @@ def _file_from_dict(data: Any) -> FileRecipe:
     duals = _text_map(data, "numero_o_texto")
     if not set(duals.values()) <= set(DUAL_MODES):
         raise RecipeError(f"«numero_o_texto» admite {', '.join(DUAL_MODES)}.")
+    try:
+        rules = [calidad.from_dict(r) for r in _typed(data, "calidad", list, [])]
+    except RecipeError:
+        raise
+    except ValueError as exc:
+        raise RecipeError(str(exc)) from None
     return FileRecipe(
         data["archivo"].strip(), _typed(data, "ruta", str, ""), _names(data, "campos"), export, _names(data, "limpiar_html"),
         row_filter, _text_map(data, "renombrar"), {k: v for k, v in duals.items() if v != "texto"},
+        rules,
     )
 
 

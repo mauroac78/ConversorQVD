@@ -44,6 +44,7 @@ CUERPO = f"""
     <li><b>Limpiar textos con código HTML</b>, como notas o comentarios con <code>&lt;p&gt;</code> o
     <code>&lt;br&gt;</code>, para que se lean como texto común.</li>
     <li><b>Exportar solo una parte:</b> las columnas y las filas que elijas.</li>
+    <li><b>Controlar la calidad de los datos:</b> campos vacíos, valores repetidos o fechas imposibles.</li>
     <li><b>Consultar los archivos</b> sin convertirlos: contar, buscar duplicados y cruzar dos o más.</li>
     <li><b>Repetir una conversión</b> siempre igual, con una receta guardada, incluso de forma programada.</li>
     <li><b>Describir cada columna:</b> qué tipo de dato tiene, cuántos valores vacíos hay y cuál sería el tipo
@@ -128,6 +129,9 @@ CUERPO = f"""
       "<b>Aviso:</b> señala los campos vacíos, los que tienen un solo valor y los que podrían ser clave, porque no "
       "se repiten nunca.",
       "<b>Nulos:</b> cantidad de filas sin valor y su porcentaje.",
+      "<b>Gráficos…</b> muestra cada campo dibujado. También se abre con doble clic en un campo.",
+      "<b>Comparar</b> busca diferencias con las estadísticas de otro archivo de la lista: campos que faltan, más "
+      "valores vacíos u otro promedio. Sirve para ver si la versión de este mes se parece a la anterior.",
       "<b>Exportar…</b> guarda la tabla en CSV, para Excel, o en una página HTML.",
   )}
   <table class="etiquetas">
@@ -136,6 +140,17 @@ CUERPO = f"""
     <tr><td><b>Textos</b></td><td>Largo del texto más corto y del más largo, en caracteres, y textos vacíos.</td></tr>
     <tr><td><b>Todos</b></td><td>Valores distintos, nulos y el valor que más se repite.</td></tr>
   </table>
+  <h3>Los gráficos de un campo</h3>
+  {img("22_graficos", "Cuándo se dieron de alta los productos.", "720px")}
+  {leyenda(
+      "Elegí el <b>campo</b> en la lista, con el mouse o con las flechas del teclado.",
+      "La <b>distribución</b> muestra cuántas filas hay en cada tramo de números o en cada período. Dejá el mouse sobre "
+      "una barra para ver el dato exacto.",
+      "Los <b>valores más frecuentes</b>, hasta 20, con su cantidad de filas y su porcentaje.",
+  )}
+  <p>Si hay valores muy alejados del resto, como una fecha del año 9999, se juntan en una <b>barra más clara</b> en la punta.
+  Suelen ser errores de carga: vale la pena mirarlos.</p>
+  <h3>Las primeras filas</h3>
   {img("14_previa", "Vista previa de las primeras 100 filas.")}
   {leyenda(
       "<b>Vista previa</b> lee las primeras filas en el momento, sin convertir.",
@@ -144,6 +159,10 @@ CUERPO = f"""
       "Si marcaste una columna para limpiar, también aparece su versión <b>_LIMPIO</b>. Dejá el mouse sobre un "
       "texto largo para leerlo completo.",
   )}
+  <h3>De dónde salió el archivo</h3>
+  <p>En <b>Campos</b>, el menú <b>Más → Información técnica…</b> muestra cuándo se generó el QVD, qué documento de QlikView
+  lo creó, de dónde salieron los datos y cuánto ocupa cada campo. Muestra lo que el archivo trae anotado: puede faltar
+  algún dato.</p>
   <div class="nota">Las estadísticas exportadas incluyen valores reales, como el mínimo, el máximo y el más
   frecuente. Tenelo en cuenta antes de compartirlas.</div>
 </section>
@@ -429,6 +448,40 @@ CUERPO = f"""
   </ul>
 </section>
 
+<section id="calidad">
+  <h2>Controlar la calidad de los datos <span class="opcional">opcional</span></h2>
+  <p>En la vista <b>Calidad</b> se escribe qué tiene que cumplir cada campo, y la aplicación cuenta las filas que no lo
+  cumplen. No cambia los datos ni la conversión.</p>
+  {img("23_calidad", "Reglas comprobadas sobre un archivo de productos.")}
+  {leyenda(
+      "<b>Calidad</b> abre las reglas del archivo seleccionado.",
+      "<b>+ Regla</b> agrega una: elegí el campo, qué tiene que cumplir y el valor.",
+      "<b>Sugerir</b> propone algunas según los datos. Revisalas: que hoy se cumplan no significa que siempre tengan que "
+      "cumplirse.",
+      "<b>Comprobar</b> revisa todas las filas del archivo, aunque haya un filtro.",
+      "<b>Si no se cumple:</b> elegí si es un error o un aviso.",
+      "<b>Resultado:</b> cuántas filas no cumplen y algunos ejemplos.",
+      "<b>Informe…</b> guarda todo en una página HTML. Destildá <b>Ejemplos en el informe</b> si no querés mostrar datos.",
+  )}
+  <h3>¿Error o aviso?</h3>
+  <table class="etiquetas">
+    <tr><td><b>Error</b></td><td>El dato no debería existir. Por ejemplo, un número de cliente repetido o una edad
+    negativa.</td></tr>
+    <tr><td><b>Aviso</b></td><td>Conviene revisarlo, pero puede ser correcto. Por ejemplo, un importe negativo, que puede ser
+    una devolución.</td></tr>
+  </table>
+  <h3>Lo que conviene saber</h3>
+  <ul>
+    <li>Las filas <b>vacías</b> solo cuentan en la regla <b>no está vacío</b>. Un texto con solo espacios se considera
+    vacío.</li>
+    <li>En las fechas podés escribir <b>hoy</b>: siempre es la fecha en que se comprueba.</li>
+    <li>Las reglas se guardan en la <a href="#recetas">receta</a>, y así se repiten sobre el archivo del mes siguiente. Una
+    receta con reglas se abre con la versión 1.1.0 o una posterior.</li>
+    <li>También se pueden comprobar sin abrir la aplicación, con <code>ConversorQVD-consola.exe</code> y la opción
+    <code>--quality</code>. Está explicado en el <a href="https://github.com/mauroac78/ConversorQVD#control-de-calidad">README</a>.</li>
+  </ul>
+</section>
+
 <section id="recetas">
   <h2>Repetir una conversión con recetas <span class="opcional">opcional</span></h2>
   <p>Una <b>receta</b> guarda toda la configuración: los archivos incluidos, sus campos, nombres y filtros, la limpieza de
@@ -567,6 +620,14 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.1.0</span><time>29 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Gráficos</b> de cada campo: distribución de números y fechas, y valores más frecuentes.</li>
+        <li><b>Reglas de calidad</b> con errores y avisos, sugerencias e informe para compartir. Se guardan en la receta.</li>
+        <li><b>Comparar</b> las estadísticas de dos archivos.</li>
+        <li><b>Información técnica</b> del QVD: quién lo generó, cuándo y de dónde salieron los datos.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.0.0</span><time>29 de diciembre de 2026</time></header>
       <ul>
         <li><b>Pestaña Consultar:</b> preguntas en SQL sobre uno o varios archivos, sin convertirlos.</li>
@@ -685,7 +746,7 @@ CUERPO = f"""
 INDICE = [
     ("que-es", "¿Qué es?"), ("abrir", "Antes de empezar"), ("paso1", "1 · Agregar archivos"),
     ("conocer", "Conocer los datos"), ("paso2", "2 · Limpiar HTML"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
-    ("paso5", "5 · Revisar resultados"), ("consultar", "Consultar"), ("recetas", "Recetas"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
+    ("paso5", "5 · Revisar resultados"), ("consultar", "Consultar"), ("calidad", "Calidad de datos"), ("recetas", "Recetas"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
     ("actualizar", "Actualizar"), ("atajos", "Atajos de teclado"), ("versiones", "Historial de versiones"),
 ]
 
@@ -807,13 +868,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet o CSV, paso a paso.</p>
-  <span class="version">Versión 1.0.0</span>
+  <span class="version">Versión 1.1.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.0.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.1.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

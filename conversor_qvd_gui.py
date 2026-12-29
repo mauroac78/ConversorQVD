@@ -13,7 +13,6 @@ import argparse
 import csv
 import ctypes
 import dataclasses
-import datetime
 import html
 import io
 import mmap
@@ -99,6 +98,7 @@ if str(_APP_DIR) not in sys.path:
 
 import actualizacion  # noqa: E402
 import analisis  # noqa: E402
+import calidad  # noqa: E402
 import constancia  # noqa: E402
 import consultas  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
@@ -115,10 +115,15 @@ from panel_consulta import (  # noqa: E402
     paint_type,
     type_icon,
 )
+from panel_calidad import QualityPanel  # noqa: E402
 from panel_filtro import FilterPanel  # noqa: E402
+from ventanas_datos import CompareDialog, FieldExplorer, TechnicalDialog  # noqa: E402
 
 
 CONSOLE_EXE = "ConversorQVD-consola.exe"
+
+# Qt agrega un botón «?» a la barra de título de todas las ventanas secundarias; acá no hace nada.
+QApplication.setAttribute(Qt.AA_DisableWindowContextHelpButton, True)
 
 # ============================================================================
 # 1. Utilidades, redirección segura de consola y estilos modernos
@@ -679,7 +684,12 @@ class HelpDialog(QDialog):
               arrastrá archivos/carpetas desde el Explorador hacia la ventana.</li>
               <li><b>Conocer los datos (opcional):</b> arriba de la tabla de campos, <i>Estadísticas</i> calcula
               distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada
-              campo, y permite exportarlos a CSV o HTML. <i>Vista previa</i> muestra las primeras 100 filas.</li>
+              campo, y permite exportarlos a CSV o HTML. <i>Gráficos…</i> muestra la distribución y los valores más
+              frecuentes; <i>Comparar</i>, las diferencias con otro archivo. <i>Vista previa</i> muestra las primeras
+              100 filas. <i>Más → Información técnica…</i> dice quién generó el archivo y de dónde salieron los datos.</li>
+              <li><b>Controlar la calidad (opcional):</b> en <i>Calidad</i>, agregá lo que cada campo tiene que cumplir, o
+              usá <i>Sugerir</i>. <i>Comprobar</i> cuenta las filas que no cumplen e <i>Informe…</i> guarda el resultado.
+              En una fecha podés escribir <code>hoy</code>. Las reglas no cambian la conversión.</li>
               <li><b>Exportar solo una parte (opcional):</b> en <i>Campos</i>, destildá <i>Exportar</i> en los que
               no necesites. En <i>Filtrar</i>, agregá condiciones para elegir las filas: fechas, números o textos que
               contienen una palabra. Se combinan con todas, alguna o una fórmula, por ejemplo
@@ -1194,6 +1204,48 @@ QLabel#lbl_filter_status[estado="ok"] {
 QLabel#lbl_filter_status[estado="aviso"] {
     color: #8A4B00;
 }
+QFrame#RuleRow {
+    background-color: transparent;
+    border: none;
+    border-bottom: 1px solid #E3E8E5;
+}
+QLabel#RuleResult {
+    color: #52605A;
+}
+QLabel#RuleResult[estado="ok"] {
+    color: #1F6B45;
+}
+QLabel#RuleResult[estado="aviso"], QLabel#RuleResult[estado="sin_comprobar"] {
+    color: #8A4B00;
+}
+QLabel#RuleResult[estado="error"] {
+    color: #A32018;
+    font-weight: 600;
+}
+QWidget#ChartPage {
+    background-color: #FFFFFF;
+}
+QWidget#ChartPage QLabel {
+    background-color: transparent;
+}
+QListWidget#FieldList {
+    background-color: #FFFFFF;
+    border: 1px solid #C3CBC7;
+    outline: none;
+}
+QListWidget#FieldList::item {
+    padding: 4px;
+    color: #14211B;
+}
+QListWidget#FieldList::item:selected {
+    background-color: #D5E8DD;
+    color: #14211B;
+}
+QLabel#ChartTitle {
+    color: #175236;
+    font-size: 13pt;
+    font-weight: 600;
+}
 QLabel#EmptyMsg {
     color: #52605A;
     background-color: transparent;
@@ -1286,6 +1338,8 @@ class QvdFileItem:
     renames: dict[str, str] = field(default_factory=dict)  # nombre original: nombre en la salida
     duals: dict[str, str] = field(default_factory=dict)  # campos de los que se exporta el número o ambos
     dual_fields: set[str] = field(default_factory=set)  # campos que guardan número y texto
+    rules: list[calidad.Rule] = field(default_factory=list)  # reglas de calidad; no cambian la conversión
+    quality: Optional[calidad.Report] = None  # última comprobación de las reglas
     matched: Optional[Any] = None  # filas que cumplen el filtro actual (None: sin contar)
 
     @property
@@ -1330,7 +1384,7 @@ class QvdFileItem:
     def to_recipe(self) -> recetas.FileRecipe:
         return recetas.FileRecipe(
             self.path.name, os.path.abspath(self.path), [fh.name for fh in self.header.fields], self.export_cols,
-            self.ordered_clean_cols, self.active_filter, dict(self.renames), dict(self.duals),
+            self.ordered_clean_cols, self.active_filter, dict(self.renames), dict(self.duals), list(self.rules),
         )
 
     def apply_recipe(self, recipe: recetas.FileRecipe) -> None:
@@ -1339,6 +1393,7 @@ class QvdFileItem:
         self.clean_cols = {fh.name for fh in self.header.fields if fh.name in recipe.clean and not self.clean_blocker(fh)}
         self.row_filter = recipe.row_filter or filtros.RowFilter()
         self.renames, self.duals, self.matched = dict(recipe.renames), dict(recipe.duals), None
+        self.rules, self.quality = list(recipe.rules), None
 
     def copy_selection(self, other: "QvdFileItem") -> list[str]:
         """Copia los campos, la limpieza, los nombres y el filtro de otro archivo.
@@ -1350,6 +1405,7 @@ class QvdFileItem:
         names = {fh.name for fh in self.header.fields}
         recipe.fields = []
         recipe.export = None
+        recipe.rules = self.rules  # las reglas son de cada archivo
         missing = recipe.missing_fields(names)
         if not missing:
             self.apply_recipe(recipe)
@@ -1558,6 +1614,27 @@ class StatsWorker(QThread):
         except Exception as exc:
             error = cqvd.describe_error(exc)
         self.finished_stats.emit(self.key, stats, error)
+
+
+class QualityWorker(QThread):
+    """Comprueba las reglas de calidad de un QVD fuera del hilo de UI."""
+
+    progress = pyqtSignal(float, str)
+    finished_check = pyqtSignal(object, str)
+
+    def __init__(self, path: Path, rules: list[calidad.Rule]) -> None:
+        super().__init__()
+        self.path = path
+        self.rules = rules
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        report, error = None, ""
+        try:
+            report = calidad.check_file(self.path, self.rules, self.cancel_event, self.progress.emit)
+        except Exception as exc:
+            error = cqvd.describe_error(exc)
+        self.finished_check.emit(report, error)
 
 
 class CountWorker(QThread):
@@ -1771,7 +1848,8 @@ def describe_delimiter_check(sep: str, scans: list[cqvd.DelimiterScan]) -> tuple
 # ============================================================================
 
 
-FILTER_VIEW = 3  # Campos (0), Estadísticas (1), Vista previa (2) y Filtrar (3)
+FILTER_VIEW = 3  # Campos (0), Estadísticas (1), Vista previa (2), Filtrar (3) y Calidad (4)
+QUALITY_VIEW = 4
 
 
 class MainWindow(QMainWindow):
@@ -1812,6 +1890,9 @@ class MainWindow(QMainWindow):
         self._estimate_worker: Optional[QuickWorker] = None
         # Resultados por archivo; la clave incluye tamaño y fecha, para no mostrar datos de una versión anterior.
         self._stats: dict[str, list[analisis.FieldStats]] = {}
+        self._after_stats: Optional[Callable[[], None]] = None  # qué sigue cuando terminan las estadísticas
+        self._quality_item: Optional[QvdFileItem] = None
+        self._rules_shown: tuple[Any, dict[str, str]] = (None, {})  # archivo y tipos que muestra el panel de calidad
         self._previews: dict[str, Any] = {}
         self._estimate_seq = 0
         # Por archivo incluido: bytes estimados y (unidad, bytes libres) de su carpeta de salida.
@@ -2255,6 +2336,7 @@ class MainWindow(QMainWindow):
             ("Estadísticas", "Distintos, nulos, mínimo, máximo, mediana y largo de los textos de cada campo."),
             ("Vista previa", f"Primeras {analisis.PREVIEW_ROWS} filas del archivo."),
             ("Filtrar", "Elegir qué filas se exportan, con condiciones sobre los campos."),
+            ("Calidad", "Reglas que cada campo tiene que cumplir, y cuántas filas no las cumplen."),
         )):
             btn = QPushButton(text)
             btn.setObjectName("SegBtn")
@@ -2263,7 +2345,7 @@ class MainWindow(QMainWindow):
             btn.setToolTip(tip)
             self.view_group.addButton(btn, i)
             self.view_buttons.append(btn)
-        for i in (0, FILTER_VIEW, 1, 2):
+        for i in (0, FILTER_VIEW, 1, 2, QUALITY_VIEW):
             title_row.addWidget(self.view_buttons[i])
         self.view_group.idClicked.connect(self._set_fields_view)
         r_lay.addLayout(title_row)
@@ -2289,13 +2371,16 @@ class MainWindow(QMainWindow):
 
         self.btn_more = QPushButton("Más")
         self.btn_more.setObjectName("MenuBtn")
-        self.btn_more.setToolTip("Tildar o destildar todos los campos a la vez.")
+        self.btn_more.setToolTip("Tildar o destildar todos los campos a la vez, y la información técnica del archivo.")
         more = QMenu(self.btn_more)
         more.setToolTipsVisible(True)
         self.act_export_all = more.addAction("Exportar ninguno", self._toggle_export_all)
         self.act_export_all.setToolTip("Tilda o destilda todos los campos de la columna Exportar.")
         self.act_uncheck_cols = more.addAction("Limpiar ninguno", self._clear_current_file_clean_cols)
         self.act_uncheck_cols.setToolTip("Quita la selección _LIMPIO del archivo actual.")
+        more.addSeparator()
+        self.act_technical = more.addAction("Información técnica…", self._show_technical)
+        self.act_technical.setToolTip("Quién generó el archivo, cuándo, de dónde salieron los datos y cuánto ocupa cada campo.")
         self.btn_more.setMenu(more)
 
         r_bar.addWidget(self.txt_field_filter, 1)
@@ -2313,11 +2398,24 @@ class MainWindow(QMainWindow):
             "Calcula las estadísticas del archivo seleccionado, sobre todas las filas. "
             "En archivos de varios GB puede tardar cerca de un minuto; se puede cancelar."
         )
-        self.btn_calc_stats.clicked.connect(self._run_stats)
+        self.btn_calc_stats.clicked.connect(lambda: self._run_stats())
         self.btn_export_stats = QPushButton("Exportar…")
         self.btn_export_stats.setToolTip("Guarda las estadísticas en CSV o en una página HTML.")
         self.btn_export_stats.clicked.connect(self._export_stats)
+        self.btn_charts = QPushButton("Gráficos…")
+        self.btn_charts.setToolTip(
+            "Distribución y valores más frecuentes de cada campo. También con doble clic en un campo de la tabla."
+        )
+        self.btn_charts.clicked.connect(lambda: self._show_charts())
+        self.btn_compare = QPushButton("Comparar")
+        self.btn_compare.setObjectName("MenuBtn")
+        self.btn_compare.setToolTip("Compara las estadísticas de este archivo con las de otro de la lista.")
+        self.menu_compare = QMenu(self.btn_compare)
+        self.menu_compare.aboutToShow.connect(self._fill_compare_menu)
+        self.btn_compare.setMenu(self.menu_compare)
         r_bar.addWidget(self.btn_calc_stats)
+        r_bar.addWidget(self.btn_charts)
+        r_bar.addWidget(self.btn_compare)
         r_bar.addWidget(self.btn_export_stats)
         self.btn_add_condition = QPushButton("+ Condición")
         self.btn_add_condition.clicked.connect(lambda: self.filter_panel.add_condition())
@@ -2331,10 +2429,26 @@ class MainWindow(QMainWindow):
         self.btn_clear_filter = QPushButton("Quitar filtro")
         self.btn_clear_filter.setObjectName("GhostBtn")
         self.btn_clear_filter.clicked.connect(lambda: self.filter_panel.clear_conditions())
+        self.btn_add_rule = QPushButton("+ Regla")
+        self.btn_add_rule.clicked.connect(lambda: self.quality_panel.add_rule())
+        self.btn_suggest = QPushButton("Sugerir")
+        self.btn_suggest.setToolTip(
+            "Agrega reglas según las estadísticas del archivo; si hace falta, las calcula. Revisalas: que hoy se cumplan no "
+            "significa que siempre tengan que cumplirse."
+        )
+        self.btn_suggest.clicked.connect(self._suggest_rules)
+        self.btn_check = QPushButton("Comprobar")
+        self.btn_check.setObjectName("AccentBtn")
+        self.btn_check.setToolTip("Cuenta las filas que no cumplen cada regla, sobre todo el archivo y sin aplicar el filtro.")
+        self.btn_check.clicked.connect(self._run_quality)
+        self.btn_quality_report = QPushButton("Informe…")
+        self.btn_quality_report.setToolTip("Guarda el resultado en una página HTML para compartir.")
+        self.btn_quality_report.clicked.connect(self._export_quality)
+        self._quality_buttons = (self.btn_add_rule, self.btn_suggest, self.btn_check, self.btn_quality_report)
         self._filter_spacer = QWidget()
         self._filter_spacer.setObjectName("FilterSpacer")
         self._filter_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        for widget in (self.btn_add_condition, self.btn_count, self.btn_clear_filter):
+        for widget in (self.btn_add_condition, self.btn_count, self.btn_clear_filter, *self._quality_buttons):
             r_bar.addWidget(widget)
         r_bar.addWidget(self._filter_spacer, 1)
         r_lay.addLayout(r_bar)
@@ -2398,6 +2512,11 @@ class MainWindow(QMainWindow):
         self.filter_panel = FilterPanel()
         self.filter_panel.changed.connect(self._on_filter_changed)
         self.fields_stack.addWidget(self.filter_panel)
+        self.quality_panel = QualityPanel()
+        self.quality_panel.changed.connect(self._on_rules_changed)
+        self.fields_stack.addWidget(self.quality_panel)
+        self.tbl_stats.cellDoubleClicked.connect(lambda r, _c: self._show_charts(r))
+        self.tbl_stats.verticalHeader().sectionDoubleClicked.connect(self._show_charts)
         r_lay.addWidget(self.fields_stack, 1)
         self._set_fields_view(0)
 
@@ -3623,17 +3742,20 @@ class MainWindow(QMainWindow):
         return self.items[row] if 0 <= row < len(self.items) else None
 
     def _set_fields_view(self, index: int) -> None:
-        """Cambia el panel derecho entre Campos (0), Estadísticas (1), Vista previa (2) y Filtrar (3)."""
+        """Cambia el panel derecho entre Campos (0), Estadísticas (1), Vista previa (2), Filtrar (3) y Calidad (4)."""
         self.view_buttons[index].setChecked(True)
         self.fields_stack.setCurrentIndex(index)
         self.btn_autodetect.setVisible(index == 0)
         self.btn_rename.setVisible(index == 0)
         self.btn_more.setVisible(index == 0)
-        self.txt_field_filter.setVisible(index != FILTER_VIEW)
-        for widget in (self.btn_add_condition, self.btn_count, self.btn_clear_filter, self._filter_spacer):
+        self.txt_field_filter.setVisible(index not in (FILTER_VIEW, QUALITY_VIEW))
+        self._filter_spacer.setVisible(index in (FILTER_VIEW, QUALITY_VIEW))
+        for widget in (self.btn_add_condition, self.btn_count, self.btn_clear_filter):
             widget.setVisible(index == FILTER_VIEW)
-        self.btn_calc_stats.setVisible(index == 1)
-        self.btn_export_stats.setVisible(index == 1)
+        for widget in self._quality_buttons:
+            widget.setVisible(index == QUALITY_VIEW)
+        for widget in (self.btn_calc_stats, self.btn_charts, self.btn_compare, self.btn_export_stats):
+            widget.setVisible(index == 1)
         self._refresh_extra_views()
         self._filter_fields_table()
 
@@ -3653,6 +3775,7 @@ class MainWindow(QMainWindow):
                     "Se calculan sobre todas las filas.",
                     f"Se muestran las primeras {shown}" + (" que cumplen el filtro." if rf else "."),
                     "Elegí qué filas exportar.",
+                    "Se comprueban todas las filas.",
                 )[index]
             )
         if index == 1:
@@ -3661,6 +3784,235 @@ class MainWindow(QMainWindow):
             self._refresh_preview_view()
         elif index == FILTER_VIEW:
             self._load_filter_panel()
+        elif index == QUALITY_VIEW:
+            self._load_quality_panel()
+
+    # ---- reglas de calidad
+
+    def _load_quality_panel(self) -> None:
+        it = self._current_item()
+        kinds: dict[str, str] = {}
+        if it is not None:
+            try:
+                kinds = it.load_kinds()
+            except OSError as exc:
+                self._log_message("No se pudo leer el archivo", cqvd.describe_error(exc), registro.ERROR)
+        wanted = [r for r in it.rules if r.field in kinds] if it is not None else []
+        # Si ya muestra estas reglas no se rearma: la persona puede estar escribiendo en una.
+        if self._rules_shown != (it, kinds) or self.quality_panel.rules() != wanted:
+            self.quality_panel.load(kinds, wanted)
+            self._rules_shown = (it, dict(kinds))
+        self._show_quality_status()
+
+    def _on_rules_changed(self) -> None:
+        it = self._current_item()
+        if it is not None:
+            # Una regla sobre un campo que este archivo no tiene no se ve, pero se conserva.
+            hidden = [r for r in it.rules if r.field not in it.kinds]
+            it.rules = self.quality_panel.rules() + hidden
+            self._show_quality_status()
+
+    @staticmethod
+    def _rule_problem(rule: calidad.Rule, kinds: dict[str, str]) -> str:
+        try:
+            calidad.validate_rule(rule, kinds)
+        except filtros.FilterError as exc:
+            return str(exc)
+        return ""
+
+    def _show_quality_status(self, busy: Optional[bool] = None) -> None:
+        it = self._current_item()
+        busy = self._is_busy() if busy is None else busy
+        rules = it.rules if it is not None else []
+        report = it.quality if it is not None else None
+        problems = [self._rule_problem(r, it.kinds) for r in self.quality_panel.rules()] if it is not None else []
+        self.quality_panel.show_results(report, problems)
+        current = report is not None and [r.rule for r in report.results] == rules
+        text, state = "", ""
+        if any(problems):
+            text, state = "Completá las reglas marcadas para poder comprobar.", "aviso"
+        elif current and rules:
+            text = report.summary
+            state = "ok" if report.count(calidad.OK) == len(rules) else "aviso"
+        elif rules:
+            text = "Apretá Comprobar para contar las filas que no cumplen."
+        missing = [r.field for r in rules if it is not None and it.kinds and r.field not in it.kinds]
+        if missing:
+            text = " ".join(filter(None, (text, f"Hay reglas sobre campos que este archivo no tiene: {', '.join(missing)}.")))
+        self.quality_panel.lbl_status.setText(text)
+        self.quality_panel.lbl_status.setVisible(bool(text))
+        self._set_state(self.quality_panel.lbl_status, "estado", state)
+        self.quality_panel.setEnabled(not busy)
+        self.btn_add_rule.setEnabled(not busy and it is not None and bool(it.kinds))
+        self.btn_suggest.setEnabled(not busy and it is not None)
+        self.btn_check.setEnabled(not busy and bool(rules) and not any(problems))
+        self.btn_quality_report.setEnabled(not busy and current and bool(rules))
+
+    def _suggest_rules(self) -> None:
+        it = self._current_item()
+        if it is None or self._is_busy():
+            return
+        stats = self._stats.get(self._scan_key(it.path))
+        if stats is None:
+            self._run_stats(then=self._suggest_rules)
+            return
+        used = {(r.field, r.check) for r in it.rules}
+        new = [r for r in calidad.suggest_rules(stats) if (r.field, r.check) not in used]
+        it.rules = it.rules + new
+        self._refresh_extra_views()
+        self.lbl_stage.setText(
+            _plural("Se agregaron {n} regla(s) sugerida(s). Revisalas antes de comprobar.", len(new)) if new
+            else "No hay más reglas para sugerir."
+        )
+
+    def _run_quality(self) -> None:
+        it = self._current_item()
+        if self._is_busy() or it is None or not it.rules:
+            return
+        self._show_status("Procesando", f"Comprobando las reglas de {it.path.name}...")
+        self._set_state(self.progress_bar, "estado", "")
+        self.progress_bar.setValue(0)
+        self._stop_delim_scan()
+        self._quality_item = it
+        worker = QualityWorker(it.path, list(it.rules))
+        self._detect_worker = worker
+        self._detect_task = self.log.begin("Reglas de calidad", it.path.name, [("check", "Comprobación de las reglas")])
+        self._detect_task.start_step("check")
+        self.txt_log.refresh()
+        worker.progress.connect(self._on_quality_progress)
+        worker.finished_check.connect(self._on_quality_finished)
+        self._update_action_buttons(detecting=True)
+        worker.start()
+
+    def _on_quality_progress(self, frac: float, label: str) -> None:
+        if self._detect_worker is None or self._detect_worker.cancel_event.is_set():
+            return
+        self.progress_bar.setValue(int(frac * 1000))
+        self.lbl_stage.setText(f"Calidad: {label}...")
+        if self._detect_task is not None:
+            self._detect_task.pct = frac
+            self._detect_task.start_step("check", detail=label)
+
+    def _on_quality_finished(self, report: Optional[calidad.Report], error: str) -> None:
+        self._release_detect_worker()
+        it, self._quality_item = self._quality_item, None
+        task, self._detect_task = self._detect_task, None
+        if report is not None and it is not None:
+            it.quality = report
+            for res in report.results:
+                if res.problem and res.rule.field in it.kinds and res.kind != it.kinds[res.rule.field]:
+                    it.kinds[res.rule.field] = res.kind  # el tipo real no era el que parecía: se ofrecen sus reglas
+        if task is not None:
+            if error:
+                task.note(error, registro.ERROR)
+            elif report is not None:
+                for res in report.results:
+                    if res.state != calidad.OK:
+                        task.note(
+                            f"{res.rule.field} {calidad.describe(res.rule, res.kind)}: {calidad.result_text(res, report.rows)}",
+                            registro.ERROR if res.state == calidad.FAILED_ERROR else registro.WARN,
+                        )
+                task.end_step("check", registro.OK, report.summary)
+        self._finish_task(task, report is None and not error, bool(error), "Comprobación terminada")
+        self.progress_bar.setValue(0)
+        if self._closing:
+            self.close()
+            return
+        self._update_action_buttons()
+        self._refresh_extra_views()
+        self._reset_status()
+        if not self._delim_stopped:
+            self._schedule_delim_scan()
+        if self._estimated is None:
+            self._schedule_estimate()
+        if error:
+            self.lbl_header_badge.setText("Con errores")
+            self.lbl_stage.setText("No se pudieron comprobar las reglas.")
+            QMessageBox.warning(self, "No se pudieron comprobar las reglas", error)
+        elif report is None:
+            self.lbl_header_badge.setText("Cancelado")
+            self.lbl_stage.setText("Comprobación de reglas cancelada.")
+        else:
+            self.lbl_stage.setText(f"Calidad: {report.summary}.")
+
+    def _ask_save_path(self, title: str, name: str, kinds: str) -> Optional[Path]:
+        path, _ = QFileDialog.getSaveFileName(self, title, name, kinds)
+        return Path(path) if path else None
+
+    def _save_file(self, title: str, out: Path, write: Callable[[Path], None]) -> bool:
+        """Guarda y avisa cómo salió."""
+        try:
+            write(out)
+        except OSError as exc:
+            QMessageBox.warning(
+                self, "No se pudo exportar",
+                f"No se pudo guardar:\n{out}\n\nSi el archivo está abierto en otro programa, cerralo y volvé a intentar.\n\n"
+                f"Detalle: {exc.strerror or exc}",
+            )
+            return False
+        QMessageBox.information(self, "Exportado", f"{title} en:\n{out}")
+        return True
+
+    def _export_quality(self) -> None:
+        it = self._current_item()
+        if it is None or it.quality is None:
+            return
+        out = self._ask_save_path("Guardar informe de calidad", f"{it.path.stem}_calidad.html", "Página HTML (*.html)")
+        if out is not None:
+            examples = self.quality_panel.chk_examples.isChecked()
+            self._save_file("Informe guardado", out, lambda p: calidad.export_html([it.quality], p, examples))
+
+    # ---- gráficos, comparación e información técnica
+
+    def _show_charts(self, row: int = -1) -> None:
+        it = self._current_item()
+        stats = self._stats.get(self._scan_key(it.path)) if it is not None else None
+        if not stats:
+            return
+        row = row if row >= 0 else max(0, self.tbl_stats.currentRow())
+        FieldExplorer(self, it.path.name, stats, stats[min(row, len(stats) - 1)].name).exec_()
+
+    def _fill_compare_menu(self) -> None:
+        self.menu_compare.clear()
+        current = self._current_item()
+        others = [it for it in self.items if it is not current]
+        if not others:
+            self.menu_compare.addAction("Agregá otro archivo a la lista para compararlo").setEnabled(False)
+        names = [it.path.name for it in others]
+        for it in others:
+            label = it.path.name if names.count(it.path.name) == 1 else str(it.path)
+            self.menu_compare.addAction(f"Con {label}".replace("&", "&&"), lambda other=it: self._compare_with(other))
+
+    def _compare_with(self, other: QvdFileItem) -> None:
+        """Calcula las estadísticas que falten y muestra la comparación."""
+        it = self._current_item()
+        if it is None or self._is_busy():
+            return
+        for part in (it, other):
+            if self._scan_key(part.path) not in self._stats:
+                self._run_stats(part, then=lambda: self._compare_with(other))
+                return
+        pair = [(p.path.name, self._stats[self._scan_key(p.path)]) for p in (it, other)]
+        if pair[0][0] == pair[1][0]:
+            pair = [(str(p.path), s[1]) for p, s in zip((it, other), pair)]
+        CompareDialog(self, pair[0], pair[1], self._export_comparison).exec_()
+
+    def _export_comparison(self, diffs: list[analisis.FieldDiff], first: str, second: str) -> None:
+        name = f"{Path(first).stem}_comparado_con_{Path(second).stem}.csv"
+        out = self._ask_save_path("Exportar comparación", name, "CSV para Excel (*.csv)")
+        if out is not None:
+            self._save_file("Comparación guardada", out, lambda p: analisis.export_diff_csv(diffs, p, first, second))
+
+    def _show_technical(self) -> None:
+        it = self._current_item()
+        if it is None:
+            return
+        try:
+            info = analisis.technical_info(it.path)
+        except Exception as exc:
+            QMessageBox.warning(self, "No se pudo leer la información", cqvd.describe_error(exc))
+            return
+        TechnicalDialog(self, it.path, info).exec_()
 
     # ---- filtro de filas
 
@@ -3793,7 +4145,8 @@ class MainWindow(QMainWindow):
     def _refresh_stats_view(self) -> None:
         it = self._current_item()
         stats = self._stats.get(self._scan_key(it.path)) if it is not None else None
-        self.btn_export_stats.setEnabled(bool(stats) and not self._is_busy())
+        for btn in (self.btn_export_stats, self.btn_charts):
+            btn.setEnabled(bool(stats) and not self._is_busy())
         if it is None:
             self.lbl_stats_msg.setText("Seleccioná un archivo en la tabla de la izquierda.")
         else:
@@ -3811,7 +4164,7 @@ class MainWindow(QMainWindow):
                 cell = QTableWidgetItem(text)
                 cell.setToolTip(tip or text)
                 if c == 0:  # el tipo se ve como ícono y su nombre, al pasar el mouse
-                    kind = "fecha_hora" if isinstance(s.minimum, datetime.datetime) else s.kind
+                    kind = s.icon_kind
                     cell = QTableWidgetItem(icons[kind], "")
                     cell.setToolTip(TYPE_NAMES[kind])
                     cell.setData(Qt.AccessibleTextRole, TYPE_NAMES[kind])
@@ -3829,10 +4182,12 @@ class MainWindow(QMainWindow):
         for c in range(table.columnCount()):
             table.setColumnWidth(c, min(table.columnWidth(c) + 6, limit))
 
-    def _run_stats(self) -> None:
-        it = self._current_item()
+    def _run_stats(self, it: Optional[QvdFileItem] = None, then: Optional[Callable[[], None]] = None) -> None:
+        """Calcula las estadísticas de `it` (el seleccionado si no se indica); `then` se llama solo si salió bien."""
+        it = it or self._current_item()
         if self._is_busy() or it is None:
             return
+        self._after_stats = then
         self._show_status("Procesando", f"Calculando estadísticas de {it.path.name}...")
         self._set_state(self.progress_bar, "estado", "")
         self.progress_bar.setValue(0)
@@ -3863,6 +4218,7 @@ class MainWindow(QMainWindow):
     def _on_stats_finished(self, key: str, stats: Optional[list["analisis.FieldStats"]], error: str) -> None:
         self._release_detect_worker()
         task, self._detect_task = self._detect_task, None
+        then, self._after_stats = self._after_stats, None
         if task is not None:
             if error:
                 task.note(error, registro.ERROR)
@@ -3892,6 +4248,8 @@ class MainWindow(QMainWindow):
             self.lbl_stage.setText("Cálculo de estadísticas cancelado.")
         else:
             self.lbl_stage.setText(_plural("Estadísticas listas: {n} campo(s).", len(stats)))
+            if then is not None:
+                then()
 
     def _export_stats(self) -> None:
         it = self._current_item()
@@ -4400,7 +4758,7 @@ class MainWindow(QMainWindow):
             self._closing
             or self._delim_stopped
             or (self._worker is not None and self._worker.isRunning())
-            or isinstance(self._detect_worker, (StatsWorker, CountWorker))
+            or isinstance(self._detect_worker, (StatsWorker, CountWorker, QualityWorker))
         ):
             self._update_delim_check()
             return
@@ -4662,13 +5020,14 @@ class MainWindow(QMainWindow):
         self.btn_rename.setEnabled(not busy and self.tbl_fields.currentRow() >= 0)
         it = self._current_item()
         self.btn_calc_stats.setEnabled(not busy and it is not None)
+        self.btn_compare.setEnabled(not busy and it is not None)
         self._show_filter_status()
+        self._show_quality_status(busy)
         if busy:
             for btn in (self.btn_count, self.btn_clear_filter, self.btn_add_condition):
                 btn.setEnabled(False)
-        self.btn_export_stats.setEnabled(
-            not busy and it is not None and bool(self._stats.get(self._scan_key(it.path)))
-        )
+        for btn in (self.btn_export_stats, self.btn_charts):
+            btn.setEnabled(not busy and it is not None and bool(self._stats.get(self._scan_key(it.path))))
 
     def _release_worker(self) -> None:
         """Suelta el hilo de conversión recién cuando `run()` terminó por completo."""
@@ -4885,6 +5244,8 @@ class MainWindow(QMainWindow):
                 if isinstance(self._detect_worker, StatsWorker)
                 else "Cancelando el conteo de filas..."
                 if isinstance(self._detect_worker, CountWorker)
+                else "Cancelando la comprobación de las reglas..."
+                if isinstance(self._detect_worker, QualityWorker)
                 else "Cancelando la consulta..."
                 if isinstance(self._detect_worker, QueryWorker)
                 else "Cancelando la autodetección...",
