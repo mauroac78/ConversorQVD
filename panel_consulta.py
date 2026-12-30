@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -9,7 +10,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from PyQt5.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QUrl, pyqtSignal
+from PyQt5.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
@@ -41,6 +42,7 @@ from PyQt5.QtWidgets import (
     QStyle,
     QStyleOptionHeader,
     QTableWidget,
+    QTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -48,7 +50,11 @@ from PyQt5.QtWidgets import (
 )
 
 import consultas
+import corrector
 import conversor_qvd as cqvd
+import iconos
+import tema
+from ayudas_qt import ignore_wheel, set_hint_color
 
 SAVE_FILTERS = {
     "Parquet (*.parquet)": ".parquet",
@@ -56,11 +62,13 @@ SAVE_FILTERS = {
     "CSV comprimido en ZIP (*.zip)": ".zip",
     "Base DuckDB (*.duckdb)": ".duckdb",
 }
+CHECK_DELAY_MS = 700  # pausa al escribir antes de revisar la consulta
 NAMES_MIME = "application/x-conversorqvd-nombres"
 _KEYWORDS = (
     "select from where group by order having limit offset join left right full inner outer cross on using as and or not "
     "in is null like ilike between case when then else end distinct union all name with exclude replace asc desc cast "
-    "try_cast qualify over partition except intersect exists natural true false filter"
+    "try_cast qualify over partition except intersect exists natural true false filter "
+    "rows preceding following unbounded current row"
 ).split()
 
 
@@ -87,17 +95,18 @@ def type_kind(arrow_type: str) -> str:
 
 
 def paint_type(p: QPainter, kind: str) -> None:
-    """Dibuja en el origen la etiqueta verde con el tipo de dato en blanco.
+    """Dibuja en el origen la etiqueta del tipo de dato, con un color por tipo.
 
-    El fondo lleno la separa del nombre del campo: con letras sueltas, «A-Z» parecía parte de él.
+    El fondo la separa del nombre del campo: con letras sueltas, «ABC» parecía parte de él.
     """
     size = TYPE_ICON_SIZE
     p.setRenderHint(QPainter.Antialiasing)
     p.setPen(Qt.NoPen)
-    p.setBrush(QColor("#87918C" if kind == "vacio" else "#1F6B45"))
+    back, ink = tema.TYPE_COLORS.get(kind, tema.NEUTRAL)
+    p.setBrush(QColor(back))
     p.drawRoundedRect(QRectF(0, 0, size.width(), size.height()), 4, 4)
     p.setBrush(Qt.NoBrush)
-    pen = QPen(QColor("#FFFFFF"), 1.3)
+    pen = QPen(QColor(ink), 1.4)
     pen.setCapStyle(Qt.RoundCap)
     p.setPen(pen)
     lines: tuple = ()
@@ -110,11 +119,11 @@ def paint_type(p: QPainter, kind: str) -> None:
     elif kind == "logico":  # tilde
         lines = ((10, 8.3, 12.8, 11), (12.8, 11, 18, 5))
     else:
-        font = QFont("Segoe UI")
+        font = QFont(tema.FONT)
         font.setPixelSize(11)
         font.setBold(True)
         p.setFont(font)
-        p.drawText(QRectF(0, 0, size.width(), size.height()), Qt.AlignCenter, {"numero": "123", "texto": "A-Z"}.get(kind, "—" if kind == "vacio" else "{ }"))
+        p.drawText(QRectF(0, 0, size.width(), size.height()), Qt.AlignCenter, {"numero": "123", "texto": "ABC"}.get(kind, "—" if kind == "vacio" else "{ }"))
     for x1, y1, x2, y2 in lines:
         p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
 
@@ -122,7 +131,7 @@ def paint_type(p: QPainter, kind: str) -> None:
 def paint_table(p: QPainter) -> None:
     """Grilla de una tabla, solo con contorno para distinguirla de los tipos de los campos."""
     p.setRenderHint(QPainter.Antialiasing)
-    green = QColor("#1F6B45")
+    green = QColor(tema.ACTION)
     p.setPen(Qt.NoPen)
     p.setBrush(green)
     p.drawRect(QRectF(1.5, 2, 15, 3.5))
@@ -203,7 +212,7 @@ class TypeHeader(QHeaderView):
         inner.setRight(inner.right() - self.ARROW - self.GAP)
         font = self._font()
         painter.setFont(font)
-        painter.setPen(QColor("#14211B"))
+        painter.setPen(QColor(tema.HEADING_TEXT))
         text = QFontMetrics(font).elidedText(str(self._data(index, Qt.DisplayRole) or ""), Qt.ElideRight, inner.width())
         painter.drawText(inner, Qt.AlignLeft | Qt.AlignVCenter, text)
         painter.restore()
@@ -214,8 +223,8 @@ class TypeHeader(QHeaderView):
         x, y = inner.right() - self.ARROW + 1.0, inner.center().y() + 0.5
         d = 1 if not active or self.sorted_by[1] else -1
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#1F6B45" if active else "#7C8983"), 1.2))
-        painter.setBrush(QColor("#1F6B45") if active else Qt.NoBrush)
+        painter.setPen(QPen(QColor(tema.ACTION if active else tema.CONTROL_EDGE), 1.2))
+        painter.setBrush(QColor(tema.ACTION) if active else Qt.NoBrush)
         w = self.ARROW - 1
         painter.drawPolygon(QPolygonF([QPointF(x, y - 2.5 * d), QPointF(x + w, y - 2.5 * d), QPointF(x + w / 2, y + 2.5 * d)]))
 
@@ -365,6 +374,7 @@ class QueryWorker(QThread):
         super().__init__()
         self._func = func
         self._last = 0.0
+        self.problem: Optional[corrector.Problem] = None
         self.cancel_event = threading.Event()
 
     def _report(self, text: str) -> None:
@@ -380,7 +390,7 @@ class QueryWorker(QThread):
         except cqvd.ConversionCancelledError:
             cancelled = True
         except consultas.QueryError as exc:
-            error = str(exc)
+            error, self.problem = str(exc), exc.problem
         except Exception as exc:
             error = cqvd.describe_error(exc)
         self.finished_task.emit(result, error, cancelled)
@@ -391,10 +401,10 @@ class SqlHighlighter(QSyntaxHighlighter):
         super().__init__(document)
         self._rules = []
         for pattern, color, bold in (
-            (r"(?i)\b(?:" + "|".join(_KEYWORDS) + r")\b", "#175236", True),
-            (r"\b\d+(?:\.\d+)?\b", "#8A4B00", False),
-            (r"'(?:[^']|'')*'", "#8A4B00", False),
-            (r"--.*", "#52605A", False),
+            (r"(?i)\b(?:" + "|".join(_KEYWORDS) + r")\b", tema.SQL_KEYWORD, True),
+            (r"\b\d+(?:\.\d+)?\b", tema.SQL_LITERAL, False),
+            (r"'(?:[^']|'')*'", tema.SQL_LITERAL, False),
+            (r"--.*", tema.MUTED, False),
         ):
             fmt = QTextCharFormat()
             fmt.setForeground(QColor(color))
@@ -422,6 +432,7 @@ class PickDialog(QDialog):
         lay.setContentsMargins(16, 16, 16, 14)
         lay.setSpacing(8)
         self.cmb_table, self.cmb_field = QComboBox(), QComboBox()
+        ignore_wheel(self.cmb_table, self.cmb_field)
         for text, combo, visible in (("Tabla:", self.cmb_table, True), ("Campo:", self.cmb_field, with_field)):
             label = QLabel(text)
             label.setBuddy(combo)
@@ -515,6 +526,23 @@ class QueryPanel(QWidget):
         menu.addAction("Contar por campo…", lambda: self._example("Contar por campo", consultas.sql_count_by, True))
         menu.addAction("Buscar duplicados…", lambda: self._example("Buscar duplicados", consultas.sql_duplicates, True))
         menu.addSeparator()
+        for title, entries in (
+            ("Convertir tipos de datos", (
+                ("Cambiar el tipo de un campo", consultas.sql_types),
+                ("Texto con $ y coma decimal a número", consultas.sql_text_to_number),
+                ("Texto a fecha", consultas.sql_text_to_date),
+            )),
+            ("Funciones de ventana", (
+                ("Numerar las filas de cada grupo", consultas.sql_number_rows),
+                ("Última fila de cada grupo", consultas.sql_last_of_group),
+                ("Total, puesto y porcentaje de cada grupo", consultas.sql_share),
+                ("Acumulado y valor anterior", consultas.sql_running_total),
+            )),
+        ):
+            sub = menu.addMenu(title)
+            for text, build in entries:
+                sub.addAction(f"{text}…", lambda _=False, t=text, b=build: self._example(t, b, True))
+        menu.addSeparator()
         self.menu_join = menu.addMenu("Cruzar dos archivos por")
         self.menu_union = menu.addMenu("Unir archivos con los mismos campos")
         self.btn_file = self._menu_button("Archivo", "Abre o guarda el texto de la consulta.")
@@ -525,7 +553,8 @@ class QueryPanel(QWidget):
         self.act_database = self.btn_export.menu().addAction(
             "Todos los archivos de la lista a una base DuckDB…", self._pick_database
         )
-        self.btn_run = QPushButton("▶  Ejecutar")
+        self.btn_run = QPushButton("Ejecutar")
+        iconos.set_icon(self.btn_run, "ejecutar", tema.ACTION_TEXT)
         self.btn_run.setObjectName("PrimaryBtn")
         self.btn_run.setToolTip("Ejecuta la consulta y muestra las primeras filas (Ctrl+Enter)")
         self.btn_run.clicked.connect(lambda: self.run_requested.emit(self.editor.toPlainText()))
@@ -539,6 +568,7 @@ class QueryPanel(QWidget):
         self.editor.setObjectName("SqlEditor")
         self.editor.setAccessibleName("Consulta SQL")
         self.editor.setTabChangesFocus(True)
+        set_hint_color(self.editor)
         self.editor.setPlaceholderText(
             "Escribí una consulta SQL o elegí una en «Ejemplos».\n"
             "Con doble clic en una tabla o un campo de la izquierda, su nombre se agrega acá.\n"
@@ -552,7 +582,18 @@ class QueryPanel(QWidget):
         blay = QVBoxLayout(below)
         blay.setContentsMargins(0, 4, 0, 0)
         blay.setSpacing(6)
-        row = QHBoxLayout()
+        self.lbl_hint = QLabel("")
+        self.lbl_hint.setObjectName("lbl_query_hint")
+        self.lbl_hint.setTextFormat(Qt.PlainText)
+        self.lbl_hint.setWordWrap(True)
+        self.lbl_hint.setAccessibleName("Aviso del corrector")
+        self.btn_fix = QPushButton("Corregir")
+        self.btn_fix.clicked.connect(self._apply_fix)
+        self._hint_row, row = QHBoxLayout(), QHBoxLayout()
+        self._status_row = row
+        self._hint_row.addWidget(self.lbl_hint, 1)
+        self._hint_row.addWidget(self.btn_fix, 0, Qt.AlignTop)
+        blay.addLayout(self._hint_row)
         self.lbl_status = QLabel("")
         self.lbl_status.setObjectName("lbl_query_status")
         self.lbl_status.setTextFormat(Qt.PlainText)
@@ -576,7 +617,16 @@ class QueryPanel(QWidget):
         split.setStretchFactor(1, 1)
         split.setSizes([290, 950])
         self.editor.textChanged.connect(self._sync)
+        self._checker: Optional[corrector.Checker] = None
+        self.problem: Optional[corrector.Problem] = None
+        self._checked = ""  # texto al que corresponde `problem`
+        self._check_timer = QTimer(self)
+        self._check_timer.setSingleShot(True)
+        self._check_timer.setInterval(CHECK_DELAY_MS)
+        self._check_timer.timeout.connect(self.check_now)
+        self.editor.textChanged.connect(self._check_later)
         self.show_message("")
+        self.show_problem(None)
         self.set_tables([])
 
     # -- armado ---------------------------------------------------------------
@@ -608,6 +658,11 @@ class QueryPanel(QWidget):
 
     def set_tables(self, tables: list[consultas.Table]) -> None:
         self.tables = tables
+        if self._checker is not None:
+            self._checker.close()
+            self._checker = None
+        self._checked = ""
+        self._check_timer.start()
         self.tree.clear()
         keys = consultas.guess_keys(tables)
         icons = {k: type_icon(k, self.devicePixelRatioF()) for k in TYPE_NAMES}
@@ -625,7 +680,7 @@ class QueryPanel(QWidget):
                 child = QTreeWidgetItem([c.name, key.kind if key else ""])
                 child.setIcon(0, icons[kind])
                 child.setFont(1, key_font)
-                child.setForeground(1, QColor("#1F6B45" if key and key.kind == "PK" else "#8A4B00"))
+                child.setForeground(1, QColor(tema.ACTION if key and key.kind == "PK" else tema.CAUTION))
                 tips = [c.name, TYPE_NAMES[kind]]
                 child.setData(0, Qt.UserRole, consultas.ident(c.name))
                 child.setData(0, Qt.UserRole + 1, (t.name, c.name))
@@ -673,6 +728,7 @@ class QueryPanel(QWidget):
         self.btn_export.setEnabled(ready)
         self.act_export.setEnabled(written)
         self.btn_run.setEnabled(ready and written)
+        self.btn_fix.setEnabled(not self._busy)
         self.tree.setEnabled(not self._busy)
 
     def show_message(self, text: str, state: str = "", path: Optional[Path] = None) -> None:
@@ -682,6 +738,57 @@ class QueryPanel(QWidget):
         self.lbl_status.style().polish(self.lbl_status)
         self._result_path = path
         self.btn_open.setVisible(path is not None)
+
+    # -- corrector ------------------------------------------------------------
+
+    def _check_later(self) -> None:
+        if self.editor.toPlainText() != self._checked:  # el resaltado también avisa que «cambió» el texto
+            self._check_timer.start()
+
+    def check_now(self) -> None:
+        """Revisa lo escrito sin leer los datos."""
+        self._check_timer.stop()
+        sql = self.editor.toPlainText()
+        if sql == self._checked:
+            return
+        problem = None
+        if self.tables and sql.strip():
+            try:
+                if self._checker is None:
+                    self._checker = corrector.Checker(self.tables, consultas.ident)
+                problem = self._checker.check(sql)
+            except Exception:  # es una ayuda: si falla, la consulta se puede ejecutar igual
+                logging.getLogger(__name__).exception("No se pudo revisar la consulta")
+        self.show_problem(problem)
+
+    def show_problem(self, problem: Optional[corrector.Problem]) -> None:
+        """Subraya el error y ofrece corregirlo. Si el resultado ya lo explica, no repite el mensaje."""
+        self.problem, self._checked = problem, self.editor.toPlainText()
+        marks = []
+        if problem is not None and problem.start >= 0:
+            mark = QTextEdit.ExtraSelection()
+            mark.format.setUnderlineStyle(QTextCharFormat.WaveUnderline)
+            mark.format.setUnderlineColor(QColor(tema.CRITICAL))
+            cursor = QTextCursor(self.editor.document())
+            start, end = (len(self._checked[:n].encode("utf-16-le")) // 2 for n in (problem.start, problem.end))
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.KeepAnchor)
+            mark.cursor = cursor
+            marks.append(mark)
+        self.editor.setExtraSelections(marks)
+        repeated = problem is not None and self.lbl_status.text() == problem.message
+        self.lbl_hint.setText(problem.message if problem is not None else "")
+        self.lbl_hint.setVisible(problem is not None and not repeated)
+        (self._status_row if repeated else self._hint_row).insertWidget(1, self.btn_fix, 0, Qt.AlignTop)
+        self.btn_fix.setVisible(problem is not None and bool(problem.fixed))
+        self.btn_fix.setToolTip(f"Cambia la consulta por:\n{problem.fixed}\n\nCtrl+Z la deja como estaba." if problem else "")
+
+    def _apply_fix(self) -> None:
+        if self.editor.toPlainText() != self._checked:
+            self.check_now()  # se siguió escribiendo: la corrección ya no corresponde
+        elif self.problem is not None and self.problem.fixed and not self._busy:
+            self.set_sql(self.problem.fixed)
+            self.check_now()
 
     def show_result(self, types: list[str], columns: list[list[Any]], partial: bool) -> None:
         note = "Ordena solo las filas que se ven. Para ordenar todas, usá ORDER BY." if partial else ""

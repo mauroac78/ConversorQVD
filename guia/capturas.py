@@ -109,6 +109,17 @@ def franja(w, desde, margen=16) -> QRect:
     return QRect(0, caja(w, desde).top() - margen, w.width(), w.height())
 
 
+def arriba(w, alto) -> QRect:
+    """La ventana desde la cabecera, para que se vea en qué sección está."""
+    return QRect(0, 0, w.width(), alto)
+
+
+def ver(w, vista) -> None:
+    """Abre una vista de Explorar o de Preparar salida."""
+    w._set_fields_view(vista)
+    pausa()
+
+
 def ocultar_rutas(w) -> None:
     """Muestra una carpeta de ejemplo en lugar de la ruta real de trabajo."""
     real = w.txt_out_dir.text()
@@ -132,8 +143,7 @@ w = t.ventana(W / "out1")
 w.resize(1260, 840)
 real = ocultar_rutas(w)
 guardar(w, "01_inicio", [
-    union(w, w.btn_add_files, w.btn_add_folder), w.tbl_files, w.txt_out_dir, w.cmb_format,
-    w.btn_convert, w.btn_update, w.btn_help,
+    w.tabs.tabBar(), union(w, w.btn_add_files, w.btn_add_folder), w.tbl_files, w.btn_side, w.btn_recipes, w.btn_help,
 ])
 w.close()
 
@@ -143,18 +153,21 @@ w.resize(1260, 840)
 w.tbl_files.selectRow(1)
 real = ocultar_rutas(w)
 guardar(w, "02_archivos", [
-    celda(w.tbl_files, 0, 0), w.chk_recursive, w.btn_remove_file,
-    encabezado(w.tbl_files, 2), w.lbl_fields_title, w.lbl_stage,
+    celda(w.tbl_files, 0, 0), w.chk_recursive, union(w, w.btn_remove_file, w.btn_clear_files), w.files_page.tiles,
+    w.files_page.table, w.lbl_stage, w.btn_next,
 ])
 
 # 13 y 14 · Estadísticas y vista previa
-w.view_buttons[1].click()
+ver(w, gui.STATS_VIEW)
 w.btn_calc_stats.click()
 t.esperar(lambda: w._detect_worker is None)
+w.tbl_stats.selectRow(next(i for i, s in enumerate(w._stats_for(w._current_item())) if s.name == "PRECIO"))
+w.resize(1260, 640)
 guardar(w, "13_estadisticas", [
-    w.view_buttons[1], w.btn_calc_stats, encabezado(w.tbl_stats, 1), encabezado(w.tbl_stats, 3), w.btn_charts,
+    w.view_buttons[gui.STATS_VIEW], w.btn_calc_stats, encabezado(w.tbl_stats, 1), encabezado(w.tbl_stats, 3), w.chart_panel.btn_enlarge,
     w.btn_compare, w.btn_export_stats,
-], recorte=QRect(0, 96, 1260, 400))
+])
+w.resize(1260, 840)
 
 # 22 · Gráficos de un campo
 actual = w._current_item()
@@ -166,7 +179,7 @@ guardar_ventana(explorar, "22_graficos", [explorar.lst_fields, explorar.histogra
 explorar.close()
 
 # 23 · Reglas de calidad
-w.view_buttons[gui.QUALITY_VIEW].click()
+ver(w, gui.QUALITY_VIEW)
 R_ = gui.calidad.Rule
 actual.rules = [
     R_("COD_PRODUCTO", "unique"), R_("PRECIO", "ge", "1000", severity="aviso"),
@@ -179,12 +192,18 @@ fila = w.quality_panel.rows[1]
 guardar(w, "23_calidad", [
     w.view_buttons[gui.QUALITY_VIEW], w.btn_add_rule, w.btn_suggest, w.btn_check, fila.cmb_severity, fila.lbl_result,
     w.btn_quality_report,
-], recorte=QRect(0, 96, 1260, 460))
+], recorte=arriba(w, 520))
 actual.rules = []
-w.view_buttons[2].click()
+w.tbl_files.selectRow(0)
+ver(w, gui.PREVIEW_VIEW)
 t.esperar(lambda: w.tbl_preview.rowCount() > 0)
-guardar(w, "14_previa", [w.view_buttons[2], w.tbl_preview], recorte=QRect(0, 96, 1260, 400))
-w.view_buttons[0].click()
+guardar(w, "14_previa", [w.view_buttons[gui.PREVIEW_VIEW], w.tbl_preview], recorte=arriba(w, 470))
+ver(w, gui.TECH_VIEW)
+navegador = w.technical_panel.browser
+navegador.setHtml(navegador.toHtml().replace(str(DATOS), r"D:\Datos\QVD"))  # sin la carpeta real de trabajo
+assert str(Path.home()) not in navegador.toPlainText()
+guardar(w, "24_tecnica", [w.view_buttons[gui.TECH_VIEW], w.btn_copy_tech], recorte=arriba(w, 560))
+ver(w, gui.FIELDS_VIEW)
 
 # 16 y 17 · Elegir campos y filtrar filas
 def condicion(campo: str, op: str, valor: str) -> None:
@@ -197,10 +216,17 @@ def condicion(campo: str, op: str, valor: str) -> None:
 for r in (0, 6):
     w.tbl_fields.item(r, 0).setCheckState(Qt.Unchecked)
 guardar(w, "16_exportar", [
-    encabezado(w.tbl_fields, 0), celda(w.tbl_fields, 0, 2), w.btn_more, celda(w.tbl_files, 1, 1),
-], recorte=QRect(0, 96, 1260, 400))
+    encabezado(w.tbl_fields, 0), celda(w.tbl_fields, 0, 2), encabezado(w.tbl_fields, gui.NAME_COL), w.btn_more,
+    celda(w.tbl_files, 0, 1),
+], recorte=arriba(w, 470))
+w._rename_field(1, "PRODUCTO")  # DESCRIPCION
+ver(w, gui.OUTPUT_VIEW)
+t.esperar(lambda: w.tbl_output.rowCount() > 0)
+guardar(w, "25_salida", [w.view_buttons[gui.OUTPUT_VIEW], w.tbl_output], recorte=arriba(w, 470))
+w._rename_field(1, "")
 w.act_export_all.trigger()
-w.view_buttons[gui.FILTER_VIEW].click()
+ver(w, gui.FILTER_VIEW)
+w.resize(1260, 640)
 condicion("FECHA_ALTA", "gt", "01/01/2021")
 condicion("DESCRIPCION", "contains", "clasico")
 condicion("PRECIO", "gt", "50000")
@@ -211,9 +237,11 @@ w.btn_count.click()
 t.esperar(lambda: w._detect_worker is None)
 guardar(w, "17_filtrar", [
     w.view_buttons[gui.FILTER_VIEW], w.btn_add_condition, panel.rows[1], panel.w_combine, w.btn_count, panel.lbl_status,
-], recorte=QRect(0, 96, 1260, 500))
+])
+w.resize(1260, 840)
 panel.clear_conditions()
-w.view_buttons[0].click()
+w.tbl_files.selectRow(1)
+ver(w, gui.FIELDS_VIEW)
 
 # 18 y 19 · Cambiar un campo y menú de recetas
 dialogo = gui.FieldDialog(w, "PRECIO", "PRECIO_LISTA", "ambos", lambda _nombre, _modo: "")
@@ -227,27 +255,46 @@ menu.popup(w.btn_recipes.mapToGlobal(QPoint(0, w.btn_recipes.height())))
 pausa()
 menu.grab().save(str(OUT / "19_recetas.png"))
 menu.close()
-print("capturas 18_campo y 19_recetas")
+menu = w.btn_help.menu()
+menu.popup(w.btn_help.mapToGlobal(QPoint(0, w.btn_help.height())))
+pausa()
+menu.grab().save(str(OUT / "26_menu_ayuda.png"))
+menu.close()
+print("capturas 18_campo, 19_recetas y 26_menu_ayuda")
 
-# 3 · Limpieza de HTML
+# 3 · Limpieza: con un archivo aparte, que no pasa a las capturas siguientes
 w._run_autodetect()
 t.esperar(lambda: w._detect_worker is None)
-fila = next(r for r in range(w.tbl_fields.rowCount()) if w.tbl_fields.item(r, 2).text() == "DESCRIPCION")
-guardar(w, "03_html", [
-    w.btn_autodetect, celda(w.tbl_fields, fila, 1), celda(w.tbl_fields, fila, 5),
-    celda(w.tbl_files, 1, 4),
-], recorte=QRect(0, 96, 1260, 400))
+facturas = DATOS / "FACTURAS.qvd"
+t.facturas(facturas)
+principal, w = w, t.ventana(W / "out3", tip, facturas)
+w.resize(1260, 840)
+w.tbl_files.selectRow(1)
+ver(w, gui.CLEAN_VIEW)
+limpieza = w.clean_panel
+t.esperar(lambda: limpieza.table.rowCount() == 5)
+limpieza.table.selectRow(2)
+combo = limpieza.combos["tipo"]
+combo.setCurrentIndex(combo.findData("numero_coma"))
+combo.activated.emit(combo.currentIndex())
+guardar(w, "03_limpieza", [
+    w.view_buttons[gui.CLEAN_VIEW], encabezado(limpieza.table, 2), w.btn_apply_clean, limpieza.combos["tipo"],
+    limpieza.checks["extremos"], limpieza.chk_original, limpieza.lbl_effect, w.btn_autodetect, celda(w.tbl_files, 1, 1),
+])
+w.close()
+w = principal
 
 # 4 · Opciones de CSV, con la revisión del separador
 w._add_input_paths([str(notas)])
 t.a_csv(w)
+w.tabs.setCurrentIndex(gui.CONVERT)
 w.cmb_csv_compression.setCurrentIndex(w.cmb_csv_compression.findData("zip"))
 t.revisado(w)
 guardar(w, "04_opciones", [
-    w.txt_out_dir, w.btn_out_clear, w.cmb_format, w.cmb_csv_sep,
+    w.cmb_format, w.cmb_csv_sep,
     w.cmb_csv_compression, w.cmb_csv_quoting, union(w, w.lbl_sep_check, w.btn_use_sep),
-    w.chk_skip_existing, union(w, w.chk_verify, w.chk_verify_full), w.lbl_estimate,
-], recorte=franja(w, w.txt_out_dir, 22))
+    w.txt_out_dir, w.btn_out_clear, w.chk_skip_existing, union(w, w.chk_verify, w.chk_verify_full), w.lbl_estimate, w.tbl_plan,
+])
 
 # 11 · Pregunta al convertir con un separador que aparece en los datos
 w._ask_delimiter_conflict = gui.MainWindow._ask_delimiter_conflict.__get__(w)
@@ -269,12 +316,13 @@ w.close()
 # 5 · Proceso en curso
 w = t.ventana(W / "out5", grande)
 w.resize(1260, 840)
+w.tabs.setCurrentIndex(gui.CONVERT)
 w.start_batch(inspect_only=False)
 t.esperar(lambda: w._current_rows_done > 9_000_000, 120)
 real = ocultar_rutas(w)
 guardar(w, "05_progreso", [
     w.lbl_stage, w.progress_bar, w.lbl_metrics, w.btn_cancel,
-], recorte=franja(w, w.txt_out_dir, 22))
+], recorte=franja(w, w.tbl_plan, 50))
 restaurar(w, real)
 w._worker.request_cancel()
 t.esperar(lambda: w._worker is None, 120)
@@ -291,7 +339,7 @@ t.convertir(w)
 real = ocultar_rutas(w)
 tarjetas = union(w, w.kpi_rows.parentWidget(), w.kpi_clean.parentWidget())
 guardar(w, "06_resumen", [
-    w.lbl_header_badge, w.cmb_result_file, tarjetas, w.tbl_batch,
+    (w.lbl_header_badge, w.lbl_header_badge.rect()), w.cmb_result_file, tarjetas, w.tbl_batch,
     w.lbl_stage, w.btn_back, w.btn_new_batch,
 ])
 
@@ -303,14 +351,14 @@ guardar(w, "07_campos", [
     w.kpi_size.parentWidget(), w.kpi_verify.parentWidget(), w.kpi_clean.parentWidget(), w.txt_res_filter,
     encabezado(w.tbl_results, 3), encabezado(w.tbl_results, 5), encabezado(w.tbl_results, 6),
     w.btn_open_folder, w.btn_export_csv,
-], recorte=QRect(0, 96, 1260, 400))
+], recorte=arriba(w, 520))
 
 # 15 · Registro de ejecución
 w.res_subtabs.setCurrentIndex(2)
 barra = w.res_subtabs.tabBar()
 guardar(w, "15_registro", [
     (barra, barra.tabRect(2)), w.txt_log, w.btn_log_copy, w.btn_log_tech, w.chk_log_hide, w.btn_log_save,
-], recorte=QRect(0, 270, 1260, 480))
+], recorte=arriba(w, 720))
 w.res_subtabs.setCurrentIndex(1)
 
 # 8 · Un archivo con error
@@ -318,7 +366,7 @@ w.cmb_result_file.setCurrentIndex(2)
 barra = w.res_subtabs.tabBar()
 guardar(w, "08_error", [
     w.lbl_result_msg, (barra, barra.tabRect(2)),
-], recorte=QRect(0, 96, 1260, 230))
+], recorte=arriba(w, 330))
 
 # 9 · Pregunta antes de reemplazar
 restaurar(w, real)
@@ -341,13 +389,13 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="1.1.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="1.3.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 
 
 w.resize(1260, 840)
-w.update_notice.show_version("1.1.0")
+w.update_notice.show_version("1.3.0")
 guardar(w, "21_aviso", [w.update_notice], recorte=QRect(0, 0, 1260, 100))
 
 

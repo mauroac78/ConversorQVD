@@ -65,6 +65,32 @@ def con_separadores(src: Path, dst: Path) -> None:
     dst.write_bytes(_cambiar_textos(src, dst, "DESCRIPCION", separadores))
 
 
+def facturas(dst: Path) -> None:
+    """QVD inventado con textos para limpiar: importes con signo, espacios de más, fechas y «sin dato»."""
+    clientes = ["  Ana   Paz", "LUIS GIL ", "Eva Sosa", "N/A", "Juan  Ríos"]
+    campos = {
+        "NUMERO": [f"{i:05d}" for i in range(1, 201)],
+        "CLIENTE": [clientes[i % 5] for i in range(200)],
+        "IMPORTE": ["a convenir" if i == 57 else f"$ {i + 1}.{(i * 37) % 1000:03d},{(i * 13) % 100:02d}" for i in range(200)],
+        "ALTA": [f"{i % 28 + 1}/{i % 12 + 1}/{2022 + i % 3}" for i in range(200)],
+        "DETALLE": [f"<p>Entrega {i + 1}</p><b>Pagada</b>" for i in range(200)],
+    }
+    xml, tablas, filas = "", b"", [b""] * 200
+    for n, (nombre, valores) in enumerate(campos.items()):
+        unicos = list(dict.fromkeys(valores))
+        tabla = b"".join(b"\x04" + v.encode() + b"\0" for v in unicos)
+        xml += (f"<QvdFieldHeader><FieldName>{nombre}</FieldName><BitOffset>{8 * n}</BitOffset><BitWidth>8</BitWidth><Bias>0</Bias>"
+                f"<NumberFormat><Type>UNKNOWN</Type><nDec>0</nDec></NumberFormat><NoOfSymbols>{len(unicos)}</NoOfSymbols>"
+                f"<Offset>{len(tablas)}</Offset><Length>{len(tabla)}</Length></QvdFieldHeader>")
+        tablas += tabla
+        filas = [f + bytes([unicos.index(v)]) for f, v in zip(filas, valores)]
+    ancho = len(campos)
+    dst.write_bytes((f'<?xml version="1.0" encoding="UTF-8"?><QvdTableHeader><TableName>FACTURAS</TableName><Fields>{xml}</Fields>'
+                     f"<Compression></Compression><RecordByteSize>{ancho}</RecordByteSize><NoOfRecords>200</NoOfRecords>"
+                     f"<Offset>{len(tablas)}</Offset><Length>{ancho * 200}</Length></QvdTableHeader>\r\n").encode()
+                    + b"\0" + tablas + b"".join(filas))
+
+
 def agrandar(src: Path, dst: Path, veces: int) -> None:
     """Crea un QVD válido repitiendo `veces` la tabla de filas de `src`, para mostrar el progreso."""
     raw = src.read_bytes()

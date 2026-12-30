@@ -1,12 +1,11 @@
-"""Ventanas para mirar los datos de cerca: gráficos de un campo, comparación entre archivos e información técnica."""
+"""Para mirar los datos de cerca: gráficos de un campo, comparación entre archivos e información técnica."""
 
 from __future__ import annotations
 
 import html
-from pathlib import Path
 from typing import Callable, Optional
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -32,6 +31,9 @@ from PyQt5.QtWidgets import (
 import analisis
 import conversor_qvd as cqvd
 import graficos
+import iconos
+import tema
+from ayudas_qt import ElidedLabel, ignore_wheel, resize_to_screen
 from panel_consulta import TYPE_ICON_SIZE, TYPE_NAMES, type_icon
 
 
@@ -61,14 +63,93 @@ def _close_row(dialog: QDialog, *buttons: QPushButton) -> QHBoxLayout:
     return row
 
 
+class ChartPanel(QFrame):
+    """Al lado de las estadísticas: el gráfico principal del campo elegido y sus valores más frecuentes."""
+
+    enlarge_requested = pyqtSignal()
+    TOP = 5
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setProperty("class", "Card")
+        self.setMinimumWidth(210)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 8)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        picture = QLabel()
+        picture.setPixmap(iconos.pixmap("grafico", tema.ACTION, 20, self.devicePixelRatioF()))
+        self.lbl_name = ElidedLabel("")
+        self.lbl_name.setProperty("class", "CardTitle")
+        head.addWidget(picture)
+        head.addWidget(self.lbl_name, 1)
+        lay.addLayout(head)
+        page = QWidget()
+        page.setObjectName("ChartPage")
+        p_lay = QVBoxLayout(page)
+        p_lay.setContentsMargins(0, 0, 4, 0)
+        p_lay.setSpacing(6)
+        self.lbl_bars, self.lbl_top, self.lbl_note = QLabel(""), QLabel("Valores más frecuentes"), QLabel("")
+        self.lbl_box = QLabel("Diagrama de caja")
+        self.histogram, self.box_plot, self.top_values = graficos.Histogram(), graficos.BoxPlot(), graficos.TopValues()
+        self.histogram.setFixedHeight(150)
+        for label in (self.lbl_bars, self.lbl_box, self.lbl_top, self.lbl_note):
+            label.setProperty("class", "Muted")
+            label.setWordWrap(True)
+        for widget in (self.lbl_bars, self.histogram, self.lbl_box, self.box_plot, self.lbl_top, self.top_values, self.lbl_note):
+            p_lay.addWidget(widget)
+        p_lay.addStretch(1)
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("ChartScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setWidget(page)
+        self.scroll.setFocusPolicy(Qt.NoFocus)
+        lay.addWidget(self.scroll, 1)
+        self.btn_enlarge = QPushButton("Ampliar gráficos")
+        self.btn_enlarge.setObjectName("AccentBtn")
+        self.btn_enlarge.setToolTip("Todos los gráficos de este campo, y los de los demás. También con doble clic en la tabla.")
+        self.btn_enlarge.clicked.connect(self.enlarge_requested)
+        lay.addWidget(self.btn_enlarge)
+        self.show_field(None)
+
+    def show_field(self, s: Optional[analisis.FieldStats]) -> None:
+        self.lbl_name.setText(s.name if s is not None else "Gráficos")
+        self.btn_enlarge.setVisible(s is not None)
+        if s is None:
+            for widget in (self.lbl_bars, self.histogram, self.lbl_box, self.box_plot, self.lbl_top, self.top_values):
+                widget.setVisible(False)
+            self.lbl_note.setText("Calculá las estadísticas y elegí un campo de la tabla para ver su gráfico.")
+            self.lbl_note.setVisible(True)
+            return
+        used = s.rows - s.nulls
+        bars = s.bars or s.length_bars
+        self.lbl_bars.setText(graficos.bars_title(s) if s.bars else graficos.LENGTH_TITLE)
+        self.histogram.show_bars(bars, used)
+        self.box_plot.show_box(s.box, s.minimum, s.maximum, used)
+        top = s.repeated[: self.TOP]
+        self.top_values.show_values(top, used)
+        for widgets, visible in (
+            ((self.lbl_bars, self.histogram), bool(bars)), ((self.lbl_box, self.box_plot), s.box is not None),
+            ((self.lbl_top, self.top_values), bool(top)),
+        ):
+            for widget in widgets:
+                widget.setVisible(visible)
+        self.lbl_note.setText("El campo no tiene datos." if not used else "" if top else "Ningún valor se repite.")
+        self.lbl_note.setVisible(bool(self.lbl_note.text()))
+        self.scroll.verticalScrollBar().setValue(0)
+
+
 class FieldExplorer(QDialog):
     """Gráficos de cada campo, a partir de las estadísticas ya calculadas: no vuelve a leer el archivo."""
 
     def __init__(self, parent: Optional[QWidget], title: str, stats: list[analisis.FieldStats], start: str = "") -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Gráficos de {title}")
-        self.resize(900, 640)
-        self.setMinimumSize(640, 460)
+        self.setMinimumSize(640, 320)
+        resize_to_screen(self, 900, 640)
         self._stats = stats
         self.lst_fields = QListWidget()
         self.lst_fields.setObjectName("FieldList")
@@ -91,15 +172,20 @@ class FieldExplorer(QDialog):
         self.lbl_summary.setProperty("class", "Muted")
         self.lbl_bars, self.lbl_top = QLabel(""), QLabel("")
         self.lbl_tail, self.lbl_rest, self.lbl_none = QLabel(""), QLabel(""), QLabel("")
-        for label in (self.lbl_bars, self.lbl_top):
+        self.lbl_box, self.lbl_box_text, self.lbl_lengths = QLabel("Diagrama de caja"), QLabel(""), QLabel(graficos.LENGTH_TITLE)
+        for label in (self.lbl_bars, self.lbl_top, self.lbl_box, self.lbl_lengths):
             label.setProperty("class", "CardTitle")
-        for label in (self.lbl_summary, self.lbl_tail, self.lbl_rest, self.lbl_none):
+        for label in (self.lbl_summary, self.lbl_tail, self.lbl_rest, self.lbl_none, self.lbl_box_text):
             label.setProperty("class", "Muted")
             label.setWordWrap(True)
         self.histogram, self.top_values = graficos.Histogram(), graficos.TopValues()
-        self.histogram.setFixedHeight(230)
+        self.box_plot, self.lengths = graficos.BoxPlot(), graficos.Histogram()
+        self.lengths.setAccessibleName("Histograma del largo de los textos")
+        for chart in (self.histogram, self.lengths):
+            chart.setFixedHeight(230)
         for widget in (
-            self.lbl_name, self.lbl_summary, self.lbl_bars, self.histogram, self.lbl_tail, self.lbl_top, self.top_values,
+            self.lbl_name, self.lbl_summary, self.lbl_bars, self.histogram, self.lbl_tail, self.lbl_box,
+            self.box_plot, self.lbl_box_text, self.lbl_lengths, self.lengths, self.lbl_top, self.top_values,
             self.lbl_rest, self.lbl_none,
         ):
             if isinstance(widget, QLabel):
@@ -139,6 +225,14 @@ class FieldExplorer(QDialog):
         for widget in (self.lbl_bars, self.histogram):
             widget.setVisible(bool(s.bars))
         self.lbl_tail.setVisible(bool(self.lbl_tail.text()))
+        self.box_plot.show_box(s.box, s.minimum, s.maximum, used)
+        self.lbl_box_text.setText(graficos.box_text(s.box, used) if s.box is not None else graficos.no_box_note(s))
+        for widget in (self.lbl_box, self.box_plot):
+            widget.setVisible(s.box is not None)
+        self.lbl_box_text.setVisible(bool(self.lbl_box_text.text()))
+        self.lengths.show_bars(s.length_bars, used)
+        for widget in (self.lbl_lengths, self.lengths):
+            widget.setVisible(bool(s.length_bars))
         self.lbl_top.setText("Valores más frecuentes")
         top = s.repeated
         self.top_values.show_values(top, used)
@@ -168,8 +262,8 @@ class CompareDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Comparar estadísticas")
-        self.resize(860, 520)
-        self.setMinimumSize(560, 360)
+        self.setMinimumSize(560, 320)
+        resize_to_screen(self, 860, 520)
         # Primero los campos que están en los dos archivos: son los que se pueden comparar.
         self.diffs = sorted(analisis.compare_stats(first[1], second[1]), key=lambda d: d.first is None or d.second is None)
         lay = QVBoxLayout(self)
@@ -191,6 +285,7 @@ class CompareDialog(QDialog):
             "Solo en el segundo": lambda d: d.first is None,
         }
         self.cmb_show = QComboBox()
+        ignore_wheel(self.cmb_show)
         self.cmb_show.setAccessibleName("Qué campos mostrar")
         for i, (text, belongs) in enumerate(self._groups.items()):
             count = sum(map(belongs, self.diffs))
@@ -213,7 +308,7 @@ class CompareDialog(QDialog):
                 cell = QTableWidgetItem(text)
                 cell.setToolTip("\n".join(d.notes) if c == 2 else text)
                 if c == 1 and d.notable:
-                    cell.setForeground(QColor("#8A4B00"))
+                    cell.setForeground(QColor(tema.CAUTION))
                 self.table.setItem(r, c, cell)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -236,36 +331,63 @@ class CompareDialog(QDialog):
         self.table.scrollToTop()
 
 
-class TechnicalDialog(QDialog):
+class TechnicalPanel(QWidget):
     """Lo que el encabezado del QVD dice del archivo."""
 
-    def __init__(self, parent: Optional[QWidget], path: Path, info: analisis.TechnicalInfo) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(f"Información técnica de {path.name}")
-        self.resize(900, 600)
-        self.setMinimumSize(600, 420)
-        self._info = info
+    def __init__(self) -> None:
+        super().__init__()
+        self._info: Optional[analisis.TechnicalInfo] = None
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(8)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.lbl_msg = QLabel("")
+        self.lbl_msg.setObjectName("EmptyMsg")
+        self.lbl_msg.setWordWrap(True)
+        self.browser = QTextBrowser()
+        self.browser.setAccessibleName("Datos generales y origen")
+        lbl = QLabel("Campos")
+        lbl.setProperty("class", "CardTitle")
+        self.table = _table(analisis.TECH_HEADERS)
+        self.table.setAccessibleName("Información técnica de los campos")
+        for c in range(2, 6):
+            self.table.horizontalHeaderItem(c).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lower = QWidget()
+        lower.setObjectName("InlineOpts")  # deja ver el fondo de la tarjeta
+        lower_lay = QVBoxLayout(lower)
+        lower_lay.setContentsMargins(0, 4, 0, 0)
+        lower_lay.addWidget(lbl)
+        lower_lay.addWidget(self.table, 1)
+        self._split = QSplitter(Qt.Vertical)
+        self._split.setChildrenCollapsible(False)
+        self._split.addWidget(self.browser)
+        self._split.addWidget(lower)
+        self._split.setSizes([220, 320])
+        for widget in (self.browser, self.table):
+            widget.setMinimumHeight(60)  # las dos partes se desplazan: así entran en una pantalla chica
+        lay.addWidget(self.lbl_msg)
+        lay.addWidget(self._split, 1)
+        self.show_message("")
+
+    def show_message(self, text: str) -> None:
+        """Sin datos para mostrar: dice por qué."""
+        self._info = None
+        self.lbl_msg.setText(text)
+        self.lbl_msg.setVisible(True)
+        self._split.setVisible(False)
+
+    def load(self, info: analisis.TechnicalInfo) -> None:
+        self._info = info
         esc = html.escape
         general = "".join(
-            f'<tr><td style="color:#52605A; padding-right:14px;">{esc(k)}</td><td>{esc(v)}</td></tr>' for k, v in info.general
+            f'<tr><td style="color:{tema.MUTED}; padding-right:14px;">{esc(k)}</td><td>{esc(v)}</td></tr>' for k, v in info.general
         )
         lineage = "".join(
             f"<p><b>{esc(source or 'Origen')}</b><br>{esc(statement).replace(chr(10), '<br>')}</p>"
             for source, statement in info.lineage
         )
-        self.browser = QTextBrowser()
-        self.browser.setAccessibleName("Datos generales y origen")
         self.browser.setHtml(
             f"<table>{general}</table>"
-            + (f'<h3 style="color:#175236;">De dónde salieron los datos</h3>{lineage}' if lineage else "")
+            + (f'<h3 style="color:{tema.ACTION_DARK};">De dónde salieron los datos</h3>{lineage}' if lineage else "")
         )
-        lbl = QLabel("Campos")
-        lbl.setProperty("class", "CardTitle")
-        self.table = _table(analisis.TECH_HEADERS)
-        self.table.setAccessibleName("Información técnica de los campos")
         self.table.setRowCount(len(info.fields))
         for r, values in enumerate(info.fields):
             for c, text in enumerate(values):
@@ -274,30 +396,24 @@ class TechnicalDialog(QDialog):
                 if 2 <= c <= 5:
                     cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.table.setItem(r, c, cell)
-        for c in range(2, 6):
-            self.table.horizontalHeaderItem(c).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        for c in range(self.table.columnCount()):
+            self.table.setColumnHidden(c, not any(f[c] for f in info.fields))
         self.table.resizeColumnsToContents()
         for c in range(self.table.columnCount()):
-            self.table.setColumnWidth(c, min(260, self.table.columnWidth(c) + 8))
-        for c, empty in enumerate(not any(f[c] for f in info.fields) for c in range(len(analisis.TECH_HEADERS))):
-            self.table.setColumnHidden(c, empty)
-        lower = QWidget()
-        lower_lay = QVBoxLayout(lower)
-        lower_lay.setContentsMargins(0, 4, 0, 0)
-        lower_lay.addWidget(lbl)
-        lower_lay.addWidget(self.table, 1)
-        split = QSplitter(Qt.Vertical)
-        split.setChildrenCollapsible(False)
-        split.addWidget(self.browser)
-        split.addWidget(lower)
-        split.setSizes([260, 280])
-        lay.addWidget(split, 1)
-        btn = QPushButton("Copiar")
-        btn.setToolTip("Copia todo como texto, para pegarlo en un documento o en Excel.")
-        btn.clicked.connect(self._copy)
-        lay.addLayout(_close_row(self, btn))
+            if not self.table.isColumnHidden(c):
+                self.table.setColumnWidth(c, min(260, self.table.columnWidth(c) + 8))
+        self.lbl_msg.setVisible(False)
+        self._split.setVisible(True)
 
-    def _copy(self) -> None:
+    def filter_fields(self, text: str) -> None:
+        """Deja a la vista los campos cuyo nombre contiene `text`, en minúsculas."""
+        for r in range(self.table.rowCount()):
+            self.table.setRowHidden(r, text not in self.table.item(r, 0).text().lower())
+
+    def copy(self) -> None:
+        """Copia todo como texto, para pegarlo en un documento o en Excel."""
+        if self._info is None:
+            return
         lines = [f"{k}\t{v}" for k, v in self._info.general]
         lines += ["", "\t".join(analisis.TECH_HEADERS), *("\t".join(f) for f in self._info.fields)]
         for source, statement in self._info.lineage:

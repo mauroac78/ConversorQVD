@@ -8,6 +8,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 import analisis
+import ayudas_qt
 import calidad
 import conversor_qvd as cqvd
 import filtros
@@ -43,6 +44,7 @@ class RuleRow(QFrame):
         lbl = QLabel("Si no se cumple:")
         lbl.setProperty("class", "Muted")
         self.cmb_severity = QComboBox()
+        ayudas_qt.ignore_wheel(self.cmb_severity)
         for key, text in calidad.SEVERITIES.items():
             self.cmb_severity.addItem(text, key)
         self.cmb_severity.setCurrentIndex(self.cmb_severity.findData(rule.severity))

@@ -87,6 +87,7 @@ from PyQt5.QtWidgets import (
     QTabWidget,
     QTextBrowser,
     QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -98,14 +99,20 @@ if str(_APP_DIR) not in sys.path:
 
 import actualizacion  # noqa: E402
 import analisis  # noqa: E402
+import ayudas_qt  # noqa: E402
+from ayudas_qt import ElidedLabel  # noqa: E402
 import calidad  # noqa: E402
 import constancia  # noqa: E402
 import consultas  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
 import filtros  # noqa: E402
+import limpieza  # noqa: E402
 import recetas  # noqa: E402
+import iconos  # noqa: E402
+import navegacion  # noqa: E402
 import registro  # noqa: E402
-from dialogos import FieldDialog  # noqa: E402
+import tema  # noqa: E402
+from dialogos import FieldDialog, NameDelegate  # noqa: E402
 from panel_consulta import (  # noqa: E402
     TYPE_ICON_SIZE,
     TYPE_NAMES,
@@ -116,8 +123,11 @@ from panel_consulta import (  # noqa: E402
     type_icon,
 )
 from panel_calidad import QualityPanel  # noqa: E402
+from seccion_archivos import FILE_ROLE, FileDelegate, FilesPage, file_marks, rows_text  # noqa: E402
+from seccion_convertir import ConvertPage, PlanRow  # noqa: E402
+from seccion_limpieza import CleanPanel, CleanRow  # noqa: E402
 from panel_filtro import FilterPanel  # noqa: E402
-from ventanas_datos import CompareDialog, FieldExplorer, TechnicalDialog  # noqa: E402
+from ventanas_datos import ChartPanel, CompareDialog, FieldExplorer, TechnicalPanel  # noqa: E402
 
 
 CONSOLE_EXE = "ConversorQVD-consola.exe"
@@ -144,14 +154,6 @@ def _guide_path() -> Optional[Path]:
     base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
     guide = base / GUIDE_NAME
     return guide if guide.is_file() else None
-
-
-def _format_hms(seconds: float) -> str:
-    """Formatea segundos como HH:MM:SS."""
-    total_s = max(0, int(round(seconds)))
-    h, rem = divmod(total_s, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 # Cómo se muestra cada estado interno del motor: (en la lista de resultados, en el resumen del lote).
@@ -259,7 +261,7 @@ class CleanTabBar(QTabBar):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setFont(QFont("Segoe UI", 9, QFont.DemiBold))
+        self.setFont(ayudas_qt.font(QFont.DemiBold))
         self.setExpanding(False)
         self.setUsesScrollButtons(False)
         self.setElideMode(Qt.ElideNone)
@@ -433,7 +435,7 @@ class FlexTable(QTableWidget):
     def fit_flex_column(self) -> None:
         hdr = self.horizontalHeader()
         needed = sum(
-            max(self.sizeHintForColumn(c), hdr.sectionSizeHint(c)) for c in range(self.columnCount())
+            max(self.sizeHintForColumn(c), hdr.sectionSizeHint(c)) for c in range(self.columnCount()) if not self.isColumnHidden(c)
         )
         mode = QHeaderView.Stretch if needed <= self.viewport().width() else QHeaderView.ResizeToContents
         if hdr.sectionResizeMode(self._flex_col) != mode:
@@ -444,8 +446,58 @@ class FlexTable(QTableWidget):
         self.fit_flex_column()
 
 
+class FieldsTable(FlexTable):
+    """Tabla de campos. Con varias filas elegidas, tildar una casilla (o la barra espaciadora) las cambia a todas."""
+
+    bulk_toggled = pyqtSignal(int, bool)  # columna y estado nuevo
+    CHECKS = (0, 1)
+
+    def chosen_rows(self) -> list[int]:
+        return sorted(i.row() for i in self.selectionModel().selectedRows() if not self.isRowHidden(i.row()))
+
+    def _toggle_all(self, row: int, col: int) -> None:
+        cell = self.item(row, col)
+        if cell is not None:
+            self.bulk_toggled.emit(col, cell.checkState() != Qt.Checked)
+
+    def mousePressEvent(self, event) -> None:
+        index = self.indexAt(event.pos())
+        rows = self.chosen_rows()
+        if (
+            event.button() == Qt.LeftButton and event.modifiers() == Qt.NoModifier and index.isValid()
+            and index.column() in self.CHECKS and len(rows) > 1 and index.row() in rows
+        ):
+            self._toggle_all(index.row(), index.column())
+            self._swallow = True  # al soltar el botón, Qt volvería a cambiar esta casilla
+            return
+        self._swallow = False
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if getattr(self, "_swallow", False):
+            self._swallow = False
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if self.indexAt(event.pos()).column() in self.CHECKS:
+            self.mousePressEvent(event)  # dos clics rápidos son dos cambios, también con varias filas
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        rows = self.chosen_rows()
+        if event.key() == Qt.Key_Space and event.modifiers() == Qt.NoModifier and rows:
+            col = self.currentColumn() if self.currentColumn() in self.CHECKS else 0
+            self._toggle_all(self.currentRow() if self.currentRow() in rows else rows[0], col)
+        else:
+            super().keyPressEvent(event)
+
+
 class LogView(QTextEdit):
     """Muestra el registro con estilo de consola. Mientras hay una tarea en curso se actualiza solo."""
+
+    refreshed = pyqtSignal()
 
     def __init__(self, log: "registro.Log") -> None:
         super().__init__()
@@ -461,6 +513,7 @@ class LogView(QTextEdit):
         pos = bar.value()
         self.setHtml(self._log.to_html())
         bar.setValue(pos)
+        self.refreshed.emit()
         if self._log.running and not self._timer.isActive():
             self._timer.start()
 
@@ -480,8 +533,8 @@ class KpiIcon(QWidget):
     """Ícono verde de una tarjeta del resumen, dibujado con QPainter para verse nítido en cualquier escala."""
 
     KINDS = ("filas", "tamano", "verificacion", "tiempo", "limpio")
-    GREEN = QColor("#1F6B45")
-    BACKGROUND = QColor("#E3EFE8")
+    GREEN = QColor(tema.ACTION)
+    BACKGROUND = QColor(tema.POSITIVE)
 
     def __init__(self, kind: str, size: int = 30) -> None:
         super().__init__()
@@ -560,34 +613,6 @@ class KpiIcon(QWidget):
             p.drawPath(star)
 
 
-class ElidedLabel(QLabel):
-    """Etiqueta de una línea que abrevia el texto al ancho disponible y lo muestra completo en el tooltip."""
-
-    def __init__(self, text: str = "", elide: Qt.TextElideMode = Qt.ElideRight) -> None:
-        super().__init__()
-        self._full_text = ""
-        self._elide = elide
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.setText(text)
-
-    def setText(self, text: str) -> None:
-        self._full_text = text
-        self._refresh()
-
-    def text(self) -> str:
-        """Texto completo, aunque en pantalla se vea abreviado."""
-        return self._full_text
-
-    def _refresh(self) -> None:
-        shown = self.fontMetrics().elidedText(self._full_text, self._elide, max(0, self.width() - 4))
-        super().setText(shown)
-        self.setToolTip(self._full_text if shown != self._full_text else "")
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._refresh()
-
-
 def _animations_enabled() -> bool:
     """Si Windows tiene activados los efectos de animación (Accesibilidad → Efectos visuales)."""
     if sys.platform != "win32":
@@ -645,14 +670,15 @@ class UpdateNotice(QPushButton):
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        pen = QPen(QColor("#FFD98A"), 2.2)
+        pen = QPen(QColor(tema.NOTICE_ARROW), 2.2)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         p.setPen(pen)
-        x, y = 8.0 - 6.0 * float(self._anim.currentValue() or 0.0), self.height() / 2
-        p.drawLine(QPointF(x, y), QPointF(x + 14, y))
-        p.drawPolyline(QPointF(x + 5, y - 5), QPointF(x, y), QPointF(x + 5, y + 5))
+        x, y = 14.0, self.height() / 2 - 5.0 - 3.0 * float(self._anim.currentValue() or 0.0)
+        p.drawLine(QPointF(x, y), QPointF(x, y + 13))
+        p.drawPolyline(QPointF(x - 5, y + 5), QPointF(x, y), QPointF(x + 5, y + 5))
         p.end()
+
 
 
 class HelpDialog(QDialog):
@@ -661,8 +687,8 @@ class HelpDialog(QDialog):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ayuda · ConversorQVD")
-        self.resize(660, 560)
-        self.setMinimumSize(520, 420)
+        self.setMinimumSize(520, 320)
+        ayudas_qt.resize_to_screen(self, 660, 560)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 16, 16, 14)
@@ -670,39 +696,42 @@ class HelpDialog(QDialog):
 
         browser = QTextBrowser()
         browser.setOpenExternalLinks(True)
-        browser.setStyleSheet("QTextBrowser { padding: 12px; font-size: 9.5pt; }")
+        browser.setStyleSheet("QTextBrowser { padding: 12px; font-size: 10pt; }")
         browser.setHtml(
             """
-            <h2 style="margin-top:0; color:#175236;">ConversorQVD %VERSION%</h2>
+            <h2 style="margin-top:0; color:%ACENTO%;">ConversorQVD %VERSION%</h2>
             <p>Convierte archivos binarios de QlikView (<b>.qvd</b>) directamente a
             <b>Apache Parquet</b> o <b>CSV</b> en streaming, sin necesidad de instalar QlikView
             y respetando los tipos reales almacenados en las tablas de símbolos.</p>
 
-            <h3 style="color:#14211B; margin-bottom:4px;">Cómo usar la aplicación</h3>
+            <h3 style="color:%TEXTO%; margin-bottom:4px;">Cómo usar la aplicación</h3>
             <ol style="margin-top:4px; line-height:1.45;">
-              <li><b>Cargar archivos:</b> usá <i>+ Archivos…</i>, <i>+ Carpeta…</i> o simplemente
-              arrastrá archivos/carpetas desde el Explorador hacia la ventana.</li>
-              <li><b>Conocer los datos (opcional):</b> arriba de la tabla de campos, <i>Estadísticas</i> calcula
+              <li><b>Cargar archivos:</b> usá <i>Archivos…</i>, <i>Carpeta…</i> o simplemente
+              arrastrá archivos/carpetas desde el Explorador hacia la ventana. La lista queda a la izquierda en todas las
+              secciones, menos en Consultar; el triángulo del borde la oculta para dejar más lugar.</li>
+              <li><b>Conocer los datos (opcional):</b> en la sección <i>Explorar</i>, <i>Estadísticas</i> calcula
               distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada
-              campo, y permite exportarlos a CSV o HTML. <i>Gráficos…</i> muestra la distribución y los valores más
-              frecuentes; <i>Comparar</i>, las diferencias con otro archivo. <i>Vista previa</i> muestra las primeras
-              100 filas. <i>Más → Información técnica…</i> dice quién generó el archivo y de dónde salieron los datos.</li>
-              <li><b>Controlar la calidad (opcional):</b> en <i>Calidad</i>, agregá lo que cada campo tiene que cumplir, o
+              campo, y permite exportarlos a CSV o HTML. Al lado se dibuja el campo elegido, y
+              <i>Ampliar gráficos</i> los muestra todos; <i>Comparar</i>, las diferencias con otro archivo. <i>Vista previa</i> muestra las primeras
+              100 filas del original. <i>Información técnica</i> dice quién generó el archivo y de dónde salieron los datos.</li>
+              <li><b>Controlar la calidad (opcional):</b> en <i>Explorar → Calidad</i>, agregá lo que cada campo tiene que cumplir, o
               usá <i>Sugerir</i>. <i>Comprobar</i> cuenta las filas que no cumplen e <i>Informe…</i> guarda el resultado.
               En una fecha podés escribir <code>hoy</code>. Las reglas no cambian la conversión.</li>
-              <li><b>Exportar solo una parte (opcional):</b> en <i>Campos</i>, destildá <i>Exportar</i> en los que
+              <li><b>Exportar solo una parte (opcional):</b> en <i>Preparar salida → Campos</i>, destildá <i>Exportar</i> en los que
               no necesites. En <i>Filtrar</i>, agregá condiciones para elegir las filas: fechas, números o textos que
               contienen una palabra. Se combinan con todas, alguna o una fórmula, por ejemplo
               <code>1 Y NO (2 O 3)</code>. <i>Contar filas</i> dice cuántas cumplen. La salida termina en
-              <code>_filtrado</code> y no reemplaza a la completa.</li>
-              <li><b>Limpiar HTML por campo (opcional):</b> hacé clic en un QVD de la tabla izquierda
-              para ver sus columnas a la derecha. Marcá las que tengan código HTML (por ejemplo
-              <code>DETALLE</code> en notas) para generar una columna adicional <code>&lt;CAMPO&gt;_LIMPIO</code>
-              sin etiquetas HTML y conservando párrafos. También podés usar <i>Autodetectar HTML</i>.</li>
-              <li><b>Cambiar un campo (opcional):</b> con doble clic, o con <i>Cambiar campo…</i>, se le da otro
-              nombre en la salida. Si el campo guarda un número y un texto, como <code>1234,5</code> y
-              <code>$ 1.234,50</code>, se elige cuál exportar, o los dos.</li>
-              <li><b>Elegir formato de salida:</b>
+              <code>_filtrado</code> y no reemplaza a la completa. <i>Vista de salida</i> muestra las primeras filas tal como
+              van a quedar.</li>
+              <li><b>Limpiar textos (opcional):</b> en <i>Preparar salida → Limpieza</i> elegí uno o varios campos y qué
+              hacerles: quitar espacios, HTML o tildes, o convertirlos en número o fecha, como <code>$ 1.234,56</code> en
+              <code>1234,56</code>. <i>Aplicar sugerencias</i> usa lo que propone la aplicación según una muestra. El campo
+              original no cambia: el resultado va en otra columna, <code>&lt;CAMPO&gt;_LIMPIO</code>. Lo que no se puede
+              convertir queda vacío y se avisa.</li>
+              <li><b>Cambiar un campo (opcional):</b> doble clic en <i>Nombre en la salida</i>, o F2, para
+              escribir otro nombre. Si el campo guarda un número y un texto, como <code>1234,5</code> y
+              <code>$ 1.234,50</code>, con <i>Cambiar campo…</i> se elige cuál exportar, o los dos.</li>
+              <li><b>Elegir formato y carpeta:</b> en la sección <i>Convertir</i>.
                 <ul>
                   <li><b>Parquet (.parquet):</b> ideal para analítica rápida (DuckDB/Python/Spark),
                   tipado estricto y máxima compresión (<code>zstd</code> recomendada).</li>
@@ -712,54 +741,55 @@ class HelpDialog(QDialog):
                   dobles automáticas (<i>En texto / saltos de línea</i>) para que los Enter dentro
                   de una nota larga <b>no rompan las filas</b>. Debajo de las opciones, la aplicación
                   avisa si el separador elegido aparece dentro de los textos y sugiere otro.</li>
-                  <li>Debajo se ve el <b>tamaño estimado</b> de la salida y el espacio libre en el disco.</li>
+                  <li><b>Qué se va a escribir</b> muestra cada archivo que se va a generar, si ya existe uno con ese
+                  nombre, el <b>tamaño estimado</b> y el espacio libre en el disco.</li>
                 </ul>
               </li>
               <li><b>Ejecutar y revisar:</b> hacé clic en <i>Convertir</i> (o <i>Solo inspeccionar</i>
               para revisar estructura sin escribir archivos). Seguí el progreso en tiempo real o cancelá
-              sin dejar archivos corruptos. Al terminar, consultá la pestaña <i>3. Resultado de la conversión</i>
-              y exportá el detalle a CSV si lo necesitás. Desde ahí podés volver a la configuración o empezar un
+              sin dejar archivos corruptos. Al terminar, la aplicación pasa a <i>Resultados</i>; con
+              <i>Guardar campos…</i> se exporta el detalle a CSV. Desde ahí podés volver a la configuración o empezar un
               <i>Nuevo lote</i>, que vacía la lista y conserva las opciones de salida.</li>
             </ol>
 
-            <h3 style="color:#14211B; margin-bottom:4px;">Recetas y conversiones repetidas</h3>
+            <h3 style="color:%TEXTO%; margin-bottom:4px;">Recetas y conversiones repetidas</h3>
             <p style="margin-top:4px;"><b>Recetas → Guardar como receta…</b> guarda los archivos incluidos, sus campos y
             filtros, y las opciones de salida, para repetir la conversión igual. <b>Copiar comando para programarla</b>
             sirve para ejecutarla desde el Programador de tareas de Windows, sin abrir la ventana.
             <b>Convertir solo si cambió</b> omite los QVD que siguen iguales. <b>Guardar constancia</b> deja un archivo con
             la huella SHA-256 del QVD y de la salida, las filas, los filtros y el nivel de verificación.</p>
 
-            <h3 style="color:#14211B; margin-bottom:4px;">Consultar sin convertir</h3>
-            <p style="margin-top:4px;">En la pestaña <i>2. Consultar</i>, cada archivo de la lista es una tabla y se puede
+            <h3 style="color:%TEXTO%; margin-bottom:4px;">Consultar sin convertir</h3>
+            <p style="margin-top:4px;">En la sección <i>Consultar</i>, cada archivo de la lista es una tabla y se puede
             consultar con SQL. <b>Ejemplos</b> escribe consultas frecuentes: contar por campo, buscar duplicados, cruzar dos
-            archivos o unir varios con los mismos campos. Se muestran las primeras 1.000 filas; <b>Exportar</b> guarda todas
-            en Parquet, CSV o una base DuckDB. Los filtros y campos elegidos en la primera pestaña no se aplican. Una
+            archivos, unir varios con los mismos campos, convertir tipos o numerar y acumular filas. Si la consulta tiene un
+            error, lo marca y, cuando sabe cómo se arregla, ofrece <b>Corregir</b>. Se muestran las primeras 1.000 filas; <b>Exportar</b> guarda todas
+            en Parquet, CSV o una base DuckDB. Los filtros y campos elegidos en <i>Preparar salida</i> no se aplican. Una
             consulta solo puede leer los archivos de la lista.</p>
 
-            <h3 style="color:#14211B; margin-bottom:4px;">Atajos de teclado</h3>
+            <h3 style="color:%TEXTO%; margin-bottom:4px;">Atajos de teclado</h3>
             <p style="margin-top:4px;"><b>Ctrl+O</b> agregar archivos · <b>Ctrl+Mayús+O</b> agregar carpeta ·
             <b>Supr</b> quitar el archivo seleccionado · <b>Ctrl+Enter</b> convertir, o ejecutar la consulta ·
-            <b>Mayús+Esc</b> cancelar el proceso · <b>F1</b> ayuda</p>
+            <b>Ctrl+Tab</b> pasar a la sección siguiente · <b>Ctrl+B</b> ocultar o mostrar la lista · <b>Mayús+Esc</b> cancelar el proceso · <b>F1</b> ayuda</p>
 
-            <h3 style="color:#14211B; margin-bottom:4px;">Rendimiento</h3>
+            <h3 style="color:%TEXTO%; margin-bottom:4px;">Rendimiento</h3>
             <p style="margin-top:4px;">La conversión usa todos los núcleos de la PC: comprime el ZIP en varios
             hilos y limpia el HTML en varios procesos. En una PC con pocos núcleos funciona igual, aunque tarda
             más. El registro de ejecución indica cuántos usó.</p>
-            <h3 style="color:#14211B; margin-bottom:4px;">Actualizaciones</h3>
-            <p style="margin-top:4px;">El botón <b>Actualizar</b>, arriba a la derecha junto a <i>Ayuda</i>,
-            consulta en GitHub si hay una versión nueva.
+            <h3 style="color:%TEXTO%; margin-bottom:4px;">Actualizaciones</h3>
+            <p style="margin-top:4px;"><b>Ayuda → Buscar actualizaciones…</b> consulta en GitHub si hay una versión nueva.
             Si la hay, muestra las novedades y pregunta antes de instalarla. Al aceptar, descarga la versión,
             comprueba que el archivo sea el publicado, cierra la aplicación, la actualiza con su guía y la
             vuelve a abrir. Si algo falla, vuelve a la versión anterior. Además, conserva la versión anterior
             en una carpeta al lado, terminada en <code>.anterior</code>. Al abrirse, la aplicación
-            consulta el número de la última versión y, si hay una nueva, lo avisa junto al nombre, sin interrumpir. No
+            consulta el número de la última versión y, si hay una nueva, lo avisa debajo del nombre, sin interrumpir. No
             envía datos tuyos ni de los archivos. Se puede desactivar acá abajo.</p>
 
-            <h3 style="color:#14211B; margin-bottom:4px;">Portabilidad</h3>
+            <h3 style="color:%TEXTO%; margin-bottom:4px;">Portabilidad</h3>
             <p style="margin-top:4px;">Copiando la carpeta completa donde está <code>ConversorQVD.exe</code>
             (junto con su subcarpeta <code>_internal</code> y la guía de uso) podés ejecutarla en cualquier PC
             Windows 64 bits sin instalar Python ni dependencias.</p>
-            """.replace("%VERSION%", cqvd.__version__)
+            """.replace("%VERSION%", cqvd.__version__).replace("%ACENTO%", tema.ACTION_DARK).replace("%TEXTO%", tema.TEXT)
         )
 
         btn_row = QHBoxLayout()
@@ -787,534 +817,8 @@ class HelpDialog(QDialog):
 
 
 
-MODERN_QSS = """
-QMainWindow, QDialog, QWidget {
-    background-color: #E9ECEA;
-    color: #14211B;
-    font-family: "Segoe UI", sans-serif;
-    font-size: 9pt;
-}
-QFrame#HeaderCard {
-    background-color: #1F6B45;
-    border: none;
-    border-radius: 4px;
-}
-QFrame#HeaderCard QLabel {
-    background: transparent;
-    color: #FFFFFF;
-}
-QPushButton#UpdateNotice {
-    margin-left: 28px;
-    padding: 3px 12px;
-    background-color: #FFE3A6;
-    color: #4A2C00;
-    border: none;
-    border-radius: 9px;
-    font-weight: 600;
-}
-QPushButton#UpdateNotice:hover, QPushButton#UpdateNotice:focus {
-    background-color: #FFF1CF;
-}
-QPushButton#UpdateNotice:disabled {
-    background-color: #C9D8CF;
-    color: #3A4741;
-}
-QLabel#HeaderBadge {
-    padding: 4px 10px;
-}
-QFrame.Card, QFrame.KpiCard {
-    background-color: #FFFFFF;
-    border: 1px solid #D5DBD8;
-    border-radius: 4px;
-}
-QFrame.Card QLabel, QFrame.Card QCheckBox, QFrame.KpiCard QLabel, QWidget#InlineOpts, QFrame.Card QSplitter {
-    background-color: transparent;
-}
-QLabel.CardTitle {
-    font-size: 11pt;
-    font-weight: 600;
-}
-QLabel.Muted, QLabel.KpiTitle, QLabel.KpiSub {
-    color: #52605A;
-    font-size: 8.5pt;
-}
-QLabel.KpiValue {
-    font-size: 13pt;
-    font-weight: 600;
-}
-QTabWidget::pane {
-    border: none;
-    background: transparent;
-    margin-top: 6px;
-}
-QTabBar::tab {
-    background-color: #CFD6D2;
-    color: #14211B;
-    border: 1px solid #C3CBC7;
-    border-top-left-radius: 4px;
-    border-top-right-radius: 4px;
-    padding: 6px 14px;
-    margin-right: 2px;
-}
-QTabBar::tab:selected {
-    background-color: #FFFFFF;
-    border-top: 3px solid #1F6B45;
-}
-QTabBar::tab:hover:!selected {
-    background-color: #DFE6E2;
-}
-QTabBar::tab:focus {
-    border: 2px solid #1F6B45;
-}
-QPushButton {
-    background-color: #FFFFFF;
-    color: #14211B;
-    border: 1px solid #7C8983;
-    border-radius: 4px;
-    padding: 4px 11px;
-}
-QPushButton:hover {
-    background-color: #F0F5F2;
-    border-color: #1F6B45;
-}
-QPushButton:pressed {
-    background-color: #D5E8DD;
-}
-QPushButton:focus {
-    border: 2px solid #1F6B45;
-    padding: 3px 10px;
-}
-QPushButton#AccentBtn {
-    color: #175236;
-    border-color: #1F6B45;
-}
-QPushButton#SegBtn {
-    background-color: transparent;
-    color: #3A4741;
-    border: 1px solid #C3CBC7;
-    padding: 3px 10px;
-}
-QPushButton#SegBtn:hover {
-    background-color: #F0F5F2;
-}
-QPushButton#SegBtn:checked {
-    background-color: #D5E8DD;
-    color: #175236;
-    border-color: #1F6B45;
-}
-QPushButton#SegBtn:focus {
-    border: 2px solid #1F6B45;
-    padding: 2px 9px;
-}
-QPushButton#SegBtn:disabled {
-    color: #87918C;
-    border-color: #D5DBD8;
-}
-QTextEdit#txt_log {
-    background-color: #101512;
-    color: #E4EAE7;
-    border: 1px solid #101512;
-    border-radius: 4px;
-    padding: 10px 14px;
-    font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 9.5pt;
-    selection-background-color: #1F6B45;
-    selection-color: #FFFFFF;
-}
-QLabel#lbl_estimate[estado="aviso"] {
-    color: #A32018;
-    font-weight: 600;
-}
-QPushButton#PrimaryBtn {
-    background-color: #1F6B45;
-    color: #FFFFFF;
-    border-color: #1F6B45;
-    font-weight: 600;
-}
-QPushButton#PrimaryBtn:hover {
-    background-color: #175236;
-}
-QPushButton#PrimaryBtn:focus {
-    border-color: #14211B;
-}
-QPushButton#GhostBtn {
-    background-color: transparent;
-    color: #3A4741;
-    border-color: transparent;
-}
-QPushButton#GhostBtn:hover {
-    background-color: #E9ECEA;
-    color: #14211B;
-}
-QPushButton#GhostBtn:pressed {
-    background-color: #D5E8DD;
-}
-QPushButton#GhostBtn:focus {
-    border-color: #1F6B45;
-}
-QPushButton#DangerBtn {
-    color: #A32018;
-    border-color: #C98B86;
-}
-QPushButton#DangerBtn:hover {
-    background-color: #FBEDEC;
-    border-color: #A32018;
-}
-QPushButton#HelpBtn {
-    background-color: transparent;
-    color: #FFFFFF;
-    border-color: #FFFFFF;
-}
-QPushButton#HelpBtn:hover {
-    background-color: #175236;
-}
-QPushButton:disabled, QPushButton#AccentBtn:disabled, QPushButton#PrimaryBtn:disabled, QPushButton#DangerBtn:disabled {
-    background-color: #EEF0EF;
-    color: #87918C;
-    border-color: #C3CBC7;
-}
-QPushButton#GhostBtn:disabled {
-    background-color: transparent;
-    color: #9AA39F;
-    border-color: transparent;
-}
-QLineEdit, QComboBox {
-    background-color: #FFFFFF;
-    color: #14211B;
-    border: 1px solid #7C8983;
-    border-radius: 4px;
-    padding: 3px 8px;
-    min-height: 22px;
-    selection-background-color: #1F6B45;
-    selection-color: #FFFFFF;
-}
-QLineEdit:focus, QComboBox:focus {
-    border: 2px solid #1F6B45;
-    padding: 2px 7px;
-}
-QLineEdit:disabled, QComboBox:disabled {
-    background-color: #EEF0EF;
-    color: #87918C;
-    border-color: #C3CBC7;
-}
-QComboBox::drop-down {
-    border: none;
-    width: 24px;
-}
-QComboBox::down-arrow {
-    image: url("@FLECHA@");
-    width: 12px;
-    height: 12px;
-}
-QComboBox QAbstractItemView {
-    background-color: #FFFFFF;
-    color: #14211B;
-    border: 1px solid #7C8983;
-    selection-background-color: #D5E8DD;
-    selection-color: #14211B;
-    outline: 0;
-}
-QComboBox QAbstractItemView::item {
-    min-height: 24px;
-    padding: 2px 8px;
-}
-QComboBox QAbstractItemView::item:selected, QComboBox QAbstractItemView::item:hover {
-    background-color: #D5E8DD;
-    color: #14211B;
-}
-QPushButton::menu-indicator {
-    subcontrol-origin: padding;
-    subcontrol-position: center right;
-    right: 6px;
-}
-QPushButton#MenuBtn {
-    padding-right: 22px;
-}
-QMenu {
-    background: #FFFFFF;
-    border: 1px solid #A9B5AF;
-    padding: 4px;
-}
-QMenu::item {
-    padding: 6px 18px;
-}
-QMenu::item:selected {
-    background: #D5E8DC;
-    color: #14211B;
-}
-QMenu::item:disabled {
-    color: #87918C;
-}
-QMenu::separator {
-    height: 1px;
-    background: #D5DCD8;
-    margin: 4px 8px;
-}
-QCheckBox {
-    spacing: 7px;
-}
-QCheckBox:focus {
-    color: #175236;
-    text-decoration: underline;
-}
-QCheckBox:disabled {
-    color: #87918C;
-}
-QCheckBox::indicator, QTableWidget::indicator {
-    width: 14px;
-    height: 14px;
-    border: 1px solid #7C8983;
-    border-radius: 3px;
-    background-color: #FFFFFF;
-}
-QCheckBox::indicator:checked, QTableWidget::indicator:checked {
-    background-color: #1F6B45;
-    border-color: #1F6B45;
-    image: url("@TILDE@");
-}
-QCheckBox::indicator:disabled, QTableWidget::indicator:disabled {
-    background-color: #EEF0EF;
-    border-color: #C3CBC7;
-}
-QCheckBox::indicator:checked:disabled, QTableWidget::indicator:checked:disabled {
-    background-color: #87918C;
-    border-color: #87918C;
-}
-QTableWidget {
-    background-color: #FFFFFF;
-    alternate-background-color: #F5F7F6;
-    border: 1px solid #C3CBC7;
-    gridline-color: #C3CBC7;
-    selection-background-color: #D5E8DD;
-    selection-color: #14211B;
-}
-QTableWidget:focus {
-    border-color: #1F6B45;
-}
-QTableWidget::item {
-    padding: 1px 3px;
-}
-QTableWidget::item:selected {
-    background-color: #D5E8DD;
-    color: #14211B;
-}
-QHeaderView {
-    background-color: #DFE6E2;
-}
-QTableCornerButton::section {
-    background-color: #DFE6E2;
-    border: none;
-}
-QHeaderView::section {
-    background-color: #DFE6E2;
-    color: #14211B;
-    font-weight: 600;
-    border: none;
-    border-right: 1px solid #C3CBC7;
-    border-bottom: 1px solid #7C8983;
-    padding: 4px 6px;
-}
-QHeaderView::section:vertical {
-    color: #52605A;
-    font-weight: 400;
-    border-bottom: 1px solid #C3CBC7;
-    padding: 1px 6px;
-}
-QProgressBar {
-    background-color: #CFD6D2;
-    color: #14211B;
-    border: none;
-    text-align: center;
-    border-radius: 4px;
-    font-size: 8.5pt;
-}
-QProgressBar::chunk {
-    border-radius: 4px;
-    background-color: #7DBF9B;
-}
-QLabel#StageMsg {
-    font-weight: 600;
-}
-QLabel#StageMsg[estado="error"] {
-    color: #A32018;
-}
-QProgressBar[estado="error"]::chunk {
-    background-color: #E3A39E;
-}
-QProgressBar[estado="aviso"]::chunk {
-    background-color: #E8C07A;
-}
-QLabel#HeaderVersion {
-    font-size: 8.5pt;
-}
-QLabel#FieldError {
-    color: #A32018;
-    background-color: transparent;
-}
-QLineEdit[invalido="true"] {
-    border: 2px solid #A32018;
-    padding: 2px 7px;
-}
-QTreeWidget, QPlainTextEdit#SqlEditor {
-    background-color: #FFFFFF;
-    color: #14211B;
-    border: 1px solid #C3CBC7;
-    border-radius: 4px;
-    selection-background-color: #D5E8DD;
-    selection-color: #14211B;
-}
-QTreeWidget::item {
-    padding: 2px;
-}
-QTreeWidget::item:selected {
-    background-color: #D5E8DD;
-    color: #14211B;
-}
-QPlainTextEdit#SqlEditor {
-    font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 10pt;
-    padding: 6px;
-}
-QTreeWidget:focus, QPlainTextEdit#SqlEditor:focus {
-    border-color: #1F6B45;
-}
-QLabel#lbl_query_status[estado="ok"] {
-    color: #1F6B45;
-    font-weight: 600;
-}
-QLabel#lbl_query_status[estado="aviso"] {
-    color: #8A4B00;
-}
-QLabel#lbl_query_status[estado="error"] {
-    color: #A32018;
-}
-QScrollArea#FilterScroll, QWidget#FilterRows {
-    background-color: #FFFFFF;
-}
-QStackedWidget#FieldsStack, QWidget#FilterPanel, QWidget#FilterCombine, QWidget#FilterSpacer {
-    background-color: transparent;
-}
-QScrollArea#FilterScroll {
-    border: 1px solid #C3CBC7;
-}
-QLabel#lbl_filter_status[estado="ok"] {
-    color: #1F6B45;
-    font-weight: 600;
-}
-QLabel#lbl_filter_status[estado="aviso"] {
-    color: #8A4B00;
-}
-QFrame#RuleRow {
-    background-color: transparent;
-    border: none;
-    border-bottom: 1px solid #E3E8E5;
-}
-QLabel#RuleResult {
-    color: #52605A;
-}
-QLabel#RuleResult[estado="ok"] {
-    color: #1F6B45;
-}
-QLabel#RuleResult[estado="aviso"], QLabel#RuleResult[estado="sin_comprobar"] {
-    color: #8A4B00;
-}
-QLabel#RuleResult[estado="error"] {
-    color: #A32018;
-    font-weight: 600;
-}
-QWidget#ChartPage {
-    background-color: #FFFFFF;
-}
-QWidget#ChartPage QLabel {
-    background-color: transparent;
-}
-QListWidget#FieldList {
-    background-color: #FFFFFF;
-    border: 1px solid #C3CBC7;
-    outline: none;
-}
-QListWidget#FieldList::item {
-    padding: 4px;
-    color: #14211B;
-}
-QListWidget#FieldList::item:selected {
-    background-color: #D5E8DD;
-    color: #14211B;
-}
-QLabel#ChartTitle {
-    color: #175236;
-    font-size: 13pt;
-    font-weight: 600;
-}
-QLabel#EmptyMsg {
-    color: #52605A;
-    background-color: transparent;
-    padding: 2px 4px;
-}
-QLabel#ResultMsg {
-    background-color: #FFFFFF;
-    border: 1px solid #C3CBC7;
-    border-left: 4px solid #52605A;
-    border-radius: 4px;
-    padding: 7px 10px;
-}
-QLabel#lbl_sep_check {
-    background-color: #FFFFFF;
-    border: 1px solid #C3CBC7;
-    border-left: 4px solid #52605A;
-    border-radius: 4px;
-    padding: 5px 9px;
-}
-QLabel#lbl_sep_check[estado="ok"] {
-    border-left-color: #2F8A5B;
-}
-QLabel#lbl_sep_check[estado="aviso"] {
-    border-left-color: #B36B00;
-}
-QLabel#ResultMsg[estado="error"] {
-    border-left-color: #A32018;
-}
-QLabel#ResultMsg[estado="aviso"] {
-    border-left-color: #B36B00;
-}
-QTextBrowser {
-    background-color: #FFFFFF;
-    color: #14211B;
-    border: 1px solid #C3CBC7;
-    border-radius: 4px;
-}
-QScrollBar:vertical {
-    background: transparent;
-    width: 12px;
-}
-QScrollBar:horizontal {
-    background: transparent;
-    height: 12px;
-}
-QScrollBar::handle {
-    background-color: #7C8983;
-    margin: 2px;
-}
-QScrollBar::handle:vertical {
-    min-height: 28px;
-}
-QScrollBar::handle:horizontal {
-    min-width: 28px;
-}
-QScrollBar::add-line, QScrollBar::sub-line {
-    width: 0;
-    height: 0;
-}
-QScrollBar::add-page, QScrollBar::sub-page {
-    background: transparent;
-}
-QToolTip {
-    background-color: #FFFFFF;
-    color: #14211B;
-    border: 1px solid #7C8983;
-}
-""".replace("@FLECHA@", _resource_path("assets/ui_flecha.png").as_posix()).replace(
-    "@TILDE@", _resource_path("assets/ui_tilde.png").as_posix()
+MODERN_QSS = tema.stylesheet(
+    arrow=_resource_path("assets/ui_flecha.png").as_posix(), check=_resource_path("assets/ui_tilde.png").as_posix()
 )
 
 
@@ -1325,12 +829,13 @@ QToolTip {
 
 @dataclass
 class QvdFileItem:
-    """Metadatos cargados de un QVD y columnas seleccionadas para limpieza HTML."""
+    """Un QVD de la lista y todo lo que se eligió para su salida."""
 
     path: Path
     header: cqvd.QvdHeader
     included: bool = True
-    clean_cols: set[str] = field(default_factory=set)
+    clean_cols: set[str] = field(default_factory=set)  # campos que se limpian
+    clean_ops: dict[str, tuple[str, ...]] = field(default_factory=dict)  # con qué; los que no están, solo HTML
     numeric_cols: set[str] = field(default_factory=set)
     excluded: set[str] = field(default_factory=set)  # campos que no se exportan
     row_filter: filtros.RowFilter = field(default_factory=filtros.RowFilter)
@@ -1346,6 +851,11 @@ class QvdFileItem:
     def export_cols(self) -> Optional[list[str]]:
         """Campos a exportar, o None si son todos."""
         return [fh.name for fh in self.header.fields if fh.name not in self.excluded] if self.excluded else None
+
+    @property
+    def exported_duals(self) -> list[str]:
+        """Campos de los que sale el número."""
+        return sorted(self.duals.keys() - self.excluded)
 
     @property
     def active_filter(self) -> Optional[filtros.RowFilter]:
@@ -1369,6 +879,20 @@ class QvdFileItem:
             self.duals if duals is None else duals, self.clean_cols, self.export_cols,
         )
 
+    def changed(self, name: str, new: str, dual: str) -> tuple[dict[str, str], dict[str, str]]:
+        """Los nombres y los modos de salida, con el cambio de un campo."""
+        renames = {k: v for k, v in self.renames.items() if k != name} | ({name: new} if new != name else {})
+        duals = {k: v for k, v in self.duals.items() if k != name} | ({name: dual} if dual != "texto" else {})
+        return renames, duals
+
+    def change_problem(self, name: str, new: str, dual: str) -> str:
+        """Por qué un campo no puede salir con ese nombre y ese modo ('' si puede)."""
+        try:
+            self.output_names(*self.changed(name, new, dual))
+        except cqvd.SelectionError as exc:
+            return str(exc)
+        return ""
+
     def generated_text(self, name: str) -> str:
         """Qué se genera a partir de un campo, si no es solo una columna igual al original."""
         out, mode = self.renames.get(name, name), self.duals.get(name, "texto")
@@ -1385,12 +909,14 @@ class QvdFileItem:
         return recetas.FileRecipe(
             self.path.name, os.path.abspath(self.path), [fh.name for fh in self.header.fields], self.export_cols,
             self.ordered_clean_cols, self.active_filter, dict(self.renames), dict(self.duals), list(self.rules),
+            {name: ops for name, ops in self.clean_specs.items() if ops != limpieza.HTML},
         )
 
     def apply_recipe(self, recipe: recetas.FileRecipe) -> None:
         """Copia la selección de una receta. Hay que comprobar antes que no falten campos."""
         self.excluded = set() if recipe.export is None else {fh.name for fh in self.header.fields} - set(recipe.export)
         self.clean_cols = {fh.name for fh in self.header.fields if fh.name in recipe.clean and not self.clean_blocker(fh)}
+        self.clean_ops = {name: ops for name, ops in recipe.clean_ops.items() if name in self.clean_cols}
         self.row_filter = recipe.row_filter or filtros.RowFilter()
         self.renames, self.duals, self.matched = dict(recipe.renames), dict(recipe.duals), None
         self.rules, self.quality = list(recipe.rules), None
@@ -1433,8 +959,19 @@ class QvdFileItem:
     def ordered_clean_cols(self) -> list[str]:
         return [fh.name for fh in self.header.fields if fh.name in self.clean_cols]
 
+    @property
+    def clean_specs(self) -> limpieza.Specs:
+        """Las limpiezas de cada campo, en el orden del archivo."""
+        return {name: self.clean_ops.get(name, limpieza.HTML) for name in self.ordered_clean_cols}
+
+    def set_clean(self, name: str, ops: tuple[str, ...]) -> None:
+        self.clean_ops.pop(name, None)
+        (self.clean_cols.add if ops else self.clean_cols.discard)(name)
+        if ops and ops != limpieza.HTML:
+            self.clean_ops[name] = ops
+
     def clean_blocker(self, fh: cqvd.QvdFieldHeader) -> str:
-        """Motivo por el que un campo no admite limpieza HTML ('' si la admite)."""
+        """Motivo por el que un campo no se puede limpiar ('' si se puede)."""
         if fh.number_format_type in ("DATE", "TIMESTAMP") or fh.name in self.numeric_cols:
             return "no es texto"
         clean_name = f"{fh.name}_LIMPIO".lower()
@@ -1474,7 +1011,7 @@ class BatchWorker(QThread):
         try:
             for idx, item in enumerate(self.tasks):
                 qvd_path: Path = item["path"]
-                clean_cols: list[str] = item["clean_cols"]
+                clean_cols: limpieza.Specs = item["clean_cols"]
                 if self.cancel_event.is_set():
                     results.append(
                         {
@@ -1601,16 +1138,17 @@ class StatsWorker(QThread):
     progress = pyqtSignal(float, str)
     finished_stats = pyqtSignal(str, object, str)
 
-    def __init__(self, key: str, path: Path) -> None:
+    def __init__(self, key: str, path: Path, clean: limpieza.Specs) -> None:
         super().__init__()
         self.key = key
         self.path = path
+        self.clean = clean
         self.cancel_event = threading.Event()
 
     def run(self) -> None:
         stats, error = None, ""
         try:
-            stats = analisis.compute_field_stats(self.path, self.cancel_event, self.progress.emit)
+            stats = analisis.compute_field_stats(self.path, self.cancel_event, self.progress.emit, self.clean)
         except Exception as exc:
             error = cqvd.describe_error(exc)
         self.finished_stats.emit(self.key, stats, error)
@@ -1742,6 +1280,7 @@ class UpdateDownloadWorker(QThread):
     """Descarga el ZIP de la versión nueva, comprueba el SHA-256 y lo descomprime."""
 
     progress = pyqtSignal(int, int)
+    status = pyqtSignal(str)  # está esperando a la red o reintenta
     finished_download = pyqtSignal(str, str)  # carpeta lista ('' si no), error ('' si no hubo)
 
     def __init__(self, info: "actualizacion.ReleaseInfo") -> None:
@@ -1756,7 +1295,7 @@ class UpdateDownloadWorker(QThread):
             zip_path = work / self.info.asset_name
             ok = actualizacion.download_asset(
                 self.info, zip_path, progress=lambda done, total: self.progress.emit(done, total),
-                cancel_event=self.cancel_event,
+                cancel_event=self.cancel_event, status=self.status.emit,
             )
             if not ok:
                 self.finished_download.emit("", "")
@@ -1848,8 +1387,15 @@ def describe_delimiter_check(sep: str, scans: list[cqvd.DelimiterScan]) -> tuple
 # ============================================================================
 
 
-FILTER_VIEW = 3  # Campos (0), Estadísticas (1), Vista previa (2), Filtrar (3) y Calidad (4)
-QUALITY_VIEW = 4
+# Vistas del archivo elegido, en el orden de `fields_stack`
+FIELDS_VIEW, STATS_VIEW, PREVIEW_VIEW, FILTER_VIEW, QUALITY_VIEW, OUTPUT_VIEW, TECH_VIEW, CLEAN_VIEW = range(8)
+FILES, EXPLORE, PREPARE, QUERY, CONVERT, RESULTS = range(6)  # secciones, en el orden de la barra superior
+SECTION_VIEWS = {  # Explorar muestra el original; Preparar salida, lo que se va a exportar
+    EXPLORE: (PREVIEW_VIEW, STATS_VIEW, QUALITY_VIEW, TECH_VIEW),
+    PREPARE: (FIELDS_VIEW, CLEAN_VIEW, FILTER_VIEW, OUTPUT_VIEW),
+}
+SIDE_WIDTH, SIDE_NARROW, SIDE_MIN, SIDE_MAX = 300, 240, 230, 600  # ancho de la lista de archivos
+NAME_COL = 6  # columna de la tabla de campos con el nombre de salida; se ve al lado del original
 
 
 class MainWindow(QMainWindow):
@@ -1860,8 +1406,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._settings = settings
         self.setWindowTitle(f"ConversorQVD {cqvd.__version__}")
-        self.resize(1260, 840)
-        self.setMinimumSize(1040, 700)
+        self.setMinimumSize(880, 420)
+        ayudas_qt.resize_to_screen(self, 1260, 840)
         self.setAcceptDrops(True)
 
         ico = _resource_path("assets/conversor_qvd.ico")
@@ -1887,6 +1433,7 @@ class MainWindow(QMainWindow):
         self._detect_task: Optional[registro.Task] = None
         self._scan_task: Optional[registro.Task] = None
         self._preview_worker: Optional[QuickWorker] = None
+        self._sample_worker: Optional[QuickWorker] = None
         self._estimate_worker: Optional[QuickWorker] = None
         # Resultados por archivo; la clave incluye tamaño y fecha, para no mostrar datos de una versión anterior.
         self._stats: dict[str, list[analisis.FieldStats]] = {}
@@ -1894,9 +1441,11 @@ class MainWindow(QMainWindow):
         self._quality_item: Optional[QvdFileItem] = None
         self._rules_shown: tuple[Any, dict[str, str]] = (None, {})  # archivo y tipos que muestra el panel de calidad
         self._previews: dict[str, Any] = {}
+        self._samples: dict[str, Any] = {}  # textos de muestra para la limpieza, o el error
         self._estimate_seq = 0
         # Por archivo incluido: bytes estimados y (unidad, bytes libres) de su carpeta de salida.
         self._estimated: Optional[list[tuple[int, Optional[tuple[str, int]]]]] = None
+        self._existing: Optional[list[tuple[bool, bool]]] = None  # por archivo incluido: ya existe, y tiene constancia
         self._estimate_timer = QTimer(self)
         self._estimate_timer.setSingleShot(True)
         self._estimate_timer.setInterval(400)
@@ -1922,6 +1471,13 @@ class MainWindow(QMainWindow):
         self._closing: bool = False
         self._recipe_path: Optional[Path] = None  # última receta guardada o abierta
 
+        # Control que tenía el foco al empezar un proceso, y el que lo recibió al bloquearse.
+        self._focus_moved: Optional[tuple[QWidget, Optional[QWidget]]] = None
+
+        self._narrow = False
+        self._side_hidden = False  # la persona ocultó la lista de archivos
+        self._side_width = SIDE_WIDTH  # el que eligió con la ventana ancha
+
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(250)
         self._elapsed_timer.timeout.connect(self._on_elapsed_tick)
@@ -1930,11 +1486,12 @@ class MainWindow(QMainWindow):
         self._set_accessible_names()
         self._add_shortcuts()
         self.setStyleSheet(MODERN_QSS)
-        self._match_setup_bars()
         self._on_format_changed()
         self._load_settings()
         self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.tabs.focusLost.connect(lambda i: (self.query_panel.editor if i == QUERY else self.tbl_files).setFocus())
         self._on_tab_changed()
+        self.tbl_files.setFocus()  # si no, al abrir queda marcado «Ayuda», el primer botón
 
     # ------------------------------------------------------------------
     # Construcción de interfaz
@@ -1944,69 +1501,75 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # Header minimalista de 1 línea + botón Ayuda
-        header_card = QFrame()
-        header_card.setObjectName("HeaderCard")
-        hdr_lay = QHBoxLayout(header_card)
-        hdr_lay.setContentsMargins(16, 9, 14, 9)
-        hdr_lay.setSpacing(10)
+        # Las secciones se crean antes que su contenido; la barra con sus nombres va en la cabecera.
+        self.tabs = navegacion.Sections()
+        root.addWidget(self._build_header())
 
-        lbl_title = QLabel("ConversorQVD")
-        lbl_title.setFont(QFont("Segoe UI", 13, QFont.Bold))
-
-        lbl_version = QLabel(f"v{cqvd.__version__}")
-        lbl_version.setObjectName("HeaderVersion")
-
-        self.lbl_header_badge = QLabel("Preparado")
-        self.lbl_header_badge.setObjectName("HeaderBadge")
-
-        self.btn_help = QPushButton("?  Ayuda")
-        self.btn_help.setObjectName("HelpBtn")
-        self.btn_help.clicked.connect(self._show_help)
-
-        self.btn_update = QPushButton("↻  Actualizar")
-        self.btn_update.setObjectName("HelpBtn")
-        self.btn_update.setToolTip("Consulta en GitHub si hay una versión nueva. Antes de instalarla, pregunta.")
-        self.btn_update.setAccessibleName("Buscar actualizaciones")
-        self.btn_update.clicked.connect(lambda: self.check_for_updates(self))
-
-        hdr_lay.addWidget(lbl_title)
-        hdr_lay.addWidget(lbl_version)
-        self.update_notice = UpdateNotice()
-        self.update_notice.clicked.connect(lambda: self.check_for_updates(self))
-        hdr_lay.addWidget(self.update_notice)
-        hdr_lay.addStretch(1)
-        hdr_lay.addWidget(self.lbl_header_badge)
-        hdr_lay.addWidget(self.btn_update)
-        hdr_lay.addWidget(self.btn_help)
-        root.addWidget(header_card)
-
-        # Pestañas principales con TabBar personalizado sin recortes
-        self.tabs = QTabWidget()
-        self.tabs.setTabBar(CleanTabBar(self.tabs))
-        self.tab_setup = self._build_setup_tab()
-        self.tab_results = self._build_results_tab()
-        self.tabs.addTab(self.tab_setup, "1. Archivos y Campos")
+        self.side_panel = self._build_side_panel()
+        self.fields_card = self._build_fields_card()
+        self.files_page = FilesPage()
+        self.files_page.recipe_requested.connect(self._pick_recipe)
+        self.files_page.include_all_requested.connect(self._include_all)
+        self.files_page.file_selected.connect(self.tbl_files.selectRow)
+        self.files_page.file_opened.connect(lambda _row: self.tabs.setCurrentIndex(PREPARE))
         self.query_panel = QueryPanel(self._build_data_table(typed=True))
-        self.query_panel.folder = lambda: str(next(iter(self._output_folders()), ""))
+        self.query_panel.folder = lambda: str(next((out.parent for _it, _stem, out in self._planned_outputs()), ""))
         self.query_panel.run_requested.connect(self._run_query)
         self.query_panel.export_requested.connect(self._export_query)
         self.query_panel.database_requested.connect(self._export_database)
-        self.tabs.addTab(self.query_panel, "2. Consultar")
-        self.tabs.addTab(self.tab_results, "3. Resultado de la conversión")
-        root.addWidget(self.tabs, 1)
+        self.tab_files = ayudas_qt.scrollable(self.files_page)
+        self.tab_fields = ayudas_qt.scrollable(self.fields_card)
+        self.tab_convert = ayudas_qt.scrollable(self._build_convert_page())
+        self.tab_results = ayudas_qt.scrollable(self._build_results_tab())
+        for page, text, icon in (
+            (self.tab_files, "Archivos", "carpeta"), (self.tab_fields, "Explorar", "grafico"),
+            (self.tab_fields, "Preparar salida", "ajustes"), (self.query_panel, "Consultar", "lupa"),
+            (self.tab_convert, "Convertir", "convertir"), (self.tab_results, "Resultados", "verificado"),
+        ):
+            self.tabs.addTab(page, text, icon)
+
+        body = self._body = QSplitter(Qt.Horizontal)
+        body.setHandleWidth(4)
+        body.setChildrenCollapsible(False)
+        body.addWidget(self.side_panel)
+        # El triángulo va en el borde de la lista: si está oculta, queda en el borde de la ventana.
+        self.btn_side = QToolButton()
+        self.btn_side.setObjectName("SideToggle")
+        self.btn_side.setFixedSize(18, 72)
+        self.btn_side.setIconSize(QSize(14, 14))
+        self.btn_side.setFocusPolicy(Qt.StrongFocus)
+        self.btn_side.clicked.connect(self._toggle_side_panel)
+        content = QWidget()
+        c_lay = QHBoxLayout(content)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        c_lay.setSpacing(4)
+        c_lay.addWidget(self.btn_side, 0, Qt.AlignVCenter)
+        c_lay.addWidget(self.tabs, 1)
+        body.addWidget(content)
+        body.setStretchFactor(0, 0)
+        body.setStretchFactor(1, 1)
+        body.setSizes([SIDE_WIDTH, 940])
+        body.splitterMoved.connect(self._on_side_resized)
+        frame = QVBoxLayout()
+        frame.setContentsMargins(10, 10, 10, 10)
+        frame.addWidget(body)
+        root.addLayout(frame, 1)
 
         # Barra de ejecución y progreso persistente
         progress_card = QFrame()
-        progress_card.setProperty("class", "Card")
-        p_lay = QVBoxLayout(progress_card)
+        progress_card.setObjectName("Footer")
+        p_lay = self._footer_layout = QVBoxLayout(progress_card)
         p_lay.setContentsMargins(14, 10, 14, 10)
         p_lay.setSpacing(8)
 
         info_row = QHBoxLayout()
+        info_row.setSpacing(10)
+        self.lbl_header_badge = QLabel("Preparado")
+        self.lbl_header_badge.setObjectName("StatusBadge")
+        info_row.addWidget(self.lbl_header_badge)
         self.lbl_stage = ElidedLabel("Agregá archivos .qvd o una carpeta (o arrastralos aquí) para comenzar.")
         self.lbl_stage.setObjectName("StageMsg")
         self.lbl_metrics = QLabel("")
@@ -2030,19 +1593,26 @@ class MainWindow(QMainWindow):
 
         self.btn_back = QPushButton("Volver a configuración")
         self.btn_back.setToolTip("Ver los archivos y opciones para convertir de nuevo.")
-        self.btn_back.clicked.connect(lambda: self.tabs.setCurrentWidget(self.tab_setup))
+        self.btn_back.clicked.connect(lambda: self.tabs.setCurrentIndex(CONVERT))
         self.btn_new_batch = QPushButton("Nuevo lote")
         self.btn_new_batch.setObjectName("AccentBtn")
         self.btn_new_batch.setToolTip("Vaciar la lista y los resultados. Conserva las opciones de salida.")
         self.btn_new_batch.clicked.connect(self._new_batch)
 
         self.btn_inspect = QPushButton("Solo inspeccionar")
+        iconos.set_icon(self.btn_inspect, "inspeccionar")
         self.btn_inspect.setToolTip("Analiza cabeceras, símbolos y campos sin escribir archivos de salida.")
         self.btn_inspect.clicked.connect(lambda: self.start_batch(inspect_only=True))
 
-        self.btn_convert = QPushButton("▶  Convertir a Parquet")
+        self.btn_convert = QPushButton("Convertir a Parquet")
+        iconos.set_icon(self.btn_convert, "ejecutar", tema.ACTION_TEXT)
         self.btn_convert.setObjectName("PrimaryBtn")
         self.btn_convert.clicked.connect(lambda: self.start_batch(inspect_only=False))
+
+        # Lleva a la sección que sigue; no hace falta usarlo para convertir.
+        self.btn_next = QPushButton("")
+        self.btn_next.setObjectName("PrimaryBtn")
+        self.btn_next.clicked.connect(self._go_next)
 
         self.btn_cancel = QPushButton("Cancelar")
         self.btn_cancel.setObjectName("DangerBtn")
@@ -2055,28 +1625,124 @@ class MainWindow(QMainWindow):
         bar_and_btns.addWidget(self.btn_new_batch)
         bar_and_btns.addWidget(self.btn_inspect)
         bar_and_btns.addWidget(self.btn_convert)
+        bar_and_btns.addWidget(self.btn_next)
         bar_and_btns.addWidget(self.btn_cancel)
         p_lay.addLayout(bar_and_btns)
 
         root.addWidget(progress_card)
         self._update_action_buttons()
 
-    def _match_setup_bars(self) -> None:
-        """Iguala la fila de botones de archivos con la del filtro de campos, para que las tablas queden a la par.
+    def _build_header(self) -> QWidget:
+        header = QFrame()
+        header.setObjectName("HeaderCard")
+        rows = QVBoxLayout(header)
+        rows.setContentsMargins(18, 0, 12, 0)
+        rows.setSpacing(0)
+        lay = QHBoxLayout()
+        lay.setSpacing(8)
+        rows.addLayout(lay)
 
-        Se calcula con el estilo ya aplicado: el alto del campo de texto y el de los botones depende de la pantalla.
-        """
-        widgets = (self.btn_add_files, self.txt_field_filter, self.btn_autodetect)
-        for widget in widgets:
-            widget.ensurePolished()
-        height = max(widget.sizeHint().height() for widget in widgets)
-        for btn in self.view_buttons:
-            btn.ensurePolished()
-        title_height = max(26, *(btn.sizeHint().height() for btn in self.view_buttons))
-        for title in self._panel_titles:
-            title.setMinimumHeight(title_height)
-        self._files_bar.addStrut(height)
-        self._fields_bar.addStrut(height)
+        lbl_logo = QLabel()
+        lbl_logo.setPixmap(iconos.pixmap("marca", tema.MINT, 26, self.devicePixelRatioF()))
+        lbl_title = QLabel(f'Conversor<span style="color:{tema.MINT}">QVD</span>')
+        lbl_title.setAccessibleName("ConversorQVD")
+        lbl_title.setToolTip(f"ConversorQVD {cqvd.__version__}")
+        lbl_title.setFont(ayudas_qt.font(QFont.Bold, tema.PT_BRAND))
+        self.lbl_version = QLabel(f"v{cqvd.__version__}")
+        self.lbl_version.setObjectName("HeaderVersion")
+
+        self.btn_recipes = QPushButton("Recetas")
+        iconos.set_icon(self.btn_recipes, "recetas", tema.SHELL_IDLE, tema.SHELL_DISABLED)
+        self.btn_recipes.setObjectName("HelpBtn")
+        self.btn_recipes.setToolTip("Guardar esta configuración para repetirla igual, o abrir una guardada.")
+        menu = QMenu(self.btn_recipes)
+        menu.setToolTipsVisible(True)
+        self.act_open_recipe = menu.addAction("Abrir receta…", self._pick_recipe)
+        self.act_save_recipe = menu.addAction("Guardar como receta…", self._save_recipe_as)
+        self.act_save_recipe.setToolTip("Guarda los archivos incluidos, sus campos y filtros, y las opciones de salida.")
+        self.act_copy_command = menu.addAction("Copiar comando para programarla", self._copy_recipe_command)
+        self.act_copy_command.setToolTip("Para el Programador de tareas de Windows. Primero hay que guardar o abrir una receta.")
+        menu.addSeparator()
+        self.act_copy_selection = menu.addAction("Copiar campos y filtro a los demás archivos…", self._copy_selection)
+        menu.aboutToShow.connect(self._update_recipe_menu)
+        self.btn_recipes.setMenu(menu)
+
+        self.btn_help = QPushButton("Ayuda")
+        iconos.set_icon(self.btn_help, "ayuda", tema.SHELL_IDLE, tema.SHELL_DISABLED)
+        self.btn_help.setObjectName("HelpBtn")
+        help_menu = QMenu(self.btn_help)
+        help_menu.setToolTipsVisible(True)
+        self.act_help = help_menu.addAction("Cómo usar la aplicación\tF1", self._show_help)
+        help_menu.addSeparator()
+        self.act_update = help_menu.addAction("Buscar actualizaciones…", lambda: self.check_for_updates(self))
+        self.act_update.setToolTip("Consulta en GitHub si hay una versión nueva. Antes de instalarla, pregunta.")
+        self.btn_help.setMenu(help_menu)
+
+        lay.addWidget(lbl_logo)
+        lay.addWidget(lbl_title)
+        lay.addWidget(self.lbl_version)
+        lay.addStretch(1)
+        lay.addWidget(self.tabs.tabBar(), 20)
+        lay.addStretch(1)
+        lay.addWidget(self.btn_recipes)
+        lay.addWidget(self.btn_help)
+
+        self.update_notice = UpdateNotice()
+        self.update_notice.clicked.connect(lambda: self.check_for_updates(self))
+        rows.addWidget(self.update_notice, 0, Qt.AlignLeft)
+        return header
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.tabs.tabBar().set_width(self.width())
+        self.lbl_version.setVisible(self.width() >= 1100)
+        self.files_page.tiles.setVisible(self.height() >= 650)  # con poco alto, los totales le dejan lugar a la tabla
+        self.convert_page.set_columns(2 if self.width() >= 1000 else 1)
+        narrow = self.width() < 1080
+        if narrow != self._narrow:  # solo al cruzar el límite, para respetar el ancho que haya elegido la persona
+            self._narrow = narrow
+            self._apply_side_width()
+        low = self.height() < 650
+        self._footer_layout.setContentsMargins(14, 6 if low else 10, 14, 6 if low else 10)
+        self._footer_layout.setSpacing(4 if low else 8)
+        for picture in self.tab_results.findChildren(KpiIcon):
+            picture.setVisible(not low)
+
+    def _apply_side_width(self) -> None:
+        side = min(self._side_width, SIDE_NARROW) if self._narrow else self._side_width
+        self._body.setSizes([side, max(1, self._body.width() - side)])
+
+    def _on_side_resized(self) -> None:
+        if not self._narrow:
+            self._side_width = self.side_panel.width()
+
+    def _toggle_side_panel(self) -> None:
+        """Oculta o muestra la lista de archivos. La selección y las casillas no cambian."""
+        if self.tabs.currentIndex() == QUERY:
+            return  # ahí está la lista de tablas
+        inside = self.side_panel.isAncestorOf(self.focusWidget()) if self.focusWidget() is not None else False
+        self._side_hidden = not self._side_hidden
+        if inside:
+            self.btn_side.setFocus()  # el control que tenía el foco deja de verse
+        self._show_side_panel()
+
+    def _show_side_panel(self) -> None:
+        query = self.tabs.currentIndex() == QUERY  # ahí ocupa su lugar la lista de tablas
+        self.side_panel.setVisible(not query and not self._side_hidden)
+        self.btn_side.setVisible(not query)
+        self.files_page.set_list_visible(not self._side_hidden)
+        self.btn_side.setIcon(QIcon(iconos.pixmap("desplegar" if self._side_hidden else "plegar", tema.ACTION, 14, self.devicePixelRatioF())))
+        self.btn_side.setAccessibleName("Mostrar lista" if self._side_hidden else "Ocultar lista")
+        self.btn_side.setToolTip(
+            ("Vuelve a mostrar la lista de archivos" if self._side_hidden else "Oculta la lista de archivos, para ganar lugar") + " (Ctrl+B)"
+        )
+
+    def keyPressEvent(self, event) -> None:
+        """Ctrl+Tab y Ctrl+Mayús+Tab recorren las secciones."""
+        if event.modifiers() & Qt.ControlModifier and event.key() in (Qt.Key_Tab, Qt.Key_Backtab):
+            self.tabs.step(-1 if event.key() == Qt.Key_Backtab else 1)
+        else:
+            super().keyPressEvent(event)
 
     # ------------------------------------------------------------------
     # Preferencias, barra inferior y nuevo lote
@@ -2103,6 +1769,14 @@ class MainWindow(QMainWindow):
         # Una carpeta que ya no existe (por ejemplo, de un disco externo) no se recupera.
         if folder and os.path.isdir(folder):
             self.txt_out_dir.setText(folder)
+        try:
+            width = int(self._settings.value("ventana/ancho_lista", SIDE_WIDTH))
+        except (TypeError, ValueError):
+            width = SIDE_WIDTH
+        self._side_width = max(SIDE_MIN, min(SIDE_MAX, width))
+        self._side_hidden = str(self._settings.value("ventana/lista_oculta", "")) == "1"
+        self._apply_side_width()
+        self._show_side_panel()
         geometry = self._settings.value("ventana/geometria")
         if geometry:
             self.restoreGeometry(geometry)
@@ -2115,26 +1789,42 @@ class MainWindow(QMainWindow):
         self._settings.setValue("salida/separador_propio", self.txt_csv_sep_custom.text())
         self._settings.setValue("salida/carpeta", self.txt_out_dir.text().strip().strip('"'))
         self._settings.setValue("ventana/geometria", self.saveGeometry())
+        self._settings.setValue("ventana/ancho_lista", self._side_width)
+        self._settings.setValue("ventana/lista_oculta", "1" if self._side_hidden else "0")
         self._settings.sync()
 
     def _on_tab_changed(self) -> None:
+        section = self.tabs.currentIndex()
+        self._show_side_panel()
+        if section in SECTION_VIEWS:
+            for i, button in enumerate(self.view_buttons):
+                button.setVisible(i in SECTION_VIEWS[section])
+            self.lbl_origin.setText("Original" if section == EXPLORE else "Salida")
+            self._set_fields_view(self._section_view[section])
         self._refresh_query_tables()
+        self._refresh_plan()
         self._update_bottom_bar()
         self._reset_status()
+        if section == RESULTS:
+            self._show_result_of_item()
+
+    def _go_next(self) -> None:
+        self.tabs.setCurrentIndex(PREPARE if self.tabs.currentIndex() == EXPLORE else CONVERT)
 
     def _update_bottom_bar(self, busy: Optional[bool] = None) -> None:
-        """Muestra las acciones de la pestaña activa, y la barra de progreso solo durante un proceso."""
+        """Muestra las acciones de la sección activa, y la barra de progreso solo durante un proceso."""
         busy = self._is_busy() if busy is None else busy
-        in_results = self.tabs.currentWidget() is self.tab_results
-        in_setup = self.tabs.currentWidget() is self.tab_setup
+        section = self.tabs.currentIndex()
+        self.btn_next.setText("Preparar salida" if section == EXPLORE else "Ir a Convertir")
         for widget, visible in (
             (self.progress_bar, busy),
             (self.lbl_note, not busy),
-            (self.btn_inspect, in_setup),
-            (self.btn_convert, in_setup),
-            (self.btn_cancel, busy or in_setup),
-            (self.btn_back, in_results),
-            (self.btn_new_batch, in_results and not busy),
+            (self.btn_inspect, section in (FILES, CONVERT)),
+            (self.btn_convert, section == CONVERT),
+            (self.btn_next, section in (FILES, EXPLORE, PREPARE)),
+            (self.btn_cancel, busy),
+            (self.btn_back, section == RESULTS),
+            (self.btn_new_batch, section == RESULTS and not busy),
         ):
             widget.setVisible(visible)
 
@@ -2145,7 +1835,7 @@ class MainWindow(QMainWindow):
         self.txt_field_filter.clear()
         self.txt_res_filter.clear()
         self._clear_all_files()
-        self.tabs.setCurrentWidget(self.tab_setup)
+        self.tabs.setCurrentIndex(FILES)
 
     def _clear_results(self) -> None:
         """Deja la pestaña de Resultados como al iniciar."""
@@ -2155,8 +1845,7 @@ class MainWindow(QMainWindow):
         self.tbl_results.setRowCount(0)
         self.tbl_batch.setRowCount(0)
         self.res_subtabs.setTabVisible(0, False)
-        self.btn_open_folder.setEnabled(False)
-        self.btn_export_csv.setEnabled(False)
+        self._update_result_actions()
         self.lbl_result_msg.setVisible(False)
         for value, sub in (
             (self.kpi_rows, self.kpi_rows_sub),
@@ -2179,6 +1868,8 @@ class MainWindow(QMainWindow):
             "tbl_fields": "Campos del archivo seleccionado",
             "tbl_stats": "Estadísticas de los campos",
             "tbl_preview": "Vista previa de las primeras filas",
+            "tbl_output": "Primeras filas de la salida",
+            "tbl_plan": "Qué se va a escribir",
             "lbl_estimate": "Tamaño estimado y espacio libre",
             "txt_out_dir": "Carpeta de salida",
             "cmb_format": "Formato de salida",
@@ -2200,6 +1891,7 @@ class MainWindow(QMainWindow):
             widget = getattr(self, attr)
             widget.setObjectName(attr)
             widget.setAccessibleName(name)
+        self.tabs.tabBar().setAccessibleName("Secciones principales")
 
     def _add_shortcuts(self) -> None:
         """Atajos de teclado; `click()` no hace nada si el botón está deshabilitado."""
@@ -2207,13 +1899,13 @@ class MainWindow(QMainWindow):
             ("Ctrl+O", self.btn_add_files, "Agregar archivos .qvd"),
             ("Ctrl+Shift+O", self.btn_add_folder, "Agregar los .qvd de una carpeta"),
             ("Shift+Esc", self.btn_cancel, "Cancelar el proceso en curso"),
-            ("F1", self.btn_help, "Abrir la ayuda"),
         ):
-            # Un botón oculto no debe responder: en Resultados, Ctrl+Enter relanzaría el lote.
-            QShortcut(QKeySequence(keys), self, activated=lambda b=button: b.click() if b.isVisible() else None)
+            QShortcut(QKeySequence(keys), self, activated=button.click)  # sirve también con la lista oculta
             if desc:
                 shown = keys.replace("Shift", "Mayús").replace("Return", "Enter")
                 button.setToolTip(f"{desc} ({shown})")
+        QShortcut(QKeySequence("F1"), self, activated=self._show_help)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=self._toggle_side_panel)
         for keys in ("Ctrl+Return", "Ctrl+Enter"):  # ejecuta la acción principal de la pestaña que se ve
             QShortcut(QKeySequence(keys), self, activated=self._run_main_action)
         self.btn_convert.setToolTip("Convertir los archivos incluidos (Ctrl+Enter)")
@@ -2226,71 +1918,37 @@ class MainWindow(QMainWindow):
                 button.click()
                 return
 
-    def _build_setup_tab(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(0, 2, 0, 0)
-        lay.setSpacing(6)
+    def _build_side_panel(self) -> QWidget:
+        """Lista de archivos, a la vista en todas las secciones menos Consultar."""
+        card = QFrame()
+        card.setProperty("class", "Card")
+        card.setMinimumWidth(SIDE_MIN)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.setHandleWidth(8)
-
-        # ---- Panel izquierdo: Archivos QVD ----
-        left_card = QFrame()
-        left_card.setProperty("class", "Card")
-        l_lay = QVBoxLayout(left_card)
-        l_lay.setContentsMargins(12, 12, 12, 12)
-        l_lay.setSpacing(8)
-
-        l_top = QHBoxLayout()
-        lbl_files = QLabel("Archivos QVD de entrada")
+        top = QHBoxLayout()
+        lbl_files = QLabel("Archivos")
         lbl_files.setProperty("class", "CardTitle")
         self.chk_recursive = QCheckBox("Subcarpetas")
         self.chk_recursive.setToolTip("Incluir archivos .qvd dentro de subcarpetas al elegir una carpeta.")
-        l_top.addWidget(lbl_files, 1)
-        l_top.addWidget(self.chk_recursive)
-        l_lay.addLayout(l_top)
-        # Los dos paneles tienen las mismas filas para que los encabezados de sus tablas queden a la par.
-        self.lbl_files_meta = ElidedLabel()
-        self.lbl_files_meta.setProperty("class", "Muted")
-        l_lay.addWidget(self.lbl_files_meta)
+        top.addWidget(lbl_files, 1)
+        top.addWidget(self.chk_recursive)
+        lay.addLayout(top)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(6)
-        self.btn_add_files = QPushButton("+ Archivos…")
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        self.btn_add_files = QPushButton("Archivos…")
+        iconos.set_icon(self.btn_add_files, "archivo_nuevo", tema.ACTION)
         self.btn_add_files.setObjectName("AccentBtn")
         self.btn_add_files.clicked.connect(self._pick_files)
-        self.btn_add_folder = QPushButton("+ Carpeta…")
+        self.btn_add_folder = QPushButton("Carpeta…")
+        iconos.set_icon(self.btn_add_folder, "carpeta_nueva", tema.ACTION)
         self.btn_add_folder.setObjectName("AccentBtn")
         self.btn_add_folder.clicked.connect(self._pick_folder)
-        self.btn_remove_file = QPushButton("Quitar")
-        self.btn_remove_file.setObjectName("GhostBtn")
-        self.btn_remove_file.clicked.connect(self._remove_selected_file)
-        self.btn_clear_files = QPushButton("Limpiar")
-        self.btn_clear_files.setObjectName("GhostBtn")
-        self.btn_clear_files.clicked.connect(self._clear_all_files)
-        btn_row.addWidget(self.btn_add_files)
-        btn_row.addWidget(self.btn_add_folder)
-        self.btn_recipes = QPushButton("Recetas")
-        self.btn_recipes.setObjectName("MenuBtn")
-        self.btn_recipes.setToolTip("Guardar esta configuración para repetirla igual, o abrir una guardada.")
-        menu = QMenu(self.btn_recipes)
-        menu.setToolTipsVisible(True)
-        self.act_open_recipe = menu.addAction("Abrir receta…", self._pick_recipe)
-        self.act_save_recipe = menu.addAction("Guardar como receta…", self._save_recipe_as)
-        self.act_save_recipe.setToolTip("Guarda los archivos incluidos, sus campos y filtros, y las opciones de salida.")
-        self.act_copy_command = menu.addAction("Copiar comando para programarla", self._copy_recipe_command)
-        self.act_copy_command.setToolTip("Para el Programador de tareas de Windows. Primero hay que guardar o abrir una receta.")
-        menu.addSeparator()
-        self.act_copy_selection = menu.addAction("Copiar campos y filtro a los demás archivos…", self._copy_selection)
-        menu.aboutToShow.connect(self._update_recipe_menu)
-        self.btn_recipes.setMenu(menu)
-        btn_row.addWidget(self.btn_recipes)
-        btn_row.addStretch(1)
-        btn_row.addWidget(self.btn_remove_file)
-        btn_row.addWidget(self.btn_clear_files)
-        l_lay.addLayout(btn_row)
-        self._files_bar = btn_row
+        add_row.addWidget(self.btn_add_files, 1)
+        add_row.addWidget(self.btn_add_folder, 1)
+        lay.addLayout(add_row)
 
         self.tbl_files = FlexTable(5, flex_col=1)
         self.tbl_files.setHorizontalHeaderLabels(["Incluir", "Archivo", "Filas", "Tamaño", "HTML"])
@@ -2298,67 +1956,102 @@ class MainWindow(QMainWindow):
         self.tbl_files.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_files.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tbl_files.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.tbl_files.setAlternatingRowColors(True)
+        self.tbl_files.setTabKeyNavigation(False)
+        self.tbl_files.setShowGrid(False)
         self.tbl_files.verticalHeader().setVisible(False)
-        self.tbl_files.verticalHeader().setDefaultSectionSize(26)
-        f_hdr = self.tbl_files.horizontalHeader()
-        f_hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        f_hdr.setSectionResizeMode(1, QHeaderView.Stretch)
-        f_hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        f_hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        f_hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        self.tbl_files.horizontalHeaderItem(4).setToolTip("Cantidad de campos que generan una columna _LIMPIO")
+        self.tbl_files.horizontalHeader().setVisible(False)
+        self.tbl_files.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
+        self.tbl_files.setColumnWidth(0, 30)
+        self.tbl_files.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._file_delegate = FileDelegate(self.tbl_files)
+        self.tbl_files.setItemDelegate(self._file_delegate)
+        for col in (2, 3, 4):  # el nombre ya muestra estos datos en su segundo y tercer renglón
+            self.tbl_files.setColumnHidden(col, True)
+        self.tbl_files.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.tbl_files.itemSelectionChanged.connect(self._on_file_selection_changed)
         self.tbl_files.itemChanged.connect(self._on_file_item_changed)
-        l_lay.addWidget(self.tbl_files, 1)
+        lay.addWidget(self.tbl_files, 1)
 
-        # ---- Panel derecho: Campos del QVD seleccionado ----
+        self.lbl_files_meta = ElidedLabel()
+        self.lbl_files_meta.setProperty("class", "Muted")
+        lay.addWidget(self.lbl_files_meta)
+        remove_row = QHBoxLayout()
+        remove_row.setSpacing(6)
+        self.btn_remove_file = QPushButton("Quitar")
+        self.btn_remove_file.clicked.connect(self._remove_selected_file)
+        self.btn_clear_files = QPushButton("Vaciar lista")
+        self.btn_clear_files.setToolTip("Quita todos los archivos de la lista. No los borra del disco.")
+        self.btn_clear_files.clicked.connect(self._clear_all_files)
+        for button in (self.btn_remove_file, self.btn_clear_files):
+            button.setObjectName("GhostBtn")
+            remove_row.addWidget(button)
+        remove_row.addStretch(1)
+        lay.addLayout(remove_row)
+        return card
+
+    def _build_fields_card(self) -> QWidget:
+        """Vistas del archivo elegido: la misma tarjeta sirve a Explorar y a Preparar salida, cada una con las suyas."""
         right_card = QFrame()
         right_card.setProperty("class", "Card")
         r_lay = QVBoxLayout(right_card)
         r_lay.setContentsMargins(12, 12, 12, 12)
         r_lay.setSpacing(8)
 
-        self.lbl_fields_title = ElidedLabel("Campos del archivo seleccionado")
-        self.lbl_fields_title.setProperty("class", "CardTitle")
-        self.lbl_fields_meta = ElidedLabel("Hacé clic en un archivo de la izquierda para elegir qué campos limpiar.")
+        self.lbl_fields_title = ElidedLabel("Ningún archivo elegido")
+        self.lbl_fields_title.setProperty("class", "PageTitle")
+        self.lbl_fields_meta = ElidedLabel("Elegí un archivo en la lista de la izquierda.")
         self.lbl_fields_meta.setProperty("class", "Muted")
-        self._panel_titles = (lbl_files, self.lbl_fields_title)
-        for title in self._panel_titles:
-            title.setMinimumHeight(26)
         title_row = QHBoxLayout()
-        title_row.setSpacing(4)
-        title_row.addWidget(self.lbl_fields_title, 1)
+        title_row.setSpacing(12)
+        self.lbl_fields_meta.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_origin = QLabel("Original")
+        self.lbl_origin.setObjectName("OriginBadge")
+        self.lbl_origin.setToolTip("Explorar muestra el archivo tal como está. Preparar salida, lo que se va a escribir.")
+        title_row.addWidget(self.lbl_fields_title, 2)
+        title_row.addWidget(self.lbl_fields_meta, 3)
+        title_row.addWidget(self.lbl_origin)
+        tabs_box = QFrame()
+        tabs_box.setObjectName("ViewTabs")
+        tabs_row = QHBoxLayout(tabs_box)
+        tabs_row.setContentsMargins(0, 0, 0, 0)
+        tabs_row.setSpacing(4)
         self.view_group = QButtonGroup(self)
         self.view_buttons: list[QPushButton] = []
         for i, (text, tip) in enumerate((
-            ("Campos", "Columnas del archivo y limpieza de HTML."),
+            ("Campos", "Qué campos se exportan y con qué nombre."),
             ("Estadísticas", "Distintos, nulos, mínimo, máximo, mediana y largo de los textos de cada campo."),
-            ("Vista previa", f"Primeras {analisis.PREVIEW_ROWS} filas del archivo."),
+            ("Vista previa", f"Primeras {analisis.PREVIEW_ROWS} filas del archivo, con los datos originales."),
             ("Filtrar", "Elegir qué filas se exportan, con condiciones sobre los campos."),
             ("Calidad", "Reglas que cada campo tiene que cumplir, y cuántas filas no las cumplen."),
+            ("Vista de salida", f"Primeras {analisis.PREVIEW_ROWS} filas como van a quedar al convertir."),
+            ("Información técnica", "Quién generó el archivo, cuándo, de dónde salieron los datos y cuánto ocupa cada campo."),
+            ("Limpieza", "Quitar espacios, HTML o signos de moneda, y convertir textos en números o fechas."),
         )):
             btn = QPushButton(text)
-            btn.setObjectName("SegBtn")
+            btn.setObjectName("ViewTab")
             btn.setCheckable(True)
             btn.setChecked(i == 0)
             btn.setToolTip(tip)
             self.view_group.addButton(btn, i)
             self.view_buttons.append(btn)
-        for i in (0, FILTER_VIEW, 1, 2, QUALITY_VIEW):
-            title_row.addWidget(self.view_buttons[i])
-        self.view_group.idClicked.connect(self._set_fields_view)
+        self._section_view = {EXPLORE: PREVIEW_VIEW, PREPARE: FIELDS_VIEW}  # la última vista usada en cada sección
+        for i in (*SECTION_VIEWS[EXPLORE], *SECTION_VIEWS[PREPARE]):
+            tabs_row.addWidget(self.view_buttons[i])
+        tabs_row.addStretch(1)
+        self.view_group.idToggled.connect(lambda i, on: on and self._show_fields_view(i))
         r_lay.addLayout(title_row)
-        r_lay.addWidget(self.lbl_fields_meta)
+        r_lay.addWidget(tabs_box)
 
         r_bar = QHBoxLayout()
         r_bar.setSpacing(6)
         self.txt_field_filter = QLineEdit()
         self.txt_field_filter.setPlaceholderText("Filtrar columnas por nombre…")
         self.txt_field_filter.setClearButtonEnabled(True)
+        ayudas_qt.set_hint_color(self.txt_field_filter)
         self.txt_field_filter.textChanged.connect(self._filter_fields_table)
 
         self.btn_autodetect = QPushButton("Autodetectar HTML")
+        iconos.set_icon(self.btn_autodetect, "detectar", tema.ACTION)
         self.btn_autodetect.setObjectName("AccentBtn")
         self.btn_autodetect.setToolTip(
             "<qt><b>Busca y marca las columnas que tienen etiquetas HTML</b>, como &lt;p&gt; o &lt;br&gt;, "
@@ -2371,16 +2064,11 @@ class MainWindow(QMainWindow):
 
         self.btn_more = QPushButton("Más")
         self.btn_more.setObjectName("MenuBtn")
-        self.btn_more.setToolTip("Tildar o destildar todos los campos a la vez, y la información técnica del archivo.")
+        self.btn_more.setToolTip("Tildar o destildar todos los campos a la vez.")
         more = QMenu(self.btn_more)
         more.setToolTipsVisible(True)
         self.act_export_all = more.addAction("Exportar ninguno", self._toggle_export_all)
         self.act_export_all.setToolTip("Tilda o destilda todos los campos de la columna Exportar.")
-        self.act_uncheck_cols = more.addAction("Limpiar ninguno", self._clear_current_file_clean_cols)
-        self.act_uncheck_cols.setToolTip("Quita la selección _LIMPIO del archivo actual.")
-        more.addSeparator()
-        self.act_technical = more.addAction("Información técnica…", self._show_technical)
-        self.act_technical.setToolTip("Quién generó el archivo, cuándo, de dónde salieron los datos y cuánto ocupa cada campo.")
         self.btn_more.setMenu(more)
 
         r_bar.addWidget(self.txt_field_filter, 1)
@@ -2389,7 +2077,29 @@ class MainWindow(QMainWindow):
             "Cambia el nombre del campo seleccionado en la salida. Si guarda número y texto, permite elegir cuál exportar."
         )
         self.btn_rename.clicked.connect(lambda: self._edit_field())
+        self.lbl_chosen = QLabel("")
+        self.lbl_chosen.setProperty("class", "Muted")
+        self.btn_export_chosen = QPushButton("Exportar")
+        self.btn_export_chosen.setToolTip("Tilda «Exportar» en los campos elegidos (barra espaciadora).")
+        self.btn_export_chosen.clicked.connect(lambda: self._set_checked(0, True))
+        self.btn_skip_chosen = QPushButton("No exportar")
+        self.btn_skip_chosen.setToolTip("Destilda «Exportar» en los campos elegidos (barra espaciadora).")
+        self.btn_skip_chosen.clicked.connect(lambda: self._set_checked(0, False))
+        self._chosen_widgets = (self.lbl_chosen, self.btn_export_chosen, self.btn_skip_chosen)
+        for widget in self._chosen_widgets:
+            r_bar.addWidget(widget)
+        self.btn_apply_clean = QPushButton("Aplicar sugerencias")
+        self.btn_apply_clean.setToolTip(
+            "Suma a cada campo de este archivo las limpiezas de la columna Sugerencia. Lo que ya elegiste no cambia."
+        )
+        self.btn_apply_clean.clicked.connect(lambda: self._change_clean(self.clean_panel.suggested()))
+        self.btn_clear_clean = QPushButton("Quitar todas")
+        self.btn_clear_clean.setObjectName("GhostBtn")
+        self.btn_clear_clean.setToolTip("Quita las limpiezas de todos los campos de este archivo.")
+        self.btn_clear_clean.clicked.connect(self._clear_current_file_clean_cols)
         r_bar.addWidget(self.btn_autodetect)
+        r_bar.addWidget(self.btn_apply_clean)
+        r_bar.addWidget(self.btn_clear_clean)
         r_bar.addWidget(self.btn_rename)
         r_bar.addWidget(self.btn_more)
         self.btn_calc_stats = QPushButton("Calcular")
@@ -2402,19 +2112,17 @@ class MainWindow(QMainWindow):
         self.btn_export_stats = QPushButton("Exportar…")
         self.btn_export_stats.setToolTip("Guarda las estadísticas en CSV o en una página HTML.")
         self.btn_export_stats.clicked.connect(self._export_stats)
-        self.btn_charts = QPushButton("Gráficos…")
-        self.btn_charts.setToolTip(
-            "Distribución y valores más frecuentes de cada campo. También con doble clic en un campo de la tabla."
-        )
-        self.btn_charts.clicked.connect(lambda: self._show_charts())
         self.btn_compare = QPushButton("Comparar")
         self.btn_compare.setObjectName("MenuBtn")
         self.btn_compare.setToolTip("Compara las estadísticas de este archivo con las de otro de la lista.")
         self.menu_compare = QMenu(self.btn_compare)
         self.menu_compare.aboutToShow.connect(self._fill_compare_menu)
         self.btn_compare.setMenu(self.menu_compare)
+        self.btn_copy_tech = QPushButton("Copiar")
+        self.btn_copy_tech.setToolTip("Copia todo como texto, para pegarlo en un documento o en Excel.")
+        self.btn_copy_tech.clicked.connect(lambda: self.technical_panel.copy())
+        r_bar.addWidget(self.btn_copy_tech)
         r_bar.addWidget(self.btn_calc_stats)
-        r_bar.addWidget(self.btn_charts)
         r_bar.addWidget(self.btn_compare)
         r_bar.addWidget(self.btn_export_stats)
         self.btn_add_condition = QPushButton("+ Condición")
@@ -2452,21 +2160,25 @@ class MainWindow(QMainWindow):
             r_bar.addWidget(widget)
         r_bar.addWidget(self._filter_spacer, 1)
         r_lay.addLayout(r_bar)
-        self._fields_bar = r_bar
 
-        self.tbl_fields = FlexTable(6, flex_col=5)
+        self.tbl_fields = FieldsTable(7, flex_col=5)
         self.tbl_fields.setHorizontalHeaderLabels(
-            ["Exportar", "Limpiar", "Columna origen", "Formato", "Distintos", "Se genera"]
+            ["Exportar", "Limpiar", "Columna origen", "Formato", "Distintos", "Se genera", "Nombre en la salida"]
         )
         self.tbl_fields.horizontalHeaderItem(0).setToolTip("Campos que van a la salida")
-        self.tbl_fields.horizontalHeaderItem(1).setToolTip("Genera otra columna, terminada en _LIMPIO, sin etiquetas HTML")
+        self.tbl_fields.setColumnHidden(1, True)  # la limpieza tiene su propia solapa
         self.tbl_fields.horizontalHeaderItem(5).setToolTip(
-            "Columnas de la salida, cuando no es solo una igual a la original.\nDoble clic en un campo para cambiarle el nombre."
+            "Columnas de la salida, cuando no es solo una igual a la original."
+        )
+        self.tbl_fields.horizontalHeaderItem(NAME_COL).setToolTip(
+            "Doble clic o F2 para cambiarlo. Vacío: vuelve al nombre original."
         )
         self.tbl_fields.horizontalHeaderItem(4).setToolTip("Valores distintos del campo, sin contar nulos")
         _align_headers(self.tbl_fields, right=(4,))
         self.tbl_fields.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tbl_fields.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl_fields.setEditTriggers(QAbstractItemView.DoubleClicked)  # solo se puede editar el nombre de salida
+        self.tbl_fields.setItemDelegateForColumn(NAME_COL, NameDelegate(self.tbl_fields, self._name_problem, self._rename_field))
+        QShortcut(QKeySequence(Qt.Key_F2), self.tbl_fields, self._edit_name, context=Qt.WidgetShortcut)
         self.tbl_fields.setAlternatingRowColors(True)
         self.tbl_fields.verticalHeader().setVisible(False)
         self.tbl_fields.verticalHeader().setDefaultSectionSize(26)
@@ -2477,10 +2189,13 @@ class MainWindow(QMainWindow):
         c_hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         c_hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         c_hdr.setSectionResizeMode(5, QHeaderView.Stretch)
+        c_hdr.setSectionResizeMode(NAME_COL, QHeaderView.ResizeToContents)
+        c_hdr.moveSection(NAME_COL, 3)
         self.tbl_fields.itemChanged.connect(self._on_field_item_changed)
-        # Las dos primeras columnas son casillas: un doble clic ahí no abre la ventana del campo.
-        self.tbl_fields.cellDoubleClicked.connect(lambda r, c: self._edit_field(r) if c >= 2 else None)
+        # Las casillas y el nombre, que se edita en su lugar, no abren la ventana del campo.
+        self.tbl_fields.cellDoubleClicked.connect(lambda r, c: self._edit_field(r) if 2 <= c < NAME_COL else None)
         self.tbl_fields.itemSelectionChanged.connect(self._update_rename_button)
+        self.tbl_fields.bulk_toggled.connect(self._set_checked)
         self.lbl_fields_empty = QLabel("Ningún campo coincide con el filtro.")
         self.lbl_fields_empty.setObjectName("EmptyMsg")
         self.lbl_fields_empty.setVisible(False)
@@ -2490,7 +2205,7 @@ class MainWindow(QMainWindow):
         self.tbl_stats = self._build_data_table()
         self.tbl_stats.setColumnCount(len(STATS_COLUMNS))
         self.tbl_stats.setHorizontalHeaderLabels([name for name, _tip in STATS_COLUMNS])
-        _align_headers(self.tbl_stats, right=tuple(range(2, 12)))
+        _align_headers(self.tbl_stats, center=tuple(range(len(STATS_COLUMNS))))
         for c, (_name, tip) in enumerate(STATS_COLUMNS):
             self.tbl_stats.horizontalHeaderItem(c).setToolTip(tip)
         self.tbl_stats.verticalHeader().setVisible(True)
@@ -2498,240 +2213,81 @@ class MainWindow(QMainWindow):
         self.tbl_stats.setCornerButtonEnabled(False)
         self.tbl_stats.setIconSize(TYPE_ICON_SIZE)
         self.tbl_preview = self._build_data_table(typed=True)
-        self._shown_preview: Optional[tuple[Any, list[str]]] = None  # lo que ya está en la tabla
+        self.tbl_output = self._build_data_table(typed=True)
+        self._shown_preview: dict[QTableWidget, Any] = {}  # lo que ya está en cada una de las dos tablas
         self.lbl_stats_msg = QLabel("")
         self.lbl_preview_msg = QLabel("")
-        for table, label in ((self.tbl_stats, self.lbl_stats_msg), (self.tbl_preview, self.lbl_preview_msg)):
+        self.lbl_output_msg = QLabel("")
+        for table, label in (
+            (self.tbl_stats, self.lbl_stats_msg), (self.tbl_preview, self.lbl_preview_msg), (self.tbl_output, self.lbl_output_msg)
+        ):
             label.setObjectName("EmptyMsg")
             label.setWordWrap(True)
             QVBoxLayout(table.viewport()).addWidget(label, 0, Qt.AlignTop)
         self.fields_stack = QStackedWidget()
         self.fields_stack.setObjectName("FieldsStack")
-        for table in (self.tbl_fields, self.tbl_stats, self.tbl_preview):
-            self.fields_stack.addWidget(table)
+        self.tbl_stats.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tbl_stats.setTabKeyNavigation(False)
+        self.tbl_stats.setMinimumWidth(200)
+        self.chart_panel = ChartPanel()
+        self.chart_panel.enlarge_requested.connect(lambda: self._show_charts())
+        self.stats_split = QSplitter(Qt.Horizontal)
+        self.stats_split.setHandleWidth(8)
+        self.stats_split.setChildrenCollapsible(False)
+        self.stats_split.addWidget(self.tbl_stats)
+        self.stats_split.addWidget(self.chart_panel)
+        self.stats_split.setStretchFactor(0, 1)
+        self.stats_split.setSizes([640, 290])
+        for page in (self.tbl_fields, self.stats_split, self.tbl_preview):
+            self.fields_stack.addWidget(page)
         self.filter_panel = FilterPanel()
         self.filter_panel.changed.connect(self._on_filter_changed)
         self.fields_stack.addWidget(self.filter_panel)
         self.quality_panel = QualityPanel()
         self.quality_panel.changed.connect(self._on_rules_changed)
         self.fields_stack.addWidget(self.quality_panel)
+        self.fields_stack.addWidget(self.tbl_output)
+        self.technical_panel = TechnicalPanel()
+        self._technical_key = ""  # archivo que muestra la información técnica
+        self.fields_stack.addWidget(self.technical_panel)
+        self.clean_panel = CleanPanel()
+        self.clean_panel.edited.connect(self._change_clean)
+        self.clean_panel.original_toggled.connect(self._toggle_originals)
+        self.fields_stack.addWidget(self.clean_panel)
+        self.lbl_out_clean, self.lbl_out_filter = ElidedLabel(), ElidedLabel()
+        for label in (self.lbl_out_clean, self.lbl_out_filter):
+            label.setProperty("class", "Muted")
+            r_lay.addWidget(label)
         self.tbl_stats.cellDoubleClicked.connect(lambda r, _c: self._show_charts(r))
         self.tbl_stats.verticalHeader().sectionDoubleClicked.connect(self._show_charts)
+        self.tbl_stats.currentCellChanged.connect(lambda row, _c, before, _b: row != before and self._show_chart_of(row))
         r_lay.addWidget(self.fields_stack, 1)
-        self._set_fields_view(0)
+        self._show_fields_widgets(0)
+        return right_card
 
-        splitter.addWidget(left_card)
-        splitter.addWidget(right_card)
-        splitter.setSizes([520, 680])
-        lay.addWidget(splitter, 1)
-
-        # ---- Tarjeta de opciones de salida (Parquet o CSV) ----
-        opts_card = QFrame()
-        opts_card.setProperty("class", "Card")
-        o_lay = QVBoxLayout(opts_card)
-        o_lay.setContentsMargins(12, 10, 12, 10)
-        o_lay.setSpacing(8)
-
-        # Fila 1: Carpeta de salida
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
-        lbl_out = QLabel("Carpeta de salida:")
-        self.txt_out_dir = QLineEdit()
-        lbl_out.setBuddy(self.txt_out_dir)
-        self.txt_out_dir.setPlaceholderText("Misma carpeta de cada .qvd (opcional)")
-        self.btn_out_dir = QPushButton("Elegir…")
-        self.btn_out_dir.clicked.connect(self._pick_output_dir)
-        self.btn_out_clear = QPushButton("Misma carpeta")
-        self.btn_out_clear.clicked.connect(lambda: self.txt_out_dir.clear())
-        row1.addWidget(lbl_out)
-        row1.addWidget(self.txt_out_dir, 1)
-        row1.addWidget(self.btn_out_dir)
-        row1.addWidget(self.btn_out_clear)
-        o_lay.addLayout(row1)
-
-        # Fila 2: Selector de formato + opciones específicas Parquet / CSV
-        row2 = QHBoxLayout()
-        row2.setSpacing(10)
-        lbl_fmt = QLabel("Formato de salida:")
-        self.cmb_format = QComboBox()
-        lbl_fmt.setBuddy(self.cmb_format)
-        self.cmb_format.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        self.cmb_format.setMinimumContentsLength(22)
-        self.cmb_format.addItem("Parquet (.parquet)", "parquet")
-        self.cmb_format.addItem("CSV (.csv / comprimido)", "csv")
-        self.cmb_format.currentIndexChanged.connect(self._on_format_changed)
-
-        row2.addWidget(lbl_fmt)
-        row2.addWidget(self.cmb_format)
-        row2.addSpacing(6)
-
-        # Contenedor opciones Parquet
-        self.w_parquet_opts = QWidget()
-        self.w_parquet_opts.setObjectName("InlineOpts")
-        pq_lay = QHBoxLayout(self.w_parquet_opts)
-        pq_lay.setContentsMargins(0, 0, 0, 0)
-        pq_lay.setSpacing(8)
-        lbl_pq_comp = QLabel("Compresión:")
-        self.cmb_compression = QComboBox()
-        lbl_pq_comp.setBuddy(self.cmb_compression)
-        self.cmb_compression.addItems(list(cqvd.VALID_COMPRESSIONS))
-        self.cmb_compression.setCurrentText("zstd")
-        pq_lay.addWidget(lbl_pq_comp)
-        pq_lay.addWidget(self.cmb_compression)
-        pq_lay.addStretch(1)
-
-        # Contenedor opciones CSV
-        self.w_csv_opts = QWidget()
-        self.w_csv_opts.setObjectName("InlineOpts")
-        csv_lay = QHBoxLayout(self.w_csv_opts)
-        csv_lay.setContentsMargins(0, 0, 0, 0)
-        csv_lay.setSpacing(8)
-
-        lbl_sep = QLabel("Separador:")
-        self.cmb_csv_sep = QComboBox()
-        lbl_sep.setBuddy(self.cmb_csv_sep)
-        self.cmb_csv_sep.setMinimumContentsLength(14)
-        self.cmb_csv_sep.addItem("Punto y coma (;)", ";")
-        self.cmb_csv_sep.addItem("Coma (,)", ",")
-        self.cmb_csv_sep.addItem("Tabulador (TAB)", "TAB")
-        self.cmb_csv_sep.addItem("Pipe (|)", "|")
-        self.cmb_csv_sep.addItem("Otro…", "__custom__")
-        self.cmb_csv_sep.currentIndexChanged.connect(self._on_csv_sep_changed)
-
-        self.txt_csv_sep_custom = QLineEdit()
-        self.txt_csv_sep_custom.setMaxLength(2)
-        self.txt_csv_sep_custom.setFixedWidth(40)
-        self.txt_csv_sep_custom.setVisible(False)
-        self.txt_csv_sep_custom.textChanged.connect(self._validate_csv_sep)
-        self.lbl_sep_error = QLabel("")
-        self.lbl_sep_error.setObjectName("FieldError")
-        self.lbl_sep_error.setWordWrap(True)
-
-        lbl_ccomp = QLabel("Compresión:")
-        self.cmb_csv_compression = QComboBox()
-        lbl_ccomp.setBuddy(self.cmb_csv_compression)
-        self.cmb_csv_compression.setMinimumContentsLength(15)
-        self.cmb_csv_compression.addItem("Sin comprimir (.csv)", "none")
-        self.cmb_csv_compression.addItem("ZIP (.zip)", "zip")
-        self.cmb_csv_compression.addItem("GZIP (.csv.gz)", "gzip")
-        self.cmb_csv_compression.addItem("ZSTD (.csv.zst)", "zstd")
-
-        lbl_quote = QLabel("Comillas:")
-        self.cmb_csv_quoting = QComboBox()
-        lbl_quote.setBuddy(self.cmb_csv_quoting)
-        self.cmb_csv_quoting.setMinimumContentsLength(22)
-        self.cmb_csv_quoting.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        self.cmb_csv_quoting.setToolTip(
-            "Protege campos con saltos de línea o delimitadores entre comillas dobles RFC-4180."
-        )
-        self.cmb_csv_quoting.addItem("Texto y saltos (recomendado)", "needed")
-        self.cmb_csv_quoting.addItem("Todos los valores", "all_valid")
-
-        csv_lay.addWidget(lbl_sep)
-        csv_lay.addWidget(self.cmb_csv_sep)
-        csv_lay.addWidget(self.txt_csv_sep_custom)
-        csv_lay.addWidget(self.lbl_sep_error, 1)
-
-        # Compresión y comillas van en su propia fila para que no se recorten en ventanas angostas.
-        self.w_csv_opts2 = QWidget()
-        self.w_csv_opts2.setObjectName("InlineOpts")
-        csv_lay2 = QHBoxLayout(self.w_csv_opts2)
-        csv_lay2.setContentsMargins(0, 0, 0, 0)
-        csv_lay2.setSpacing(8)
-        csv_lay2.addWidget(lbl_ccomp)
-        csv_lay2.addWidget(self.cmb_csv_compression)
-        csv_lay2.addSpacing(12)
-        csv_lay2.addWidget(lbl_quote)
-        csv_lay2.addWidget(self.cmb_csv_quoting)
-        csv_lay2.addStretch(1)
-
-        # Revisión del separador contra los textos de los archivos marcados.
-        self.w_csv_check = QWidget()
-        self.w_csv_check.setObjectName("InlineOpts")
-        check_lay = QHBoxLayout(self.w_csv_check)
-        check_lay.setContentsMargins(0, 0, 0, 0)
-        check_lay.setSpacing(8)
-        self.lbl_sep_check = QLabel("")
-        self.lbl_sep_check.setWordWrap(True)
-        self.lbl_sep_check.setTextFormat(Qt.PlainText)
-        self.lbl_sep_check.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.btn_use_sep = QPushButton("")
-        self.btn_use_sep.clicked.connect(self._apply_suggested_sep)
-        self.btn_scan_ctl = QPushButton("Detener revisión")
-        self.btn_scan_ctl.setObjectName("GhostBtn")
-        self.btn_scan_ctl.clicked.connect(self._toggle_delim_scan)
-        check_lay.addWidget(self.lbl_sep_check, 1)
-        check_lay.addWidget(self.btn_use_sep, 0, Qt.AlignTop)
-        check_lay.addWidget(self.btn_scan_ctl, 0, Qt.AlignTop)
+    def _build_convert_page(self) -> QWidget:
+        page = self.convert_page = ConvertPage()
+        for name in (
+            "btn_out_clear", "btn_out_dir", "btn_scan_ctl", "btn_use_sep", "chk_only_changed", "chk_profile",
+            "chk_receipt", "chk_save_report", "chk_skip_existing", "chk_verify", "chk_verify_full",
+            "cmb_compression", "cmb_csv_compression", "cmb_csv_quoting", "cmb_csv_sep", "cmb_format",
+            "lbl_estimate", "lbl_sep_check", "lbl_sep_error", "txt_csv_sep_custom", "txt_out_dir", "w_csv_check",
+            "w_csv_opts", "w_csv_opts2", "w_parquet_opts", "tbl_plan",
+        ):
+            setattr(self, name, getattr(page, name))
         self._suggested_sep: Optional[str] = None
-
-        row2.addWidget(self.w_parquet_opts, 1)
-        row2.addWidget(self.w_csv_opts, 1)
-        o_lay.addLayout(row2)
-        o_lay.addWidget(self.w_csv_opts2)
-        o_lay.addWidget(self.w_csv_check)
-        for combo in (self.cmb_format, self.cmb_compression, self.cmb_csv_sep, self.cmb_csv_compression, self.cmb_csv_quoting):
-            combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-            combo.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-
-        # Fila 3: Banderas generales
-        row3 = QHBoxLayout()
-        row3.setSpacing(18)
-        self.chk_skip_existing = QCheckBox("Omitir si la salida ya existe")
-        self.chk_verify = QCheckBox("Verificar integridad contra QVD")
-        self.chk_verify.setChecked(True)
-        self.chk_verify.setToolTip(
-            "Compara una muestra de hasta 1.000 filas de la salida con el QVD. Los archivos chicos se comparan enteros."
-        )
-        self.chk_verify_full = QCheckBox("Verificar todas las filas")
-        self.chk_verify_full.setToolTip(
-            "Relee la salida completa y compara todas las filas y todos los campos con el QVD.\n"
-            "Es la verificación más segura. En archivos grandes tarda más."
-        )
-        self.chk_verify.toggled.connect(self.chk_verify_full.setEnabled)
-        self.chk_profile = QCheckBox("Perfilar tipos y nulos")
-        self.chk_profile.setChecked(True)
-        self.chk_save_report = QCheckBox("Guardar reporte JSON")
-        row3.addWidget(self.chk_skip_existing)
-        row3.addWidget(self.chk_verify)
-        row3.addWidget(self.chk_verify_full)
-        row3.addWidget(self.chk_profile)
-        row3.addWidget(self.chk_save_report)
-        self.chk_only_changed = QCheckBox("Convertir solo si cambió")
-        self.chk_only_changed.setToolTip(
-            "Omite los QVD que no cambiaron desde la última conversión con las mismas opciones.\n"
-            "Lo sabe por la constancia que queda junto a la salida."
-        )
-        self.chk_receipt = QCheckBox("Guardar constancia")
-        self.chk_receipt.setToolTip(
-            "Deja junto a la salida un archivo terminado en .constancia.json, con la huella SHA-256 del QVD y de la salida,\n"
-            "las filas, los filtros y el nivel de verificación."
-        )
-        # Omitir lo que existe impediría actualizar lo que cambió: se usa una de las dos.
-        self.chk_only_changed.toggled.connect(lambda on: on and self.chk_skip_existing.setChecked(False))
-        self.chk_skip_existing.toggled.connect(lambda on: on and self.chk_only_changed.setChecked(False))
-        row3.addStretch(1)
-        row4 = QHBoxLayout()
-        row4.setSpacing(18)
-        row4.addWidget(self.chk_only_changed)
-        row4.addWidget(self.chk_receipt)
-        row4.addStretch(1)
-        o_lay.addLayout(row3)
-        o_lay.addLayout(row4)
-
-        # Fila 4: tamaño estimado de la salida y espacio disponible
-        self.lbl_estimate = ElidedLabel("")
-        self.lbl_estimate.setProperty("class", "Muted")
-        self.lbl_estimate.setToolTip(
-            "Se calcula con una muestra de filas de cada archivo: puede diferir del tamaño final alrededor de un 25 %."
-        )
-        o_lay.addWidget(self.lbl_estimate)
+        self.cmb_format.currentIndexChanged.connect(self._on_format_changed)
+        self.cmb_csv_sep.currentIndexChanged.connect(self._on_csv_sep_changed)
+        self.txt_csv_sep_custom.textChanged.connect(self._validate_csv_sep)
+        self.btn_use_sep.clicked.connect(self._apply_suggested_sep)
+        self.btn_scan_ctl.clicked.connect(self._toggle_delim_scan)
+        self.btn_out_dir.clicked.connect(self._pick_output_dir)
         self.txt_out_dir.textChanged.connect(self._schedule_estimate)
         for combo in (self.cmb_format, self.cmb_compression, self.cmb_csv_compression, self.cmb_csv_quoting):
             combo.currentIndexChanged.connect(self._schedule_estimate)
-
-        lay.addWidget(opts_card)
-        return w
+        for box in (self.chk_skip_existing, self.chk_only_changed):
+            box.toggled.connect(self._refresh_plan)
+        return page
 
     @staticmethod
     def _build_data_table(typed: bool = False) -> QTableWidget:
@@ -2760,6 +2316,7 @@ class MainWindow(QMainWindow):
         t_lbl = QLabel(title)
         t_lbl.setObjectName(f"kpi_titulo_{icon}")
         t_lbl.setProperty("class", "KpiTitle")
+        t_lbl.setWordWrap(True)
         v_lbl = QLabel(initial_val)
         v_lbl.setProperty("class", "KpiValue")
         v_lbl.setWordWrap(True)
@@ -2767,6 +2324,7 @@ class MainWindow(QMainWindow):
         s_lbl.setProperty("class", "KpiSub")
         s_lbl.setWordWrap(True)
         for lbl in (t_lbl, v_lbl, s_lbl):
+            lbl.setMinimumWidth(80)  # el texto pasa a otro renglón antes que ensanchar la ventana
             lbl.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
         c_lay.addWidget(ico, 0, Qt.AlignHCenter)
         c_lay.addSpacing(2)
@@ -2787,18 +2345,23 @@ class MainWindow(QMainWindow):
         t_lay = QHBoxLayout(top_card)
         t_lay.setContentsMargins(12, 10, 12, 10)
         t_lay.setSpacing(8)
-        lbl_sel = QLabel("Archivo procesado:")
+        lbl_sel = QLabel("Archivo:")
 
         self.cmb_result_file = QComboBox()
+        ayudas_qt.ignore_wheel(self.cmb_result_file)
         lbl_sel.setBuddy(self.cmb_result_file)
         self.cmb_result_file.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cmb_result_file.setMinimumContentsLength(22)
+        self.cmb_result_file.setMinimumContentsLength(8)
         self.cmb_result_file.currentIndexChanged.connect(self._on_result_selected)
+        self.cmb_result_file.activated.connect(self._select_item_of_result)  # solo cuando lo elige la persona
 
-        self.btn_open_folder = QPushButton("Abrir carpeta destino")
+        self.btn_open_folder = QPushButton("Abrir carpeta")
+        iconos.set_icon(self.btn_open_folder, "carpeta_abierta")
         self.btn_open_folder.setEnabled(False)
         self.btn_open_folder.clicked.connect(self._open_result_folder)
-        self.btn_export_csv = QPushButton("Exportar tabla CSV…")
+        self.btn_export_csv = QPushButton("Guardar campos…")
+        self.btn_export_csv.setToolTip("Guarda la tabla de campos en un CSV, por ejemplo para documentar los datos. No convierte el QVD.")
+        iconos.set_icon(self.btn_export_csv, "exportar")
         self.btn_export_csv.setEnabled(False)
         self.btn_export_csv.clicked.connect(self._export_results_csv)
 
@@ -2832,6 +2395,7 @@ class MainWindow(QMainWindow):
         # Sub-tabs con CleanTabBar sin recortes
         self.res_subtabs = QTabWidget()
         self.res_subtabs.setTabBar(CleanTabBar(self.res_subtabs))
+        ayudas_qt.ignore_wheel(self.res_subtabs.tabBar())
 
         tbl_page = QWidget()
         tp_lay = QVBoxLayout(tbl_page)
@@ -2841,6 +2405,8 @@ class MainWindow(QMainWindow):
         self.txt_res_filter = QLineEdit()
         self.txt_res_filter.setPlaceholderText("Filtrar campos, tipos o detalles…")
         self.txt_res_filter.setClearButtonEnabled(True)
+        self.txt_res_filter.setEnabled(False)
+        ayudas_qt.set_hint_color(self.txt_res_filter)
         self.txt_res_filter.textChanged.connect(self._filter_results_table)
         tp_lay.addWidget(self.txt_res_filter)
         self.lbl_results_empty = QLabel("")
@@ -2884,8 +2450,8 @@ class MainWindow(QMainWindow):
         lp_lay.setContentsMargins(0, 2, 0, 0)
         lp_lay.setSpacing(8)
         log_bar = QHBoxLayout()
-        log_bar.setSpacing(6)
-        lbl_log = QLabel("Todo lo que se ejecutó desde que abriste la aplicación; lo más reciente, arriba.")
+        log_bar.setSpacing(4)
+        lbl_log = ElidedLabel("Todo lo que se ejecutó desde que abriste la aplicación; lo más reciente, arriba.")
         lbl_log.setProperty("class", "Muted")
         self.btn_log_copy = QPushButton("Copiar")
         self.btn_log_copy.setToolTip("Copia el texto que se ve en el registro.")
@@ -2912,6 +2478,8 @@ class MainWindow(QMainWindow):
             log_bar.addWidget(btn)
         lp_lay.addLayout(log_bar)
         self.txt_log = LogView(self.log)
+        self.txt_log.refreshed.connect(self._update_log_buttons)
+        self._update_log_buttons()
         lp_lay.addWidget(self.txt_log, 1)
 
         self.tbl_batch = QTableWidget(0, 7)
@@ -3007,6 +2575,8 @@ class MainWindow(QMainWindow):
                     dlg.setValue(int(done * 1000 / total))
                     dlg.setLabelText(f"{label}\n{cqvd._format_size(done)} de {cqvd._format_size(total)}")
             worker.progress.connect(on_progress)
+        if hasattr(worker, "status"):
+            worker.status.connect(lambda text: dlg.setLabelText(f"{label}\n{text}"))
         worker.start()
         dlg.show()
         loop.exec_()
@@ -3113,7 +2683,8 @@ class MainWindow(QMainWindow):
         self.w_parquet_opts.setVisible(not is_csv)
         self.w_csv_opts.setVisible(is_csv)
         self.w_csv_opts2.setVisible(is_csv)
-        self.btn_convert.setText("▶  Convertir a CSV" if is_csv else "▶  Convertir a Parquet")
+        self.btn_convert.setText("Convertir a CSV" if is_csv else "Convertir a Parquet")
+        self._reset_status()
         self._schedule_delim_scan()
 
     def _on_csv_sep_changed(self) -> None:
@@ -3267,19 +2838,26 @@ class MainWindow(QMainWindow):
             if self.items
             else "Todavía no hay archivos en la lista."
         )
-        if self._outcome is not None and self.tabs.currentWidget() is self.tab_results:
+        if self._outcome is not None and self.tabs.currentIndex() == RESULTS:
             self._show_status(**self._outcome)
             return
-        if self._query_status is not None and self.tabs.currentWidget() is self.query_panel:
+        if self._query_status is not None and self.tabs.currentIndex() == QUERY:
             self._show_status(**self._query_status)
             return
         note = ""
-        if self.items and self.tabs.currentWidget() is self.query_panel:
+        if self.items and self.tabs.currentIndex() == QUERY:
             text = _plural("{n} tabla(s) para consultar.", len(self.items))
         elif not self.items:
             text = "Agregá archivos .qvd o una carpeta (o arrastralos aquí) para comenzar."
         elif not included:
             text = "Marcá al menos un archivo para convertir."
+        elif self.tabs.currentIndex() == CONVERT:
+            kind = "CSV" if self._is_csv() else "Parquet"
+            text = _plural(f"Se {'va' if len(included) == 1 else 'van'} a escribir {{n}} archivo(s) {kind}.", len(included))
+            counts = [it.header.no_of_records if it.active_filter is None else len(it.matched) if it.matched is not None else None
+                      for it in included]
+            note = _plural("{n} fila(s)", sum(n for n in counts if n is not None)) if None not in counts else "Hay filtros sin contar"
+            note += f" · {cqvd._format_size(sum(it.header.file_size for it in included))}"
         else:
             text = _plural("{n} archivo(s) listo(s) para convertir.", len(included))
             note = _plural("{n} fila(s)", sum(it.header.no_of_records for it in included))
@@ -3297,10 +2875,10 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _fill_clean_cell(cell: QTableWidgetItem, clean_list: list[str]) -> None:
         cell.setText(str(len(clean_list)) if clean_list else "—")
-        cell.setToolTip("\n".join(f"{c}_LIMPIO" for c in clean_list) or "Sin limpieza HTML")
+        cell.setToolTip("\n".join(f"{c}_LIMPIO" for c in clean_list) or "Sin limpieza")
         cell.setTextAlignment(Qt.AlignCenter)
-        cell.setForeground(QColor("#175236" if clean_list else "#52605A"))
-        cell.setFont(QFont("Segoe UI", 9, QFont.Bold if clean_list else QFont.Normal))
+        cell.setForeground(QColor(tema.ACTION_DARK if clean_list else tema.MUTED))
+        cell.setFont(ayudas_qt.font(QFont.Bold if clean_list else QFont.Normal))
 
     def _refresh_files_table(self, select_last: bool = False) -> None:
         cur_row = self.tbl_files.currentRow()
@@ -3319,7 +2897,7 @@ class MainWindow(QMainWindow):
                 if it.is_partial:
                     name_item.setText(f"{name_item.text()}  · parcial")
                 name_item.setToolTip(str(it.path) + ("\nSe exporta solo una parte: hay un filtro o campos sin tildar." if it.is_partial else ""))
-                name_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                name_item.setFont(ayudas_qt.font(QFont.Bold))
 
                 rows_item = QTableWidgetItem(cqvd.format_number(it.header.no_of_records))
                 rows_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -3338,12 +2916,39 @@ class MainWindow(QMainWindow):
                 self.tbl_files.setItem(r, 4, clean_item)
         finally:
             self._syncing_tables = False
+        self._sync_file_marks()
         self.tbl_files.fit_flex_column()
 
         if select_last and self.items:
             self.tbl_files.selectRow(0)
         elif 0 <= cur_row < len(self.items):
             self.tbl_files.selectRow(cur_row)
+
+    def _sync_file_marks(self) -> None:
+        """Pone al día lo que cada archivo muestra en el panel lateral y en la sección Archivos."""
+        self._syncing_tables = True
+        try:
+            for r, it in enumerate(self.items):
+                cell = self.tbl_files.item(r, 1)
+                if cell is None:
+                    continue
+                marks = file_marks(it)
+                detail = f"{rows_text(it)} · {cqvd._format_size(it.header.file_size)}"
+                cell.setData(FILE_ROLE, (cell.text().replace("  · parcial", ""), detail, marks))
+                cell.setData(Qt.AccessibleDescriptionRole, ", ".join((detail, *(text for text, _colors in marks))))
+                self.tbl_files.setRowHeight(r, FileDelegate.height(marks))
+        finally:
+            self._syncing_tables = False
+        self.files_page.refresh(self.items, self.tbl_files.currentRow())
+
+    def _include_all(self, on: bool) -> None:
+        for it in self.items:
+            it.included = on
+        self._refresh_files_table()
+        self._update_action_buttons()
+        self._reset_status()
+        self._schedule_delim_scan()
+        self._schedule_estimate()
 
     def _on_file_item_changed(self, item: QTableWidgetItem) -> None:
         if self._syncing_tables or item.column() != 0:
@@ -3358,23 +2963,37 @@ class MainWindow(QMainWindow):
 
     def _on_file_selection_changed(self) -> None:
         row = self.tbl_files.currentRow()
+        self.files_page.select(row)
         if 0 <= row < len(self.items):
             self._refresh_fields_table(self.items[row])
         else:
             self._refresh_fields_table(None)
+        self._show_result_of_item()
+
+    def _show_result_of_item(self) -> None:
+        """En Resultados, pasa al resultado del archivo elegido en la lista, si participó del último proceso."""
+        it = self._current_item()
+        if self.tabs.currentIndex() != RESULTS or it is None or not self.results or self._outcome is None or self._is_busy():
+            return
+        found = next((i for i, res in enumerate(self.results) if Path(res["qvd_path"]) == it.path), None)
+        if found is None:
+            self.lbl_note.setText(f"{it.path.name} no participó en el último proceso.")
+        else:
+            self.lbl_note.setText(self._outcome["note"])
+            self.cmb_result_file.setCurrentIndex(found)
 
     def _refresh_fields_table(self, file_item: Optional[QvdFileItem]) -> None:
         self._syncing_tables = True
         try:
             if file_item is None:
-                self.lbl_fields_title.setText("Campos del archivo seleccionado")
-                self.lbl_fields_meta.setText("Seleccioná un archivo en la tabla de la izquierda.")
+                self.lbl_fields_title.setText("Ningún archivo elegido")
+                self.lbl_fields_meta.setText("Elegí un archivo en la lista de la izquierda.")
                 self.tbl_fields.setRowCount(0)
                 self._refresh_extra_views()
                 return
 
             hdr = file_item.header
-            self.lbl_fields_title.setText(f"Campos de {file_item.path.name}")
+            self.lbl_fields_title.setText(file_item.path.name)
             self.tbl_fields.setRowCount(len(hdr.fields))
             self._update_export_button(file_item)
             for r, fh in enumerate(hdr.fields):
@@ -3395,7 +3014,7 @@ class MainWindow(QMainWindow):
                     chk_item.setCheckState(Qt.Unchecked)
 
                 col_item = QTableWidgetItem(fh.name)
-                col_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                col_item.setFont(ayudas_qt.font(QFont.Bold))
                 col_item.setToolTip(fh.name)
                 fmt_item = QTableWidgetItem(cqvd._build_xml_fmt_label(fh))
                 sym_item = QTableWidgetItem(cqvd.format_number(fh.no_of_symbols))
@@ -3406,6 +3025,9 @@ class MainWindow(QMainWindow):
                 self.tbl_fields.setItem(r, 3, fmt_item)
                 self.tbl_fields.setItem(r, 4, sym_item)
                 self.tbl_fields.setItem(r, 5, QTableWidgetItem())
+                self.tbl_fields.setItem(r, NAME_COL, QTableWidgetItem())
+                for c in range(2, NAME_COL):
+                    self.tbl_fields.item(r, c).setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self._fill_generated_cell(r, file_item)
                 self._paint_exported(r, fh.name not in file_item.excluded)
         finally:
@@ -3413,6 +3035,31 @@ class MainWindow(QMainWindow):
         self.tbl_fields.fit_flex_column()
         self._refresh_extra_views()
         self._filter_fields_table()
+
+    def _set_checked(self, col: int, on: bool) -> None:
+        """Tilda o destilda «Exportar» (0) o «Limpiar» (1) en todos los campos elegidos."""
+        it, rows = self._current_item(), self.tbl_fields.chosen_rows()
+        if it is None or self._is_busy() or not rows:
+            return
+        names = {it.header.fields[r].name for r in rows if self.tbl_fields.item(r, col).flags() & Qt.ItemIsUserCheckable}
+        if col == 0:
+            it.excluded = it.excluded - names if on else it.excluded | names
+        else:
+            it.clean_cols = it.clean_cols | names if on else it.clean_cols - names
+        self._syncing_tables = True
+        try:
+            for r in rows:
+                cell = self.tbl_fields.item(r, col)
+                if cell.flags() & Qt.ItemIsUserCheckable:
+                    cell.setCheckState(Qt.Checked if on else Qt.Unchecked)
+                self._paint_exported(r, it.header.fields[r].name not in it.excluded)
+                self._fill_generated_cell(r, it)
+            self.tbl_fields.fit_flex_column()
+        finally:
+            self._syncing_tables = False
+        self._refresh_files_table()
+        self._on_selection_edited(it)
+        self._update_delim_check()
 
     def _on_field_item_changed(self, item: QTableWidgetItem) -> None:
         if self._syncing_tables or item.column() not in (0, 1):
@@ -3437,7 +3084,7 @@ class MainWindow(QMainWindow):
         if checked:
             file_item.clean_cols.add(col_name)
         else:
-            file_item.clean_cols.discard(col_name)
+            file_item.set_clean(col_name, ())
 
         self._syncing_tables = True
         try:
@@ -3448,6 +3095,7 @@ class MainWindow(QMainWindow):
                 self._fill_clean_cell(clean_cell, file_item.ordered_clean_cols)
         finally:
             self._syncing_tables = False
+        self._sync_file_marks()
         self._schedule_estimate()
         self._update_delim_check()
 
@@ -3456,14 +3104,21 @@ class MainWindow(QMainWindow):
         text, blocker = it.generated_text(fh.name), it.clean_blocker(fh)
         cell = self.tbl_fields.item(row, 5)
         cell.setText(text or (f"({blocker})" if blocker else "—"))
-        cell.setForeground(QColor("#175236" if text else "#52605A"))
-        cell.setFont(QFont("Segoe UI", 9, QFont.Bold if text else QFont.Normal))
+        cell.setForeground(QColor(tema.ACTION_DARK if text else tema.MUTED))
+        cell.setFont(ayudas_qt.font(QFont.Bold if text else QFont.Normal))
         tips = [text] if text else [{
-            "no es texto": "Solo se puede limpiar HTML en columnas de texto.",
+            "no es texto": "Solo se pueden limpiar los campos de texto.",
             "ya existe": f"El archivo ya tiene una columna {fh.name}_LIMPIO.",
         }.get(blocker, "")]
-        tips.append("Doble clic para cambiar el nombre" + (" o exportar el número." if fh.name in it.dual_fields else "."))
+        if fh.name in it.dual_fields:
+            tips.append("Guarda número y texto: doble clic para elegir cuál exportar.")
         cell.setToolTip("\n".join(t for t in tips if t))
+        new = it.renames.get(fh.name)
+        cell = self.tbl_fields.item(row, NAME_COL)
+        cell.setText(new or fh.name)
+        cell.setFont(ayudas_qt.font(QFont.Bold if new else QFont.Normal))
+        cell.setForeground(QColor(tema.ACTION_DARK if new else tema.MUTED))
+        cell.setToolTip((f"{fh.name} → {new}\n" if new else "") + "Doble clic o F2 para cambiar el nombre.")
 
     def _edit_field(self, row: Optional[int] = None) -> None:
         """Cambia el nombre de un campo en la salida y, si guarda número y texto, cuál se exporta."""
@@ -3473,40 +3128,58 @@ class MainWindow(QMainWindow):
             return
         name = it.header.fields[row].name
 
-        def changed(new: str, dual: str) -> tuple[dict[str, str], dict[str, str]]:
-            renames = {k: v for k, v in it.renames.items() if k != name} | ({name: new} if new != name else {})
-            duals = {k: v for k, v in it.duals.items() if k != name} | ({name: dual} if dual != "texto" else {})
-            return renames, duals
-
-        def check(new: str, dual: str) -> str:
-            try:
-                it.output_names(*changed(new, dual))
-            except cqvd.SelectionError as exc:
-                return str(exc)
-            return ""
-
         has_both = name in it.dual_fields or name in it.duals
         dialog = FieldDialog(
-            self, name, it.renames.get(name, name), it.duals.get(name, "texto") if has_both else None, check
+            self, name, it.renames.get(name, name), it.duals.get(name, "texto") if has_both else None,
+            lambda new, dual: it.change_problem(name, new, dual),
         )
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        it.renames, it.duals = changed(dialog.name(), dialog.dual())
+        if dialog.exec_() == QDialog.Accepted:
+            self._change_field(it, row, dialog.name(), dialog.dual())
+
+    def _change_field(self, it: QvdFileItem, row: int, new: str, dual: str) -> None:
+        it.renames, it.duals = it.changed(it.header.fields[row].name, new, dual)
         self._syncing_tables = True
         self._fill_generated_cell(row, it)
         self._syncing_tables = False
         self.tbl_fields.fit_flex_column()
+        self._sync_file_marks()
         self._schedule_estimate()
+
+    def _edit_name(self) -> None:
+        """F2: edita el nombre de salida del campo seleccionado, sea cual sea la columna con el foco."""
+        row = self.tbl_fields.currentRow()
+        if row >= 0:
+            self.tbl_fields.setCurrentCell(row, NAME_COL)
+            self.tbl_fields.editItem(self.tbl_fields.item(row, NAME_COL))
+
+    def _name_problem(self, row: int, text: str) -> str:
+        it = self._current_item()
+        if it is None or not 0 <= row < len(it.header.fields):
+            return ""
+        name = it.header.fields[row].name
+        return it.change_problem(name, text.strip() or name, it.duals.get(name, "texto"))
+
+    def _rename_field(self, row: int, text: str) -> None:
+        it = self._current_item()
+        if it is not None and 0 <= row < len(it.header.fields):
+            name = it.header.fields[row].name
+            if (text.strip() or name) != it.renames.get(name, name):
+                self._change_field(it, row, text.strip() or name, it.duals.get(name, "texto"))
 
     def _paint_exported(self, row: int, exported: bool) -> None:
         name = self.tbl_fields.item(row, 2)
         font = name.font()
         font.setStrikeOut(not exported)
         name.setFont(font)
-        name.setForeground(QColor("#1B2420" if exported else "#87918C"))
+        name.setForeground(QColor(tema.TEXT if exported else tema.DISABLED_TEXT))
 
     def _update_rename_button(self) -> None:
         self.btn_rename.setEnabled(self.tbl_fields.currentRow() >= 0 and not self._is_busy())
+        chosen = len(self.tbl_fields.chosen_rows())
+        for widget in self._chosen_widgets:
+            widget.setVisible(chosen > 1 and self.fields_stack.currentIndex() == FIELDS_VIEW)
+        self.btn_rename.setVisible(chosen < 2 and self.fields_stack.currentIndex() == FIELDS_VIEW)  # es de a un campo
+        self.lbl_chosen.setText(f"{cqvd.format_number(chosen)} elegidos:")
 
     def _update_export_button(self, it: QvdFileItem) -> None:
         self.act_export_all.setText("Exportar todos" if it.excluded else "Exportar ninguno")
@@ -3576,6 +3249,7 @@ class MainWindow(QMainWindow):
     def _after_selection_replaced(self) -> None:
         """Cambió la selección de varios archivos a la vez: se vuelve a mostrar todo lo que depende de ella."""
         self._previews.clear()
+        self._samples.clear()
         self._panel_item = None
         self._refresh_files_table()
         self._refresh_fields_table(self._current_item())
@@ -3716,6 +3390,7 @@ class MainWindow(QMainWindow):
         if not (0 <= file_row < len(self.items)):
             return
         self.items[file_row].clean_cols.clear()
+        self.items[file_row].clean_ops.clear()
         self._schedule_estimate()
         self._refresh_fields_table(self.items[file_row])
         self._refresh_files_table()
@@ -3728,8 +3403,11 @@ class MainWindow(QMainWindow):
             self.tbl_fields.setRowHidden(r, not match)
         for r in range(self.tbl_stats.rowCount()):
             self.tbl_stats.setRowHidden(r, q not in self.tbl_stats.verticalHeaderItem(r).text().lower())
-        for c in range(self.tbl_preview.columnCount()):
-            self.tbl_preview.setColumnHidden(c, q not in self.tbl_preview.horizontalHeaderItem(c).text().lower())
+        for table in (self.tbl_preview, self.tbl_output):
+            for c in range(table.columnCount()):
+                table.setColumnHidden(c, q not in table.horizontalHeaderItem(c).text().lower())
+        self.technical_panel.filter_fields(q)
+        self.clean_panel.filter_fields(q)
         rows = range(self.tbl_fields.rowCount())
         self.lbl_fields_empty.setVisible(bool(rows) and all(self.tbl_fields.isRowHidden(r) for r in rows))
 
@@ -3742,50 +3420,167 @@ class MainWindow(QMainWindow):
         return self.items[row] if 0 <= row < len(self.items) else None
 
     def _set_fields_view(self, index: int) -> None:
-        """Cambia el panel derecho entre Campos (0), Estadísticas (1), Vista previa (2), Filtrar (3) y Calidad (4)."""
-        self.view_buttons[index].setChecked(True)
+        """Muestra una de las vistas del archivo elegido (`FIELDS_VIEW`, `STATS_VIEW`…)."""
+        if self.view_buttons[index].isChecked():
+            self._show_fields_view(index)
+        else:
+            self.view_buttons[index].setChecked(True)  # la señal del grupo muestra la vista
+
+    def _show_fields_view(self, index: int) -> None:
+        """Muestra una vista del archivo elegido. Si es de otra sección, pasa a esa sección."""
+        section = self.tabs.currentIndex()
+        if index not in SECTION_VIEWS.get(section, ()):
+            section = next(k for k, views in SECTION_VIEWS.items() if index in views)
+        self._section_view[section] = index
+        if section != self.tabs.currentIndex():
+            self.tabs.setCurrentIndex(section)  # al cambiar de sección se vuelve a llamar a esta función
+            return
+        self._show_fields_widgets(index)
+        self._refresh_extra_views()
+        self._filter_fields_table()
+
+    def _show_fields_widgets(self, index: int) -> None:
         self.fields_stack.setCurrentIndex(index)
-        self.btn_autodetect.setVisible(index == 0)
-        self.btn_rename.setVisible(index == 0)
-        self.btn_more.setVisible(index == 0)
+        for i, button in enumerate(self.view_buttons):  # con Tab se llega a la vista elegida; con las flechas, a las otras
+            button.setFocusPolicy(Qt.StrongFocus if i == index else Qt.ClickFocus)
+        for widget in (self.btn_rename, self.btn_more):
+            widget.setVisible(index == FIELDS_VIEW)
+        for widget in (self.btn_autodetect, self.btn_apply_clean, self.btn_clear_clean):
+            widget.setVisible(index == CLEAN_VIEW)
+        self._update_rename_button()
+        self.btn_copy_tech.setVisible(index == TECH_VIEW)
         self.txt_field_filter.setVisible(index not in (FILTER_VIEW, QUALITY_VIEW))
         self._filter_spacer.setVisible(index in (FILTER_VIEW, QUALITY_VIEW))
         for widget in (self.btn_add_condition, self.btn_count, self.btn_clear_filter):
             widget.setVisible(index == FILTER_VIEW)
         for widget in self._quality_buttons:
             widget.setVisible(index == QUALITY_VIEW)
-        for widget in (self.btn_calc_stats, self.btn_charts, self.btn_compare, self.btn_export_stats):
-            widget.setVisible(index == 1)
-        self._refresh_extra_views()
-        self._filter_fields_table()
+        for widget in (self.btn_calc_stats, self.btn_compare, self.btn_export_stats):
+            widget.setVisible(index == STATS_VIEW)
 
     def _refresh_extra_views(self) -> None:
-        """Actualiza la vista de estadísticas o la previa, solo si es la que está a la vista."""
+        """Actualiza la vista del archivo elegido que está a la vista."""
         index = self.fields_stack.currentIndex()
         it = self._current_item()
         if it is not None:
             hdr = it.header
-            rf = it.active_filter
-            total = hdr.no_of_records if rf is None or it.matched is None else len(it.matched)
-            shown = min(analisis.PREVIEW_ROWS, total)
+            first = lambda total: cqvd.format_number(min(analisis.PREVIEW_ROWS, total))  # noqa: E731
+            output = "Cómo va a quedar la salida"
+            if it.active_filter is None:
+                output += f": primeras {first(hdr.no_of_records)} filas."
+            elif it.matched is not None:
+                output += f": primeras {first(len(it.matched))} filas que cumplen el filtro."
             self.lbl_fields_meta.setText(
                 f"Tabla '{hdr.table_name}' · {cqvd.format_number(hdr.no_of_records)} filas · {len(hdr.fields)} columnas · "
                 + (
-                    "Elegí qué exportar y qué limpiar.",
-                    "Se calculan sobre todas las filas.",
-                    f"Se muestran las primeras {shown}" + (" que cumplen el filtro." if rf else "."),
+                    "Elegí qué exportar y con qué nombre.",
+                    "Se calculan sobre todas las filas." + self._missing_clean_stats(it),
+                    f"Datos originales: primeras {first(hdr.no_of_records)} filas.",
                     "Elegí qué filas exportar.",
                     "Se comprueban todas las filas.",
+                    output,
+                    "Lo que dice el encabezado del archivo.",
+                    "Elegí qué limpiar y mirá cómo queda.",
                 )[index]
             )
-        if index == 1:
+        self._show_output_summary()
+        if index == STATS_VIEW:
             self._refresh_stats_view()
-        elif index == 2:
+        elif index in (PREVIEW_VIEW, OUTPUT_VIEW):
             self._refresh_preview_view()
+        elif index == CLEAN_VIEW:
+            self._load_clean_panel()
+        elif index == TECH_VIEW:
+            self._refresh_technical_view()
         elif index == FILTER_VIEW:
             self._load_filter_panel()
         elif index == QUALITY_VIEW:
             self._load_quality_panel()
+
+    def _missing_clean_stats(self, it: QvdFileItem) -> str:
+        """Se eligió una limpieza después de calcular: sus estadísticas todavía no están."""
+        stats = self._stats_for(it)
+        missing = it.clean_cols - {s.source for s in stats} if stats else set()
+        return " Volvé a calcular para sumar las columnas _LIMPIO." if missing else ""
+
+    # ---- limpieza
+
+    def _load_clean_panel(self) -> None:
+        it = self._current_item()
+        if it is None:
+            self.clean_panel.load(None, [], None, "Elegí un archivo en la lista de la izquierda.")
+            return
+        key = self._scan_key(it.path)
+        samples = self._samples.get(key)
+        if samples is None:
+            self.clean_panel.load(key, [], None, "Leyendo una muestra de los textos…")
+            self._start_samples(it)
+        elif isinstance(samples, str):
+            self.clean_panel.load(key, [], None, f"No se pudo leer el archivo: {samples}")
+        else:
+            rows = [
+                CleanRow(fh.name, it.clean_specs.get(fh.name, ()), fh.name not in it.excluded, it.clean_blocker(fh))
+                for fh in it.header.fields if fh.name in samples or fh.name in it.clean_cols
+            ]
+            self.clean_panel.load(key, rows, samples, "" if rows else "El archivo no tiene campos de texto para limpiar.")
+        self.btn_apply_clean.setEnabled(bool(self.clean_panel.suggested()) and not self._is_busy())
+        self.btn_clear_clean.setEnabled(bool(it.clean_cols) and not self._is_busy())
+
+    def _start_samples(self, it: QvdFileItem) -> None:
+        if self._sample_worker is not None:
+            return  # al terminar, se vuelve a mirar qué archivo está seleccionado
+        path = it.path
+        worker = QuickWorker(self._scan_key(path), lambda ev: analisis.sample_texts(path, cancel_event=ev))
+        worker.finished_task.connect(self._on_samples_ready)
+        self._sample_worker = worker
+        worker.start()
+
+    def _on_samples_ready(self, key: str, result: Any, error: str) -> None:
+        worker, self._sample_worker = self._sample_worker, None
+        if worker is not None:
+            worker.wait()
+        if result is None and not error:
+            return
+        self._samples[key] = error or result
+        if error:
+            self._log_message("Limpieza", error, registro.ERROR)
+        if self.fields_stack.currentIndex() == CLEAN_VIEW:
+            self._load_clean_panel()
+            self._filter_fields_table()
+
+    def _change_clean(self, changes: dict[str, tuple[str, ...]]) -> None:
+        it = self._current_item()
+        if it is None or self._is_busy() or not changes:
+            return
+        for name, ops in changes.items():
+            it.set_clean(name, ops)
+        self._refresh_fields_table(it)
+        self._on_selection_edited(it)
+
+    def _toggle_originals(self, names: list[str], on: bool) -> None:
+        it = self._current_item()
+        if it is not None and not self._is_busy():
+            it.excluded = it.excluded - set(names) if on else it.excluded | set(names)
+            self._refresh_fields_table(it)
+            self._on_selection_edited(it)
+
+    def _show_output_summary(self) -> None:
+        """Arriba de la vista de salida: qué limpiezas y qué filtro tiene aplicados."""
+        it = self._current_item()
+        shown = it is not None and self.fields_stack.currentIndex() == OUTPUT_VIEW
+        for label in (self.lbl_out_clean, self.lbl_out_filter):
+            label.setVisible(shown)
+        if not shown:
+            return
+        done = [f"{it.renames.get(name, name)}_LIMPIO: {limpieza.describe(ops)}" for name, ops in it.clean_specs.items()]
+        self.lbl_out_clean.setText("Limpiezas: " + (" · ".join(done) or "ninguna."))
+        lines: list[str] = []
+        if it.active_filter is not None:
+            try:
+                lines = filtros.describe(it.active_filter)
+            except filtros.FilterError as exc:
+                lines = [str(exc)]
+        self.lbl_out_filter.setText("Filtro: " + (" · ".join(lines) or "ninguno, salen todas las filas."))
 
     # ---- reglas de calidad
 
@@ -3966,7 +3761,7 @@ class MainWindow(QMainWindow):
 
     def _show_charts(self, row: int = -1) -> None:
         it = self._current_item()
-        stats = self._stats.get(self._scan_key(it.path)) if it is not None else None
+        stats = self._stats_for(it)
         if not stats:
             return
         row = row if row >= 0 else max(0, self.tbl_stats.currentRow())
@@ -3992,7 +3787,7 @@ class MainWindow(QMainWindow):
             if self._scan_key(part.path) not in self._stats:
                 self._run_stats(part, then=lambda: self._compare_with(other))
                 return
-        pair = [(p.path.name, self._stats[self._scan_key(p.path)]) for p in (it, other)]
+        pair = [(p.path.name, self._stats_for(p)) for p in (it, other)]
         if pair[0][0] == pair[1][0]:
             pair = [(str(p.path), s[1]) for p, s in zip((it, other), pair)]
         CompareDialog(self, pair[0], pair[1], self._export_comparison).exec_()
@@ -4003,16 +3798,21 @@ class MainWindow(QMainWindow):
         if out is not None:
             self._save_file("Comparación guardada", out, lambda p: analisis.export_diff_csv(diffs, p, first, second))
 
-    def _show_technical(self) -> None:
+    def _refresh_technical_view(self) -> None:
         it = self._current_item()
+        key = self._scan_key(it.path) if it is not None else ""
+        if key and key == self._technical_key:
+            return
+        self._technical_key = ""
         if it is None:
-            return
-        try:
-            info = analisis.technical_info(it.path)
-        except Exception as exc:
-            QMessageBox.warning(self, "No se pudo leer la información", cqvd.describe_error(exc))
-            return
-        TechnicalDialog(self, it.path, info).exec_()
+            self.technical_panel.show_message("Elegí un archivo en la lista de la izquierda.")
+        else:
+            try:
+                self.technical_panel.load(analisis.technical_info(it.path))
+                self._technical_key = key
+            except Exception as exc:
+                self.technical_panel.show_message(f"No se pudo leer la información: {cqvd.describe_error(exc)}")
+        self.btn_copy_tech.setEnabled(bool(self._technical_key))
 
     # ---- filtro de filas
 
@@ -4044,6 +3844,7 @@ class MainWindow(QMainWindow):
             self._previews = {k: v for k, v in self._previews.items() if not k.startswith(prefix)}
             if was_partial != it.is_partial:
                 self._refresh_files_table()
+            self._sync_file_marks()
             self._schedule_estimate()
         self._show_filter_status()
 
@@ -4060,7 +3861,7 @@ class MainWindow(QMainWindow):
         text, state = problem, "aviso" if problem else ""
         if rf is not None and not problem:
             if it.matched is None:
-                text = "Apretá Contar filas para saber cuántas cumplen y verlas en Vista previa."
+                text = "Apretá Contar filas para saber cuántas cumplen y verlas en Vista de salida."
             else:
                 n, total = len(it.matched), it.header.no_of_records
                 text = (
@@ -4142,13 +3943,20 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_stage.setText(f"Cumplen el filtro {text}.")
 
+    def _stats_for(self, it: Optional[QvdFileItem]) -> Optional[list["analisis.FieldStats"]]:
+        """Estadísticas ya calculadas, sin las de columnas _LIMPIO cuya limpieza cambió después."""
+        stats = self._stats.get(self._scan_key(it.path)) if it is not None else None
+        if stats:
+            specs = it.clean_specs
+            stats[:] = [s for s in stats if not s.source or specs.get(s.source) == s.clean]
+        return stats
+
     def _refresh_stats_view(self) -> None:
         it = self._current_item()
-        stats = self._stats.get(self._scan_key(it.path)) if it is not None else None
-        for btn in (self.btn_export_stats, self.btn_charts):
-            btn.setEnabled(bool(stats) and not self._is_busy())
+        stats = self._stats_for(it)
+        self.btn_export_stats.setEnabled(bool(stats) and not self._is_busy())
         if it is None:
-            self.lbl_stats_msg.setText("Seleccioná un archivo en la tabla de la izquierda.")
+            self.lbl_stats_msg.setText("Elegí un archivo en la lista de la izquierda.")
         else:
             self.lbl_stats_msg.setText("Apretá Calcular para ver las estadísticas de los campos de este archivo.")
         self.lbl_stats_msg.setVisible(not stats)
@@ -4171,10 +3979,21 @@ class MainWindow(QMainWindow):
                 if 2 <= c <= 11:
                     cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if c == 1:
-                    cell.setForeground(QColor("#8A4B00"))
+                    cell.setForeground(QColor(tema.CAUTION))
                 self.tbl_stats.setItem(r, c, cell)
         if stats:
             self._fit_data_columns(self.tbl_stats)
+            row = max(0, self.tbl_stats.currentRow())
+            if self.tbl_stats.currentRow() < 0:
+                self.tbl_stats.selectRow(0)
+            self._show_chart_of(row)
+        else:
+            self.chart_panel.show_field(None)
+
+    def _show_chart_of(self, row: int) -> None:
+        """El gráfico del campo elegido en la tabla de estadísticas."""
+        stats = self._stats_for(self._current_item())
+        self.chart_panel.show_field(stats[row] if stats and 0 <= row < len(stats) else None)
 
     @staticmethod
     def _fit_data_columns(table: QTableWidget, limit: int = 240) -> None:
@@ -4193,7 +4012,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         # Las dos tareas leen el archivo completo: la revisión del separador se pausa y sigue después.
         self._stop_delim_scan()
-        worker = StatsWorker(self._scan_key(it.path), it.path)
+        worker = StatsWorker(self._scan_key(it.path), it.path, it.clean_specs)
         self._detect_worker = worker
         self._detect_task = self.log.begin(
             "Estadísticas", it.path.name, [("count", "Conteo de valores y nulos"), ("fields", "Análisis de los campos")]
@@ -4288,37 +4107,49 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Exportado", f"Estadísticas guardadas en:\n{out}")
 
     def _refresh_preview_view(self) -> None:
+        """Vista previa del original o de la salida, según cuál esté a la vista."""
+        output = self.fields_stack.currentIndex() == OUTPUT_VIEW
+        table, label = (self.tbl_output, self.lbl_output_msg) if output else (self.tbl_preview, self.lbl_preview_msg)
         it = self._current_item()
-        data = self._previews.get(self._preview_key(it)) if it is not None else None
+        problem = it.selection_problem() if output and it is not None else ""
+        uncounted = output and it is not None and not problem and it.active_filter is not None and it.matched is None
+        self.btn_count.setVisible(uncounted)
+        data = self._previews.get(self._preview_key(it, output)) if it is not None and not problem and not uncounted else None
         if isinstance(data, analisis.Preview):
-            self._fill_preview(it, data)
+            self._fill_preview(it, data, output)
             return
-        self._shown_preview = None
-        self.tbl_preview.setRowCount(0)
-        self.tbl_preview.setColumnCount(0)
-        self.lbl_preview_msg.setVisible(True)
+        self._shown_preview.pop(table, None)
+        table.setRowCount(0)
+        table.setColumnCount(0)
+        label.setVisible(True)
         if it is None:
-            self.lbl_preview_msg.setText("Seleccioná un archivo en la tabla de la izquierda.")
+            label.setText("Elegí un archivo en la lista de la izquierda.")
+        elif problem:
+            label.setText(f"Todavía no se puede armar la salida. {problem}")
+        elif uncounted:
+            label.setText("Este archivo tiene un filtro. Apretá Contar filas para ver las primeras que cumplen.")
         elif isinstance(data, str):
-            self.lbl_preview_msg.setText(f"No se pudo leer la vista previa: {data}")
-        elif it.active_filter is not None and it.matched is None:
-            self.lbl_preview_msg.setText(
-                "Este archivo tiene un filtro. Andá a Filtrar y apretá Contar filas para ver las primeras que cumplen."
-            )
+            label.setText(f"No se pudo armar la vista: {data}")
         else:
-            self.lbl_preview_msg.setText("Leyendo las primeras filas…")
-            self._start_preview(it)
+            label.setText("Leyendo las primeras filas…")
+            self._start_preview(it, output)
 
-    def _preview_key(self, it: QvdFileItem) -> str:
-        rf = it.active_filter
-        return self._scan_key(it.path) + (f"|{rf!r}" if rf is not None else "")
+    def _preview_key(self, it: QvdFileItem, output: bool = False) -> str:
+        """Lo que hace falta leer del archivo. Los nombres y la limpieza se aplican al mostrarlo."""
+        key = self._scan_key(it.path)
+        if not output or (it.active_filter is None and not it.exported_duals):
+            return key
+        return f"{key}|{it.active_filter!r}|{it.exported_duals}"
 
-    def _start_preview(self, it: QvdFileItem) -> None:
+    def _start_preview(self, it: QvdFileItem, output: bool) -> None:
         if self._preview_worker is not None:
             return  # al terminar, se vuelve a mirar qué archivo está seleccionado
-        key, path = self._preview_key(it), it.path
-        rows = it.matched[: analisis.PREVIEW_ROWS] if it.active_filter is not None else None
-        worker = QuickWorker(key, lambda ev: analisis.preview_rows(path, cancel_event=ev, row_numbers=rows))
+        key, path = self._preview_key(it, output), it.path
+        rows = it.matched[: analisis.PREVIEW_ROWS] if output and it.active_filter is not None else None
+        numbers = it.exported_duals if output else []
+        worker = QuickWorker(
+            key, lambda ev: analisis.preview_rows(path, cancel_event=ev, row_numbers=rows, numbers=numbers)
+        )
         worker.finished_task.connect(self._on_preview_ready)
         self._preview_worker = worker
         worker.start()
@@ -4335,27 +4166,26 @@ class MainWindow(QMainWindow):
         self._refresh_extra_views()
         self._filter_fields_table()
 
-    def _fill_preview(self, it: QvdFileItem, data: "analisis.Preview") -> None:
-        columns: list[tuple[str, list[Any]]] = []
-        types = []
-        for name, values, kind in zip(data.names, data.columns, data.types):
-            if name not in it.excluded:
-                types.append(kind)
-                columns.append((name, values))
-            if name in it.clean_cols:
-                types.append("string")
-                columns.append((f"{name}_LIMPIO", [cqvd.clean_html_text(v) for v in values]))
-        self.lbl_preview_msg.setVisible(data.rows == 0)
-        self.lbl_preview_msg.setText(
-            "Ninguna fila cumple el filtro." if it.active_filter is not None else "El archivo no tiene filas."
+    def _fill_preview(self, it: QvdFileItem, data: "analisis.Preview", output: bool) -> None:
+        table, label = (self.tbl_output, self.lbl_output_msg) if output else (self.tbl_preview, self.lbl_preview_msg)
+        # Se llama cada vez que algo cambia en la ventana: si muestra lo mismo, no hay que perder el orden elegido.
+        choice = (sorted(it.excluded), it.clean_specs, dict(it.renames), dict(it.duals)) if output else ()
+        shown = self._shown_preview.get(table)
+        if shown is not None and shown[0] is data and shown[1] == choice:
+            return
+        self._shown_preview[table] = (data, choice)
+        columns = (
+            analisis.output_columns(data, it.excluded, it.clean_specs, it.renames, it.duals)
+            if output else list(zip(data.names, data.columns, data.types))
         )
-        names = [name for name, _values in columns]
-        if self._shown_preview is not None and self._shown_preview[0] is data and self._shown_preview[1] == names:
-            return  # se llama cada vez que algo cambia en la ventana: no hay que perder el orden elegido
-        self._shown_preview = (data, names)
-        self._fill_data_table(self.tbl_preview, columns)
-        self.tbl_preview.show_types(
-            types, [values for _name, values in columns], "Ordena solo las filas que se ven. No cambia la conversión."
+        label.setVisible(data.rows == 0)
+        label.setText(
+            "Ninguna fila cumple el filtro." if output and it.active_filter is not None else "El archivo no tiene filas."
+        )
+        self._fill_data_table(table, [(name, values) for name, values, _kind in columns])
+        table.show_types(
+            [kind for _name, _values, kind in columns], [values for _name, values, _kind in columns],
+            "Ordena solo las filas que se ven. No cambia la conversión.",
         )
 
     def _fill_data_table(self, table: QTableWidget, columns: list[tuple[str, list[Any]]]) -> None:
@@ -4363,7 +4193,7 @@ class MainWindow(QMainWindow):
         table.setColumnCount(len(columns))
         table.setRowCount(len(columns[0][1]) if columns else 0)
         table.setHorizontalHeaderLabels([name for name, _values in columns])
-        null_font = QFont("Segoe UI", 9)
+        null_font = ayudas_qt.font()
         null_font.setItalic(True)
         for c, (name, values) in enumerate(columns):
             numeric = any(isinstance(v, (int, float)) for v in values)
@@ -4374,7 +4204,7 @@ class MainWindow(QMainWindow):
                 if v is None:
                     cell = QTableWidgetItem("nulo")
                     cell.setFont(null_font)
-                    cell.setForeground(QColor("#87918C"))
+                    cell.setForeground(QColor(tema.DISABLED_TEXT))
                 else:
                     text = analisis.format_value(v, thousands=False)
                     cell = QTableWidgetItem(_one_line(text, 200))
@@ -4389,7 +4219,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _refresh_query_tables(self) -> None:
-        if self.tabs.currentWidget() is not self.query_panel or self._is_busy():
+        if self.tabs.currentIndex() != QUERY or self._is_busy():
             return
         if [t.header for t in self.query_panel.tables] != [it.header for it in self.items]:
             try:
@@ -4459,6 +4289,7 @@ class MainWindow(QMainWindow):
             self._detect_task.start_step("query", detail=text)
 
     def _on_query_finished(self, result: Any, error: str, cancelled: bool) -> None:
+        problem = getattr(self._detect_worker, "problem", None)
         self._release_detect_worker()
         kind, self._query_kind = self._query_kind, ""
         task, self._detect_task = self._detect_task, None
@@ -4500,6 +4331,8 @@ class MainWindow(QMainWindow):
             self.query_panel.show_result(result.types, columns, result.more)
             self._fit_data_columns(self.query_panel.results)
         self.query_panel.show_message(text, state, path)
+        if error:
+            self.query_panel.show_problem(problem)
         closing = "Consulta cancelada." if cancelled else "La consulta no se pudo completar." if error else "Consulta terminada."
         self._query_status = {"badge": badge, "text": closing, "state": state if state == "error" else ""}
         self._update_action_buttons()
@@ -4527,20 +4360,62 @@ class MainWindow(QMainWindow):
             "csv_quoting": self.cmb_csv_quoting.currentData() or "needed",
         }
 
-    def _output_folders(self) -> list[Path]:
+    def _planned_outputs(self) -> list[tuple[QvdFileItem, str, Path]]:
+        """Los archivos que escribiría una conversión: QVD de origen, nombre sin extensión y ruta de la salida."""
+        included = [it for it in self.items if it.included]
         raw = self.txt_out_dir.text().strip().strip('"')
-        return [Path(raw) if raw else it.path.parent for it in self.items if it.included]
+        folder = Path(raw) if raw else None
+        fmt, compression = self.cmb_format.currentData() or "parquet", self.cmb_csv_compression.currentData() or "none"
+        stems = cqvd.assign_output_stems([it.path for it in included], folder, [it.is_partial for it in included])
+        return [
+            (it, stem, cqvd.resolve_output_path(it.path, folder or it.path.parent, fmt, compression, output_stem=stem))
+            for it, stem in zip(included, stems)
+        ]
+
+    def _refresh_plan(self) -> None:
+        """Tabla de Convertir con lo que se va a escribir. Se arma solo cuando está a la vista."""
+        if self.tabs.currentIndex() != CONVERT:
+            return
+        rows = []
+        for i, (it, _stem, path) in enumerate(self._planned_outputs()):
+            problem = it.selection_problem()
+            count = it.header.no_of_records if it.active_filter is None else None if it.matched is None else len(it.matched)
+            columns = None if problem else sum(map(len, it.output_names().values()))
+            size = self._estimated[i][0] if self._estimated is not None else None
+            note, state = self._plan_note(i)
+            if problem:
+                note, state = f"Falta corregir: {problem}", "error"
+            elif it.active_filter is not None and count == 0:
+                note, state = "Ninguna fila cumple el filtro: no se crea", "aviso"
+            rows.append(PlanRow(str(it.path), str(path), path.name, count, columns, size, note, state))
+        self.convert_page.show_plan(rows)
+
+    def _plan_note(self, index: int) -> tuple[str, str]:
+        """Qué va a pasar con una salida según lo que hay en el disco y las opciones elegidas."""
+        if self._existing is None:
+            return "Revisando la carpeta…" if self._estimate_pending() else "—", ""
+        exists, receipt = self._existing[index]
+        if not exists:
+            return "Archivo nuevo", ""
+        if self.chk_skip_existing.isChecked():
+            return "Ya existe: se omite", "aviso"
+        if self.chk_only_changed.isChecked() and receipt:
+            return "Ya existe: se actualiza solo si cambió", ""
+        return "Ya existe: se pregunta antes de reemplazar", "aviso"
+
+    def _estimate_pending(self) -> bool:
+        return self._estimate_timer.isActive() or self._estimate_worker is not None
 
     def _schedule_estimate(self) -> None:
         self._estimate_seq += 1
-        self._estimated = None
+        self._estimated = self._existing = None
         if self._estimate_worker is not None:
             self._estimate_worker.cancel_event.set()
-        self._show_estimate()
         if any(it.included for it in self.items):
             self._estimate_timer.start()
         else:
             self._estimate_timer.stop()
+        self._show_estimate()
 
     def _start_estimate(self) -> None:
         if self._estimate_worker is not None:
@@ -4549,26 +4424,26 @@ class MainWindow(QMainWindow):
         if self._is_busy() or self._closing:
             return
         settings = self._output_settings()
-        included = [it for it in self.items if it.included]
         targets = [
-            (it.path, it.ordered_clean_cols, d, it.export_cols, it.matched if it.active_filter is not None else None,
+            (it.path, it.clean_specs, out, stem, it.export_cols, it.matched if it.active_filter is not None else None,
              dict(it.duals))
-            for it, d in zip(included, self._output_folders())
+            for it, stem, out in self._planned_outputs()
         ]
         if not targets:
             return
 
-        def task(ev: threading.Event) -> Optional[list[tuple[int, Optional[tuple[str, int]]]]]:
-            # El espacio libre también se consulta aquí: una carpeta de red caída trabaría la ventana.
+        def task(ev: threading.Event) -> Optional[list[tuple[int, Optional[tuple[str, int]], tuple[bool, bool]]]]:
+            # El disco también se consulta aquí: una carpeta de red caída trabaría la ventana.
             sizes = []
-            for path, clean, folder, export, rows, duals in targets:
+            for path, clean, out, stem, export, rows, duals in targets:
                 size = analisis.estimate_output_size(
                     path, clean_cols=clean, cancel_event=ev, export_cols=export, row_numbers=rows, dual_modes=duals,
                     **settings,
                 )
                 if size is None:
                     return None
-                sizes.append((size, analisis.free_space(folder)))
+                found = os.path.exists(out), constancia.path_for(out.parent, stem).exists()
+                sizes.append((size, analisis.free_space(out.parent), found))
             return sizes
 
         self._estimate_worker = QuickWorker(self._estimate_seq, task)
@@ -4581,7 +4456,9 @@ class MainWindow(QMainWindow):
             worker.wait()
         if seq != self._estimate_seq or self._closing:
             return
-        self._estimated = sizes
+        if sizes is not None:
+            self._estimated = [(size, free) for size, free, _found in sizes]
+            self._existing = [found for _size, _free, found in sizes]
         if error:
             self._log_message("Tamaño estimado", error)
         self._show_estimate(failed=bool(error))
@@ -4612,6 +4489,7 @@ class MainWindow(QMainWindow):
                 text += " · Puede no alcanzar el espacio."
         self.lbl_estimate.setText(text)
         self._set_state(self.lbl_estimate, "estado", state)
+        self._refresh_plan()
 
     def _confirm_space(self) -> bool:
         """Pregunta antes de convertir si la salida estimada no entra en el disco."""
@@ -4692,9 +4570,11 @@ class MainWindow(QMainWindow):
         added = 0
         if not cancelled:
             for it in self.items:
-                new_cols = set(detected_map.get(os.path.normcase(os.path.abspath(it.path)), ())) - it.clean_cols
-                it.clean_cols |= new_cols
-                added += len(new_cols)
+                for name in detected_map.get(os.path.normcase(os.path.abspath(it.path)), ()):
+                    ops = it.clean_specs.get(name, ())
+                    if "html" not in ops:  # lo que ya se había elegido para ese campo se conserva
+                        it.set_clean(name, limpieza.normalize([*ops, "html"]))
+                        added += 1
 
         self._release_detect_worker()
         self._finish_task(self._detect_task, cancelled, bool(errors), "Terminado sin errores")
@@ -4973,6 +4853,7 @@ class MainWindow(QMainWindow):
     def _update_action_buttons(self, detecting: bool = False) -> None:
         running_batch = self._worker is not None and self._worker.isRunning()
         busy = running_batch or detecting
+        focused = self.focusWidget()
         has_included = any(it.included for it in self.items)
 
         self.btn_convert.setEnabled(not busy and has_included)
@@ -4980,6 +4861,7 @@ class MainWindow(QMainWindow):
         self.btn_autodetect.setEnabled(not busy and has_included)
         self.btn_cancel.setEnabled(busy)
         self.query_panel.set_busy(busy)
+        self._sync_file_marks()
         self._update_bottom_bar(busy)
         for w_ctrl in (
             self.btn_add_files,
@@ -4994,13 +4876,14 @@ class MainWindow(QMainWindow):
             self.txt_csv_sep_custom,
             self.cmb_csv_compression,
             self.cmb_csv_quoting,
-            self.btn_update,
+            self.act_update,
             self.update_notice,
             self.btn_use_sep,
             self.btn_scan_ctl,
             self.chk_recursive,
             self.btn_more,
             self.filter_panel,
+            self.clean_panel,
             self.btn_calc_stats,
             *self.view_buttons,
             self.tbl_files,
@@ -5014,6 +4897,7 @@ class MainWindow(QMainWindow):
             self.chk_only_changed,
             self.chk_receipt,
             self.btn_recipes,
+            self.files_page,
         ):
             w_ctrl.setEnabled(not busy)
         self.chk_verify_full.setEnabled(not busy and self.chk_verify.isChecked())
@@ -5023,11 +4907,22 @@ class MainWindow(QMainWindow):
         self.btn_compare.setEnabled(not busy and it is not None)
         self._show_filter_status()
         self._show_quality_status(busy)
+        self.btn_apply_clean.setEnabled(not busy and it is not None and bool(self.clean_panel.suggested()))
+        self.btn_clear_clean.setEnabled(not busy and it is not None and bool(it.clean_cols))
         if busy:
             for btn in (self.btn_count, self.btn_clear_filter, self.btn_add_condition):
                 btn.setEnabled(False)
-        for btn in (self.btn_export_stats, self.btn_charts):
-            btn.setEnabled(not busy and it is not None and bool(self._stats.get(self._scan_key(it.path))))
+        self.btn_export_stats.setEnabled(not busy and it is not None and bool(self._stats_for(it)))
+        if not busy:
+            self._refresh_query_tables()  # se pudo entrar a Consultar mientras corría otro proceso
+        # Al bloquear los controles, Qt pasa el foco a otro: se devuelve al terminar, si la persona no lo movió.
+        if busy and self._focus_moved is None and focused is not None:
+            self._focus_moved = (focused, self.focusWidget())
+        elif not busy and self._focus_moved is not None:
+            before, after = self._focus_moved
+            self._focus_moved = None
+            if focused in (None, after) and before.isVisible() and before.isEnabled():
+                before.setFocus()
 
     def _release_worker(self) -> None:
         """Suelta el hilo de conversión recién cuando `run()` terminó por completo."""
@@ -5053,7 +4948,7 @@ class MainWindow(QMainWindow):
     def _stop_quick_workers(self) -> None:
         """Vista previa y estimación solo leen y terminan enseguida: al salir se cancelan y se las espera."""
         self._estimate_timer.stop()
-        for worker in (self._preview_worker, self._estimate_worker):
+        for worker in (self._preview_worker, self._sample_worker, self._estimate_worker):
             if worker is not None:
                 worker.cancel_event.set()
                 worker.wait()
@@ -5121,7 +5016,6 @@ class MainWindow(QMainWindow):
         for it in included if not inspect_only else ():
             problem = it.selection_problem()
             if problem:
-                self.tabs.setCurrentWidget(self.tab_setup)
                 self.tbl_files.selectRow(self.items.index(it))
                 self._set_fields_view(0 if "«Exportar»" in problem else FILTER_VIEW)
                 QMessageBox.warning(self, "Falta corregir la selección", f"{it.path.name}: {problem}")
@@ -5147,13 +5041,15 @@ class MainWindow(QMainWindow):
         raw_out = self.txt_out_dir.text().strip().strip('"')
         out_dir = Path(raw_out) if raw_out else None
         csv_compression = self.cmb_csv_compression.currentData() or "none"
-        stems = cqvd.assign_output_stems(
-            [it.path for it in included], out_dir, [it.is_partial and not inspect_only for it in included]
+        planned = self._planned_outputs()
+        # Inspeccionar no escribe: el nombre es solo una referencia.
+        stems = [stem for _it, stem, _path in planned] if not inspect_only else cqvd.assign_output_stems(
+            [it.path for it in included], out_dir, [False] * len(included)
         )
         tasks = [
             {
                 "path": it.path,
-                "clean_cols": it.ordered_clean_cols,
+                "clean_cols": it.clean_specs,
                 "output_stem": stem,
                 "export_cols": it.export_cols,
                 "row_filter": it.active_filter,
@@ -5166,12 +5062,7 @@ class MainWindow(QMainWindow):
 
         skip_existing = self.chk_skip_existing.isChecked()
         if not inspect_only and not skip_existing:
-            outputs = [
-                cqvd.resolve_output_path(
-                    it.path, out_dir or it.path.parent, output_format, csv_compression, output_stem=stem
-                )
-                for it, stem in zip(included, stems)
-            ]
+            outputs = [path for _it, _stem, path in planned]
             # Con «solo si cambió», se actualiza sin preguntar lo que generó este programa y tiene su constancia.
             known = self.chk_only_changed.isChecked()
             existing = [
@@ -5290,10 +5181,10 @@ class MainWindow(QMainWindow):
 
     def _refresh_metrics_label(self, overall: float) -> None:
         elapsed = max(0.0, time.perf_counter() - self._batch_start_ts)
-        parts = [f"Transcurrido: {_format_hms(elapsed)}"]
+        parts = [f"Transcurrido: {registro.format_secs(elapsed)}"]
         if 0.02 <= overall < 0.999 and elapsed >= 1.5:
             eta = elapsed * (1.0 - overall) / overall
-            parts.append(f"Restan ~{_format_hms(eta)}")
+            parts.append(f"Restan ~{registro.format_secs(max(1.0, eta))}")
         if self._current_rows_done > 0 and elapsed >= 0.5:
             speed = self._current_rows_done / elapsed
             if speed >= 1000:
@@ -5311,8 +5202,6 @@ class MainWindow(QMainWindow):
         elif status in ("OK", "VERIFY_FAIL"):
             tag += f" · {str(res.get('output_format', 'parquet')).upper()}"
         self.cmb_result_file.addItem(f"{name}  [{tag}]", len(self.results) - 1)
-        self.btn_open_folder.setEnabled(True)
-        self.btn_export_csv.setEnabled(True)
 
     def _on_worker_batch_finished(self, results: list[dict[str, Any]], elapsed: float) -> None:
         self._elapsed_timer.stop()
@@ -5331,7 +5220,7 @@ class MainWindow(QMainWindow):
             "badge": "Cancelado" if cancelled else "Con errores" if has_err else "Con avisos" if warned else "Completado",
             "text": f"{'Proceso cancelado' if cancelled else 'Finalizado'}{': ' + summary if summary else ''}.",
             "note": self._describe_outputs(results),
-            "metrics": f"Tiempo total: {_format_hms(elapsed)}",
+            "metrics": f"Tiempo total: {registro.format_secs(elapsed)}",
             "state": "error" if has_err else "",
         }
         self._release_worker()
@@ -5345,7 +5234,7 @@ class MainWindow(QMainWindow):
         if self.results:
             self._fill_batch_table()
             self._on_result_selected(self.cmb_result_file.currentIndex())
-            self.tabs.setCurrentWidget(self.tab_results)
+            self.tabs.setCurrentIndex(RESULTS)
         self._reset_status()
 
     @staticmethod
@@ -5389,7 +5278,7 @@ class MainWindow(QMainWindow):
                 "—" if out_sz is None else cqvd._format_size(out_sz),
                 change,
                 f"{cqvd.format_number(ver['mismatches'])} ({_level(ver)})" if ver else "—",
-                _format_hms(float(res.get("elapsed_seconds", 0.0))),
+                registro.format_secs(float(res.get("elapsed_seconds", 0.0))),
             ]
             for c, txt in enumerate(vals):
                 cell = QTableWidgetItem(txt)
@@ -5397,11 +5286,11 @@ class MainWindow(QMainWindow):
                 if c >= 2:
                     cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if c == 0:
-                    cell.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                    cell.setFont(ayudas_qt.font(QFont.Bold))
                 elif c == 1 and status in ("ERROR", "PERMISSION_ERROR", "VERIFY_FAIL"):
-                    cell.setForeground(QColor("#A32018"))
+                    cell.setForeground(QColor(tema.CRITICAL))
                 elif c == 1 and label == "Convertido con avisos":
-                    cell.setForeground(QColor("#8A4B00"))
+                    cell.setForeground(QColor(tema.CAUTION))
                 self.tbl_batch.setItem(r, c, cell)
         self.tbl_batch.selectRow(max(0, self.cmb_result_file.currentIndex()))
         self.tbl_batch.blockSignals(False)
@@ -5410,6 +5299,16 @@ class MainWindow(QMainWindow):
         row = self.tbl_batch.currentRow()
         if 0 <= row < self.cmb_result_file.count():
             self.cmb_result_file.setCurrentIndex(row)
+            self._select_item_of_result(row)
+
+    def _select_item_of_result(self, index: int) -> None:
+        """Marca en la lista el archivo del resultado elegido, para que las dos partes digan lo mismo."""
+        if self._is_busy() or not 0 <= index < len(self.results):
+            return
+        path = Path(self.results[index]["qvd_path"])
+        row = next((r for r, it in enumerate(self.items) if it.path == path), None)
+        if row is not None and row != self.tbl_files.currentRow():
+            self.tbl_files.selectRow(row)
 
     def _log_message(self, title: str, text: str, state: str = registro.WARN) -> None:
         self.log.message(title, text, state)
@@ -5430,15 +5329,26 @@ class MainWindow(QMainWindow):
         timer.timeout.connect(lambda: button.setText(original))
         timer.start(1500)
 
+    def _update_log_buttons(self) -> None:
+        for btn in (self.btn_log_copy, self.btn_log_tech, self.btn_log_save):
+            btn.setEnabled(bool(self.log.tasks))
+        self.btn_log_clear.setEnabled(any(t.state != registro.RUNNING for t in self.log.tasks))
+
     def _copy_log(self) -> None:
+        if not self.log.tasks:
+            return
         QApplication.clipboard().setText(self._log_text())
         self._flash_button(self.btn_log_copy, "✓ Copiado")
 
     def _copy_technical_log(self) -> None:
+        if not self.log.tasks:
+            return
         QApplication.clipboard().setText(self._log_full_text())
         self._flash_button(self.btn_log_tech, "✓ Copiado")
 
     def _save_log(self) -> None:
+        if not self.log.tasks:
+            return
         name = f"ConversorQVD_registro_{time.strftime('%Y%m%d-%H%M%S')}.txt"
         out_path, _ = QFileDialog.getSaveFileName(self, "Guardar registro", name, "Texto (*.txt)")
         if not out_path:
@@ -5474,7 +5384,7 @@ class MainWindow(QMainWindow):
                 comp = opts.get("compression", "none")
                 sub, write = f"a Parquet ({comp})", "Escritura del Parquet"
             if clean:
-                steps.append(("clean", "Limpieza de HTML"))
+                steps.append(("clean", "Limpieza de textos"))
             steps.append(("write", write))
             if not opts.get("skip_verify"):
                 steps.append(("verify", "Verificación contra el QVD"))
@@ -5647,7 +5557,7 @@ class MainWindow(QMainWindow):
         if skipped:
             state = state or "aviso"
             parts.append(
-                f"No se limpió el HTML de: {', '.join(skipped)}. "
+                f"No se limpió: {', '.join(skipped)}. "
                 "La columna no es de texto o ya existe su versión _LIMPIO."
             )
         if res.get("dual_text_columns"):
@@ -5656,6 +5566,9 @@ class MainWindow(QMainWindow):
         if res.get("dual_only_text"):
             state = state or "aviso"
             parts.append(cqvd.describe_only_text(res["dual_only_text"]))
+        if res.get("clean_not_converted"):
+            state = state or "aviso"
+            parts.append(cqvd.describe_not_converted(res["clean_not_converted"]))
         if res.get("receipt_error"):
             state = state or "aviso"
             parts.append("La salida se guardó, pero no se pudo escribir la constancia.")
@@ -5670,6 +5583,7 @@ class MainWindow(QMainWindow):
         if self.tbl_batch.rowCount() and self.tbl_batch.currentRow() != combo_idx:
             self.tbl_batch.selectRow(combo_idx)
         self._show_result_message(res)
+        self._update_result_actions()
         rows = int(res.get("no_of_records", 0))
         qvd_sz = int(res.get("qvd_size_bytes", 0))
         out_sz = res.get("output_size_bytes", res.get("parquet_size_bytes"))
@@ -5712,7 +5626,7 @@ class MainWindow(QMainWindow):
             n_diff = int(ver.get("mismatches", 0))
             self.kpi_verify.setText("Correcta" if ok_v else "Con diferencias")
             self.kpi_verify.setStyleSheet(
-                f"color: {'#1F6B45' if ok_v else '#A32018'}; font-size: 13pt; font-weight: 600;"
+                f"color: {tema.POSITIVE_TEXT if ok_v else tema.CRITICAL};"
             )
             self.kpi_verify_sub.setText(
                 _plural("{n} diferencia(s) en ", n_diff) + _plural("{n} fila(s)", int(ver.get("checked_rows", 0)))
@@ -5725,25 +5639,25 @@ class MainWindow(QMainWindow):
             )
         elif res.get("inspect_only"):
             self.kpi_verify.setText("Inspección")
-            self.kpi_verify.setStyleSheet("color: #52605A; font-size: 13pt; font-weight: 600;")
+            self.kpi_verify.setStyleSheet(f"color: {tema.MUTED};")
             self.kpi_verify_sub.setText("Sin escritura de archivo")
         else:
             st = res.get("status", "—")
             self.kpi_verify.setText("Sin verificar" if st == "OK" else STATUS_TEXT.get(st, STATUS_TEXT["ERROR"])[0])
             self.kpi_verify.setStyleSheet(
-                f"color: {'#A32018' if st in ('ERROR', 'PERMISSION_ERROR') else '#52605A'}; font-size: 13pt; font-weight: 600;"
+                f"color: {tema.CRITICAL if st in ('ERROR', 'PERMISSION_ERROR') else tema.MUTED};"
             )
             self.kpi_verify_sub.setText("")
 
-        self.kpi_time.setText(_format_hms(elapsed_f))
-        self.kpi_time_sub.setText(f"Lote total: {_format_hms(self.last_batch_elapsed)}")
+        self.kpi_time.setText(registro.format_secs(elapsed_f))
+        self.kpi_time_sub.setText(f"Lote total: {registro.format_secs(self.last_batch_elapsed)}")
 
         if clean_cols:
             self.kpi_clean.setText(_plural("{n} campo(s)", len(clean_cols)))
             self.kpi_clean_sub.setText(", ".join(f"{c}_LIMPIO" for c in clean_cols))
         else:
             self.kpi_clean.setText("Ninguno")
-            self.kpi_clean_sub.setText("Sin limpieza HTML")
+            self.kpi_clean_sub.setText("Sin limpieza")
 
         profiles = res.get("profiles") or []
         self.tbl_results.setRowCount(len(profiles))
@@ -5790,14 +5704,14 @@ class MainWindow(QMainWindow):
                 if c_idx == 4:
                     cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if c_idx == 0:
-                    cell.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                    cell.setFont(ayudas_qt.font(QFont.Bold))
                     if is_derived:
-                        cell.setForeground(QColor("#175236"))
+                        cell.setForeground(QColor(tema.ACTION_DARK))
                 elif c_idx == 5:
                     if is_optimal:
-                        cell.setForeground(QColor("#1F6B45"))
+                        cell.setForeground(QColor(tema.ACTION))
                     elif is_suggest:
-                        cell.setForeground(QColor("#8A4B00"))
+                        cell.setForeground(QColor(tema.CAUTION))
                 self.tbl_results.setItem(r, c_idx, cell)
         self._filter_results_table()
 
@@ -5825,14 +5739,28 @@ class MainWindow(QMainWindow):
         self.lbl_results_empty.setText(text)
         self.lbl_results_empty.setVisible(bool(text))
 
-    def _open_result_folder(self) -> None:
+    def _current_result(self) -> dict[str, Any]:
         idx = self.cmb_result_file.currentIndex()
-        if not (0 <= idx < len(self.results)):
-            return
-        res = self.results[idx]
+        return self.results[idx] if 0 <= idx < len(self.results) else {}
+
+    @staticmethod
+    def _result_folder(res: dict[str, Any]) -> Optional[Path]:
+        """Carpeta de la salida, o None si el resultado no tiene ninguna: el motor informa la ruta aunque no escriba."""
         out_p = res.get("output_path") or res.get("parquet_path")
-        target = Path(out_p).parent if out_p else Path(res["qvd_path"]).parent
-        if target.exists():
+        if not out_p or res.get("inspect_only") or res.get("status") not in ("OK", "VERIFY_FAIL", "SKIPPED"):
+            return None
+        return Path(out_p).parent
+
+    def _update_result_actions(self) -> None:
+        """Ofrece solo lo que tiene el resultado elegido."""
+        res = self._current_result()
+        self.btn_open_folder.setEnabled(self._result_folder(res) is not None)
+        for widget in (self.btn_export_csv, self.txt_res_filter):
+            widget.setEnabled(bool(res.get("profiles")))
+
+    def _open_result_folder(self) -> None:
+        target = self._result_folder(self._current_result())
+        if target is not None and target.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
     def _export_results_csv(self) -> None:
@@ -5939,9 +5867,9 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
         dlg.close()
 
     # Estadísticas, vista previa y tamaño estimado
-    win._set_fields_view(1)
+    win._set_fields_view(STATS_VIEW)
     win._run_stats()
-    win._set_fields_view(2)
+    win._set_fields_view(PREVIEW_VIEW)
     deadline = time.time() + 60
     while time.time() < deadline and (
         win._detect_worker is not None or win.tbl_preview.columnCount() == 0 or win._estimated is None
@@ -5953,7 +5881,7 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
         return 1
     if dump_dir is not None:
         win.grab().save(str(dump_dir / "tab1_previa.png"))
-        win._set_fields_view(1)
+        win._set_fields_view(STATS_VIEW)
         QApplication.processEvents()
         win.grab().save(str(dump_dir / "tab1_estadisticas.png"))
 
@@ -5974,7 +5902,7 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
     if dump_dir is not None:
         win.grab().save(str(dump_dir / "tab1_filtrar.png"))
     win.filter_panel.clear_conditions()
-    win._set_fields_view(0)
+    win._set_fields_view(FIELDS_VIEW)
 
     with tempfile.TemporaryDirectory() as tmp_out:
         win.txt_out_dir.setText(tmp_out)
@@ -5993,7 +5921,7 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
         if counted is None or counted.text() != str(item.header.no_of_records) or not (Path(tmp_out) / "consulta.parquet").exists():
             print(f"[SMOKE FAIL] La consulta SQL falló: {win.query_panel.lbl_status.text()}", file=sys.stderr)
             return 1
-        win.tabs.setCurrentWidget(win.tab_setup)
+        win.tabs.setCurrentIndex(CONVERT)
 
         # 1) Probar conversión Parquet
         loop1 = QEventLoop()
@@ -6016,7 +5944,7 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
             win.grab().save(str(dump_dir / "tab2_results.png"))
 
         # 2) Cambiar a CSV ZIP con separador ';' y captura Tab 1 en modo CSV
-        win.tabs.setCurrentWidget(win.tab_setup)
+        win.tabs.setCurrentIndex(CONVERT)
         idx_csv = win.cmb_format.findData("csv")
         win.cmb_format.setCurrentIndex(idx_csv)
         idx_zip = win.cmb_csv_compression.findData("zip")
@@ -6065,7 +5993,7 @@ def _run_smoke_test(qvd_path: Path, dump_dir: Optional[Path] = None) -> int:
 
 def _has_warning(res: dict[str, Any]) -> bool:
     """Se convirtió, pero hay algo para revisar."""
-    return any(res.get(k) for k in ("clean_html_skipped", "dual_text_columns", "dual_only_text", "receipt_error"))
+    return any(res.get(k) for k in ("clean_html_skipped", "dual_text_columns", "dual_only_text", "clean_not_converted", "receipt_error"))
 
 
 def _level(ver: dict[str, Any]) -> str:

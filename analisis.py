@@ -15,6 +15,7 @@ import html
 import io
 import mmap
 import os
+import re
 import shutil
 import threading
 import xml.etree.ElementTree as ET
@@ -31,10 +32,12 @@ import pyarrow.parquet as pq
 
 import conversor_qvd as cqvd
 import lector
+import limpieza
 
 _CHUNK_ROWS = 500_000
 _CHUNK_TEXT_BYTES = 32 * 1024 * 1024
 _BIG_TABLE_BYTES = 8 * 1024 * 1024
+_CLEAN_MAX_BYTES = 200 * 1024 * 1024
 _SAMPLE_TARGET_BYTES = 4 * 1024 * 1024
 _SAMPLE_MAX_ROWS = 20_000
 _SAMPLE_SPOTS = 64  # muchas zonas chicas: el largo de los textos varía a lo largo del archivo
@@ -57,6 +60,24 @@ class Bar:
     detail: str         # tramo completo, para leerlo
     count: int
     tail: bool = False  # junta los valores alejados del resto
+
+
+@dataclass(frozen=True)
+class Box:
+    """Diagrama de caja: la mitad central de las filas, hasta dónde llegan los valores usuales y los atípicos."""
+
+    q1: float
+    median: float
+    q3: float
+    low: float               # último valor usual hacia cada lado (a 1,5 veces el ancho de la caja, como máximo)
+    high: float
+    below: int               # filas atípicas, por debajo y por encima
+    above: int
+    points: tuple[float, ...]  # valores atípicos distintos para dibujar; si son muchos, una muestra
+
+    @property
+    def outliers(self) -> int:
+        return self.below + self.above
 
 
 @dataclass
@@ -82,6 +103,10 @@ class FieldStats:
     top_count: int = 0
     top: list[tuple[Any, int]] = field(default_factory=list)  # más frecuentes; vacío si ningún valor se repite
     bars: list[Bar] = field(default_factory=list)  # solo números y fechas
+    length_bars: list[Bar] = field(default_factory=list)  # filas por largo del texto
+    box: Optional[Box] = None  # solo números continuos
+    source: str = ""  # de una columna _LIMPIO, el campo original
+    clean: tuple[str, ...] = ()  # y las limpiezas con que se calculó
 
     @property
     def repeated(self) -> list[tuple[Any, int]]:
@@ -124,6 +149,50 @@ def _weighted_median(values: np.ndarray, counts: np.ndarray) -> float:
     return (float(lo) + float(hi)) / 2.0
 
 
+_BOX_POINTS = 200
+_CONTINUOUS_DISTINCT = 30  # un entero con menos valores distintos es más una categoría que una medida
+_CODE_NAME = re.compile(
+    r"(?:^|[_\W])(?:id|cod(?:igo)?|nro|num(?:ero)?|cuit|cuil|cdi|dni|legajo|cp|tel(?:efono)?|anio|año|mes|dia|periodo|clave)(?:[_\W]|$)",
+    re.IGNORECASE,
+)
+
+
+def is_continuous(name: str, values: np.ndarray, rows: int) -> bool:
+    """Si un número es una medida (importe, cantidad) y no un código, una clave o una categoría."""
+    if values.size < 10:
+        return False
+    if bool((values != np.floor(values)).any()):
+        return True
+    return values.size >= _CONTINUOUS_DISTINCT and values.size < rows and not _CODE_NAME.search(name)
+
+
+def _box(values: np.ndarray, counts: np.ndarray) -> Optional[Box]:
+    """Cuartiles sobre todas las filas, con interpolación lineal. None si la mitad central es un solo valor."""
+    order = np.argsort(values, kind="stable")
+    ordered, acc = values[order].astype(np.float64), np.cumsum(counts[order], dtype=np.int64)
+    total = int(acc[-1])
+
+    def quantile(q: float) -> float:
+        pos = q * (total - 1)
+        lo, hi = (float(ordered[np.searchsorted(acc, int(p), side="right")]) for p in (np.floor(pos), np.ceil(pos)))
+        return lo + (hi - lo) * (pos - np.floor(pos))
+
+    q1, q2, q3 = quantile(0.25), quantile(0.5), quantile(0.75)
+    reach = 1.5 * (q3 - q1)
+    if not reach > 0 or not np.isfinite(reach):
+        return None
+    usual = (ordered >= q1 - reach) & (ordered <= q3 + reach)
+    sizes = np.diff(acc, prepend=0)
+    inside = ordered[usual]
+    far = ordered[~usual]
+    if far.size > _BOX_POINTS:  # repartidos en todo el rango, con los dos extremos
+        far = far[np.unique(np.linspace(0, far.size - 1, _BOX_POINTS).astype(np.int64))]
+    return Box(
+        q1, q2, q3, float(inside[0]), float(inside[-1]), int(sizes[ordered < q1 - reach].sum()),
+        int(sizes[ordered > q3 + reach].sum()), tuple(far.tolist()),
+    )
+
+
 def _is_date_type(t: pa.DataType) -> bool:
     return pa.types.is_date32(t) or pa.types.is_timestamp(t)
 
@@ -147,6 +216,8 @@ def _numeric_stats(st: FieldStats, values: np.ndarray, counts: np.ndarray, date_
     st.zeros = int(counts[values == 0].sum())
     st.negatives = int(counts[values < 0].sum())
     st.bars = _number_bars(values, counts)
+    if is_continuous(st.name, values, st.rows - st.nulls):
+        st.box = _box(values, counts)
 
 
 def _bar_window(values: np.ndarray, counts: np.ndarray) -> tuple[float, float]:
@@ -258,6 +329,7 @@ def read_values(col: cqvd.PreparedColumn, indices: np.ndarray, chars: int = _TOP
 def _length_stats(st: FieldStats, chunks: Iterable[tuple[np.ndarray, np.ndarray]]) -> None:
     total = chars = 0
     st.empties = 0
+    by_length: dict[int, int] = {}
     for lengths, counts in chunks:
         used = counts > 0
         if not used.any():
@@ -269,7 +341,12 @@ def _length_stats(st: FieldStats, chunks: Iterable[tuple[np.ndarray, np.ndarray]
         chars += int(np.dot(lengths, counts))
         total += int(counts.sum())
         st.empties += int(counts[lengths == 0].sum())
+        sizes, where = np.unique(lengths, return_inverse=True)
+        for size, rows in zip(sizes.tolist(), np.bincount(where, weights=counts).astype(np.int64).tolist()):
+            by_length[size] = by_length.get(size, 0) + rows
     st.len_mean = chars / total if total else None
+    if len(by_length) > 1:
+        st.length_bars = _number_bars(np.array(list(by_length)), np.array(list(by_length.values())))
 
 
 def _text_lengths(
@@ -329,8 +406,14 @@ def compute_field_stats(
     qvd_path: Path,
     cancel_event: Optional[threading.Event] = None,
     progress: Optional[Callable[[float, str], None]] = None,
+    clean: Iterable[str] | limpieza.Specs = (),
 ) -> Optional[list[FieldStats]]:
-    """Calcula las estadísticas de todos los campos. Devuelve None si se canceló."""
+    """Calcula las estadísticas de todos los campos. Devuelve None si se canceló.
+
+    Después de cada campo de `clean` van las de su columna `_LIMPIO`, salvo si su texto ocupa más de `_CLEAN_MAX_BYTES`
+    y sigue siendo texto: habría que retener todos los valores limpios en memoria.
+    """
+    specs = limpieza.specs(clean)
 
     def cancelled() -> bool:
         return cancel_event is not None and cancel_event.is_set()
@@ -376,6 +459,13 @@ def compute_field_stats(
                 before = done
                 try:
                     _fill_stats(st, col, cnt, cancelled, lambda n, name=fh.name: tick(n, f"Analizando {name}"))
+                    ops = specs.get(fh.name)
+                    if ops and pa.types.is_string(col.arrow_type) and (
+                        limpieza.result_type(ops) != "string" or fh.length <= _CLEAN_MAX_BYTES
+                    ):
+                        cleaned = _clean_stats(st, col, cnt, ops, cancelled)
+                        if cleaned is not None:
+                            out.append(cleaned)
                 finally:
                     cqvd.release_prepared_columns([col])
                     del col
@@ -383,6 +473,50 @@ def compute_field_stats(
             return None if cancelled() else out
         finally:
             _close_map(mm)
+
+
+def _clean_stats(
+    st: FieldStats, col: cqvd.PreparedColumn, cnt: np.ndarray, ops: tuple[str, ...], cancelled: Callable[[], bool]
+) -> Optional[FieldStats]:
+    """Estadísticas de la columna limpia: valores distintos del original pueden pasar a ser el mismo."""
+    found: dict[Any, int] = {}
+    nulls = st.nulls
+    used = np.flatnonzero(cnt)
+    for start in range(0, used.size, 50_000):
+        if cancelled():
+            return None
+        part = used[start : start + 50_000]
+        values = cqvd.materialize_column_chunk(col, part.astype(np.int64)).to_pylist()
+        for value, times in zip(limpieza.clean_batch(values, ops), cnt[part].tolist()):
+            if value is None:
+                nulls += times
+            else:
+                found[value] = found.get(value, 0) + times
+    out = FieldStats(f"{st.name}{limpieza.SUFFIX}", "vacio", st.rows, nulls, len(found), source=st.name, clean=ops)
+    if not found:
+        return out
+    pairs = list(found.items())
+    counts = np.array([c for _, c in pairs], dtype=np.int64)
+    kind = limpieza.result_type(ops)
+    if kind == "string":
+        out.kind = "texto"
+        _length_stats(out, [(np.array([len(v) for v, _ in pairs]), counts)])
+    elif kind == "date32":
+        out.kind = "fecha"
+        _date_stats(out, pairs)
+    else:
+        out.kind = "numero"
+        _numeric_stats(out, np.array([v for v, _ in pairs]), counts, None)
+    if counts.max() > 1:
+        out.top = [(pairs[i][0], int(counts[i])) for i in top_indices(counts, TOP_VALUES)]
+        out.top_value, out.top_count = out.top[0]
+    return out
+
+
+def _date_stats(st: FieldStats, pairs: list[tuple[Any, int]]) -> None:
+    st.minimum, st.maximum = min(v for v, _ in pairs), max(v for v, _ in pairs)
+    days = np.array([v.toordinal() - datetime.date(1970, 1, 1).toordinal() for v, _ in pairs], dtype=np.int64)
+    st.bars = _date_bars(days, np.array([c for _, c in pairs], dtype=np.int64))
 
 
 def _fill_stats(
@@ -401,9 +535,7 @@ def _fill_stats(
         elif date_type is not None:
             st.kind = "fecha"
             if pairs:
-                st.minimum, st.maximum = min(v for v, _ in pairs), max(v for v, _ in pairs)
-                days = np.array([v.toordinal() - datetime.date(1970, 1, 1).toordinal() for v, _ in pairs], dtype=np.int64)
-                st.bars = _date_bars(days, np.array([c for _, c in pairs], dtype=np.int64))
+                _date_stats(st, pairs)
         elif pairs:
             st.kind = "numero"
             _numeric_stats(st, np.array([v for v, _ in pairs]), np.array([c for _, c in pairs]), None)
@@ -543,6 +675,7 @@ class Preview:
     rows: int
     total_rows: int
     types: list[str] = field(default_factory=list)  # nombres de Arrow
+    numbers: dict[str, tuple[list[Any], str]] = field(default_factory=dict)  # número de los campos con número y texto
 
 
 def _prefix_header(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, needed: int) -> cqvd.QvdFieldHeader:
@@ -563,19 +696,30 @@ def _prefix_header(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, 
     return dataclasses.replace(fh, no_of_symbols=needed, length=pos - start)
 
 
-def _materialize_rows(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, ix: np.ndarray) -> pa.Array:
+def _materialize_rows(
+    mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, ix: np.ndarray, number: bool = False
+) -> pa.Array:
+    """Valores de un campo en las filas de `ix`. `number`: el número, si el campo guarda número y texto."""
     needed = int(ix.max()) + 1 if ix.size else 0
     if needed > fh.no_of_symbols:
         raise cqvd.QvdCorruptError(f"Índice fuera de rango en '{fh.name}': {needed - 1} >= {fh.no_of_symbols}")
     uniform = fh.length in (5 * fh.no_of_symbols, 9 * fh.no_of_symbols)
+    whole = fh
     if fh.length > _BIG_TABLE_BYTES and not uniform and 0 < needed <= 2_000_000:
         # Los símbolos se guardan por orden de aparición: para las primeras filas alcanzan los primeros.
         fh = _prefix_header(mm, hdr, fh, needed)
-    col = cqvd.prepare_symbol_column(mm, hdr, fh)
+    cols = [cqvd.prepare_symbol_column(mm, hdr, fh)]
     try:
-        return cqvd.materialize_column_chunk(col, ix)
+        if number:
+            try:
+                cols.append(lector.dual_number_column(mm, hdr, cols[0]))
+            except ValueError as exc:
+                if fh is whole or not pa.types.is_string(cols[0].arrow_type):
+                    raise cqvd.SelectionError(f"No se puede exportar el número: {exc}") from None
+                return pa.nulls(ix.size, pa.float64())  # hay números más adelante, pero no en estas filas
+        return cqvd.materialize_column_chunk(cols[-1], ix)
     finally:
-        cqvd.release_prepared_columns([col])
+        cqvd.release_prepared_columns(cols)
 
 
 def preview_rows(
@@ -583,10 +727,12 @@ def preview_rows(
     limit: int = PREVIEW_ROWS,
     cancel_event: Optional[threading.Event] = None,
     row_numbers: Optional[np.ndarray] = None,
+    numbers: Iterable[str] = (),
 ) -> Optional[Preview]:
     """Lee las primeras `limit` filas de todos los campos. Devuelve None si se canceló.
 
-    Con `row_numbers` (las filas que cumplen un filtro) lee las primeras de esas.
+    Con `row_numbers` (las filas que cumplen un filtro) lee las primeras de esas. `numbers`: campos con número y
+    texto de los que también se lee el número.
     """
     hdr = cqvd.parse_qvd_header(Path(qvd_path))
     total = hdr.no_of_records if row_numbers is None else len(row_numbers)
@@ -595,6 +741,7 @@ def preview_rows(
     if rows == 0:
         prev.columns = [[] for _ in hdr.fields]
         prev.types = list(lector.guess_types(hdr).values())
+        prev.numbers = {name: ([], "double") for name in numbers}
         return prev
     with Path(qvd_path).open("rb") as fp:
         mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
@@ -606,12 +753,37 @@ def preview_rows(
             for fh in hdr.fields:
                 if cancel_event is not None and cancel_event.is_set():
                     return None
-                values = _materialize_rows(mm, hdr, fh, cqvd.unpack_field_indices(rec, fh))
+                ix = cqvd.unpack_field_indices(rec, fh)
+                values = _materialize_rows(mm, hdr, fh, ix)
                 prev.columns.append(values.to_pylist())
                 prev.types.append(str(values.type))
+                if fh.name in numbers:
+                    values = _materialize_rows(mm, hdr, fh, ix, number=True)
+                    prev.numbers[fh.name] = values.to_pylist(), str(values.type)
             return prev
         finally:
             _close_map(mm)
+
+
+def output_columns(
+    prev: Preview, excluded: Iterable[str], clean: Iterable[str] | limpieza.Specs, renames: dict[str, str], duals: dict[str, str]
+) -> list[tuple[str, list[Any], str]]:
+    """Las columnas que genera la conversión, en su orden: nombre, valores y tipo.
+
+    `prev` tiene que traer en `numbers` los campos de `duals`.
+    """
+    out: list[tuple[str, list[Any], str]] = []
+    clean = limpieza.specs(clean)
+    for name, values, kind in zip(prev.names, prev.columns, prev.types):
+        new = renames.get(name, name)
+        mode = "texto" if name in excluded else duals.get(name, "texto")
+        if name not in excluded and mode != "numero":
+            out.append((new, values, kind))
+        if name in clean:
+            out.append((f"{new}_LIMPIO", limpieza.clean_batch(values, clean[name]), limpieza.result_type(clean[name])))
+        if mode != "texto":
+            out.append((new if mode == "numero" else f"{new}{cqvd.NUMBER_SUFFIX}", *prev.numbers[name]))
+    return out
 
 
 # ============================================================================
@@ -658,6 +830,44 @@ def _sample_big_text(
     return pa.array(out, pa.string())
 
 
+def sample_texts(
+    qvd_path: Path, limit: int = 400, cancel_event: Optional[threading.Event] = None
+) -> Optional[dict[str, tuple[list[str], bool]]]:
+    """Por cada campo de texto, hasta `limit` valores distintos y si tienen HTML. None si se canceló."""
+    hdr = cqvd.parse_qvd_header(Path(qvd_path))
+    types = lector.guess_types(hdr)
+    out: dict[str, tuple[list[str], bool]] = {}
+    with Path(qvd_path).open("rb") as fp:
+        if hdr.file_size == 0:
+            return out
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            for fh in hdr.fields:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                if types[fh.name] != "string" or fh.no_of_symbols <= 0:
+                    continue
+                if fh.length > _BIG_TABLE_BYTES:
+                    count = min(limit, fh.no_of_symbols)
+                    arr = _sample_big_text(mm, hdr, fh, np.arange(count, dtype=np.int64), _SAMPLE_SPOTS)
+                    if arr is not None:
+                        texts = list(dict.fromkeys(arr.to_pylist()))
+                        out[fh.name] = texts, cqvd.texts_have_html(texts)
+                        continue
+                    fh = _prefix_header(mm, hdr, fh, count)
+                col = cqvd.prepare_symbol_column(mm, hdr, fh)
+                try:
+                    if pa.types.is_string(col.arrow_type):
+                        texts = cqvd._sample_symbol_strings(col, limit)
+                        out[fh.name] = texts, cqvd.texts_have_html(texts)
+                finally:
+                    cqvd.release_prepared_columns([col])
+                    del col
+            return out
+        finally:
+            _close_map(mm)
+
+
 def _sample_table(
     mm: mmap.mmap,
     hdr: cqvd.QvdHeader,
@@ -668,9 +878,9 @@ def _sample_table(
     dual_modes: Optional[dict[str, str]] = None,
 ) -> Optional[pa.Table]:
     n = hdr.no_of_records if row_numbers is None else len(row_numbers)
-    clean = set(clean_cols)
+    clean = limpieza.specs(clean_cols)
     export = {fh.name for fh in hdr.fields} if export_cols is None else set(export_cols)
-    fields = [fh for fh in hdr.fields if fh.name in export | clean]
+    fields = [fh for fh in hdr.fields if fh.name in export or fh.name in clean]
     row_bytes = sum(8 if fh.no_of_symbols == 0 else min(fh.length / fh.no_of_symbols, 1e6) for fh in fields)
     rows = min(n, _SAMPLE_MAX_ROWS, max(200, int(_SAMPLE_TARGET_BYTES / max(row_bytes, 1.0))))
     spots = _SAMPLE_SPOTS if n > rows else 1
@@ -706,7 +916,7 @@ def _sample_table(
             arrays.append(number)
         if fh.name in clean:
             names.append(f"{fh.name}_LIMPIO")
-            arrays.append(pa.array(cqvd._clean_html_batch(arr.to_pylist()), pa.string()))
+            arrays.append(pa.array(limpieza.clean_batch(arr.to_pylist(), clean[fh.name]), cqvd.clean_arrow_type(clean[fh.name])))
     return pa.table(arrays, names=names)
 
 

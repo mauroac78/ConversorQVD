@@ -1,19 +1,74 @@
-"""Ventana para cambiar cómo sale un campo: su nombre y, si guarda número y texto, cuál se exporta."""
+"""Cómo sale un campo: su nombre, editable en la tabla, y la ventana que además elige entre número y texto."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QStyledItemDelegate,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
 
 import conversor_qvd as cqvd
+from ayudas_qt import ignore_wheel, set_hint_color
 
 DUAL_LABELS = {
     "texto": "El texto, como se ve en QlikView",
     "numero": "El número",
     "ambos": f"Los dos: el texto y otra columna terminada en {cqvd.NUMBER_SUFFIX}",
 }
+
+
+class NameDelegate(QStyledItemDelegate):
+    """Edita el nombre de salida de un campo en su celda.
+
+    `check(fila, nombre)` devuelve qué está mal ('' si se puede). Mientras haya un error, Entrar no cierra la edición;
+    si se sale de la celda de otra forma, queda el nombre anterior. `save(fila, nombre)` guarda el nombre.
+    """
+
+    def __init__(self, parent: QWidget, check: Callable[[int, str], str], save: Callable[[int, str], None]) -> None:
+        super().__init__(parent)
+        self._check, self._save = check, save
+
+    def createEditor(self, parent, _option, index) -> QLineEdit:
+        editor = QLineEdit(parent)
+        editor.setAccessibleName("Nombre en la salida")
+        editor.setPlaceholderText("Nombre original")
+        set_hint_color(editor)
+        editor.textChanged.connect(lambda text, row=index.row(): self._validate(editor, row, text))
+        return editor
+
+    def _validate(self, editor: QLineEdit, row: int, text: str) -> None:
+        problem = self._check(row, text)
+        editor.setProperty("invalido", bool(problem))
+        editor.setAccessibleDescription(problem)
+        editor.style().unpolish(editor)
+        editor.style().polish(editor)
+        QToolTip.showText(editor.mapToGlobal(QPoint(0, editor.height())) if problem else QPoint(), problem, editor)
+
+    def eventFilter(self, editor, event) -> bool:
+        if event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab, Qt.Key_Backtab):
+            problem = editor.accessibleDescription()
+            if problem:
+                QToolTip.showText(editor.mapToGlobal(QPoint(0, editor.height())), problem, editor)
+                return True
+        return super().eventFilter(editor, event)
+
+    def setEditorData(self, editor, index) -> None:
+        editor.setText(index.data())
+
+    def setModelData(self, editor, _model, index) -> None:
+        if not self._check(index.row(), editor.text()):
+            self._save(index.row(), editor.text())
 
 
 class FieldDialog(QDialog):
@@ -31,6 +86,7 @@ class FieldDialog(QDialog):
         lbl_name = QLabel("Nombre en la salida:")
         self.txt_name = QLineEdit(new_name)
         self.txt_name.setPlaceholderText(field)
+        set_hint_color(self.txt_name)
         self.txt_name.setAccessibleName("Nombre en la salida")
         lbl_name.setBuddy(self.txt_name)
         lay.addWidget(lbl_name)
@@ -41,6 +97,7 @@ class FieldDialog(QDialog):
             lbl_dual = QLabel("Este campo guarda, en cada valor, un número y un texto. Exportar:")
             lbl_dual.setWordWrap(True)
             self.cmb_dual = QComboBox()
+            ignore_wheel(self.cmb_dual)
             self.cmb_dual.setAccessibleName("Qué exportar: número, texto o ambos")
             lbl_dual.setBuddy(self.cmb_dual)
             for mode in cqvd.DUAL_MODES:

@@ -1,5 +1,38 @@
 # Cambios de ConversorQVD
 
+## 1.2.0 (30/12/2026)
+
+- **Seis secciones:** **Archivos**, **Explorar**, **Preparar salida**, **Consultar**, **Convertir** y **Resultados** reemplazan a las tres pestañas. Se pasa de una a otra en cualquier orden, también con `Ctrl+Tab`.
+- **Lista de archivos a la izquierda** en todas las secciones, menos en **Consultar**. Cada archivo dice si tiene filtro, campos sin exportar, cambiados o con limpieza. Se puede ocultar con el triángulo o `Ctrl+B`, y la aplicación recuerda su ancho.
+- **Archivos:** totales del lote y una tabla con lo que va a salir de cada archivo.
+- **Limpieza:** vista nueva en **Preparar salida**. Quita espacios, caracteres invisibles, HTML o tildes, cambia mayúsculas, deja vacío lo que significa «sin dato» y convierte textos en números (`$ 1.234,56`, `USD 1,234.56`) o fechas. Sugiere qué hacer según una muestra y muestra ejemplos de antes y después. El resultado va en `<CAMPO>_LIMPIO`; lo que no se puede convertir queda vacío y se avisa. **Autodetectar HTML** pasa a esta vista. En la línea de comandos, `--clean`.
+- **Estadísticas de lo limpio:** al calcular, se suman las columnas `_LIMPIO`. Un importe que era texto ya tiene mínimo, promedio y gráfico.
+- **Gráficos al lado de las estadísticas**, con diagrama de caja para los números continuos y el largo de los textos. **Ampliar gráficos** muestra los de todos los campos.
+- **Varios campos a la vez:** se eligen con `Ctrl` o `Mayús` y se tildan o destildan juntos.
+- **Corrector de consultas:** señala dónde está el error y, cuando sabe cómo se arregla, ofrece **Corregir**. Ejemplos nuevos para convertir tipos y para funciones de ventana.
+- **Vista de salida:** las primeras 100 filas tal como van a quedar, con los campos, nombres, filtros y limpieza elegidos. **Vista previa** pasa a mostrar siempre el original.
+- **Nombre en la salida:** se cambia en la tabla de campos con doble clic o `F2`. **Cambiar campo…** sigue disponible para los campos con número y texto.
+- **Qué se va a escribir:** en **Convertir**, una tabla con cada archivo de salida, sus filas, columnas y tamaño estimado, y si ya existe.
+- **Resultados:** al elegir un archivo en la lista se ve su resultado, y al revés. **Exportar tabla CSV** se llama **Guardar campos…** y **Abrir carpeta destino**, **Abrir carpeta**.
+- **Información técnica:** pasa del menú **Más** a **Explorar**.
+- **Rueda del mouse:** desplaza la página y ya no cambia listas desplegables ni pestañas.
+- **Buscar actualizaciones** pasa al menú **Ayuda**.
+- **Pantallas chicas y teclado:** menos espacio ocupado con poca altura, y el foco siempre visible.
+- **Recetas:** guardan las limpiezas. Las anteriores siguen sirviendo; una receta con limpiezas nuevas necesita esta versión.
+- **Motor:** módulos `limpieza.py` y `corrector.py`. Sin limpiezas nuevas, los archivos generados son iguales.
+
+## 1.1.1 (se publica con la 1.2.0)
+
+- **Actualizar en redes con filtro web:** la descarga se cortaba si la red tardaba más de 30 segundos en entregar el archivo, como cuando lo revisa antes. Ahora espera hasta 5 minutos, avisa que está esperando y, si se corta, reintenta hasta tres veces.
+- **Cancelar la descarga** responde enseguida, aunque la red no conteste.
+- **Pantallas chicas:** la ventana entra en una notebook de 1366 × 768 con Windows al 125 % o 150 %. Los botones de abajo quedan siempre a la vista y el resto se desplaza.
+- **Consultar:** si se entraba a la pestaña mientras corría otro proceso, la lista de tablas quedaba vacía al terminar.
+- **Resultados:** **Abrir carpeta destino**, **Exportar tabla CSV** y el buscador se habilitan solo si el archivo elegido tiene salida o tabla de campos. Tras cancelar, ya no se abre la carpeta del QVD original.
+- **Tiempos cortos:** se muestran como `0,3 s` y no como `00:00:00`.
+- **Registro:** los botones se deshabilitan cuando no hay nada para copiar, guardar o limpiar.
+- **Buscar actualizaciones:** es el nuevo nombre del botón **Actualizar**. Hace lo mismo.
+- **Accesibilidad:** los textos de ayuda de los campos tienen más contraste, y las vistas de campos cambian bien al usarlas con un lector de pantalla.
+
 ## 1.1.0 (29/12/2026)
 
 - **Gráficos de cada campo:** en **Estadísticas**, el botón **Gráficos…** o un doble clic muestran la distribución de números y fechas, y los 20 valores más frecuentes. Las fechas se agrupan por día, mes o año, según cuánto abarcan. Los valores muy alejados se juntan en una barra aparte para que no aplasten el resto.

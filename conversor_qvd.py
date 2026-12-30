@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 import argparse
 import csv
@@ -65,6 +65,7 @@ import pyarrow.parquet as pq
 
 import constancia
 import escritores
+import limpieza
 from escritores import (  # noqa: F401 - también se usan desde afuera como conversor_qvd.X
     UTF8_BOM, VALID_CSV_QUOTING, ParallelZipStream, normalize_csv_delimiter, open_writer,
 )
@@ -244,11 +245,6 @@ def clean_html_text(text: Optional[str]) -> Optional[str]:
     return s.strip(" \t")
 
 
-def _clean_html_batch(values: list[Optional[str]]) -> list[Optional[str]]:
-    """Limpia una lista de textos. Corre en los procesos auxiliares: tiene que estar al nivel del módulo."""
-    return [clean_html_text(v) for v in values]
-
-
 class HtmlCleanPool:
     """Limpia lotes de textos HTML repartiéndolos en varios procesos.
 
@@ -262,26 +258,31 @@ class HtmlCleanPool:
         self.fallback_reason: Optional[str] = None
         self._pool: Optional[ProcessPoolExecutor] = None
 
-    def clean(self, values: list[Optional[str]]) -> list[Optional[str]]:
-        if self.processes < 2 or self.fallback_reason is not None or len(values) < PARALLEL_CLEAN_MIN_TEXTS:
-            return _clean_html_batch(values)
+    def clean(self, values: list[Optional[str]], ops: tuple[str, ...] = limpieza.HTML) -> list[Any]:
+        # Las otras limpiezas son tan rápidas que repartirlas no conviene.
+        if "html" not in ops or self.processes < 2 or self.fallback_reason is not None or len(values) < PARALLEL_CLEAN_MIN_TEXTS:
+            return limpieza.clean_batch(values, ops)
         step = -(-len(values) // (self.processes * 2))
         parts = [values[i : i + step] for i in range(0, len(values), step)]
         try:
             if self._pool is None:
                 self._pool = ProcessPoolExecutor(self.processes)
-            out = [v for part in self._pool.map(_clean_html_batch, parts) for v in part]
+            out = [v for part in self._pool.map(limpieza.clean_batch, parts, [ops] * len(parts)) for v in part]
             self.used = True
             return out
         except Exception as exc:  # noqa: BLE001 - p. ej. BrokenProcessPool o permisos para crear procesos
             self.fallback_reason = f"{type(exc).__name__}: {exc}".strip(": ")
             self.close()
-            return _clean_html_batch(values)
+            return limpieza.clean_batch(values, ops)
 
     def close(self) -> None:
         pool, self._pool = self._pool, None
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
+
+
+def clean_arrow_type(ops: Iterable[str]) -> pa.DataType:
+    return {"double": pa.float64(), "date32": pa.date32()}.get(limpieza.result_type(ops), pa.string())
 
 
 def clean_html_arrow_array(arr: pa.Array) -> pa.Array:
@@ -295,19 +296,23 @@ def clean_html_chunk_from_indices(
     cache: Optional[dict[int, str]] = None,
     max_cache_size: int = 100_000,
     cleaner: Optional[HtmlCleanPool] = None,
+    ops: tuple[str, ...] = limpieza.HTML,
+    failed: Optional[set[int]] = None,
 ) -> pa.Array:
-    """Limpia un lote HTML deduplicando índices de símbolo repetidos y reutilizando caché.
+    """Limpia un lote deduplicando índices de símbolo repetidos y reutilizando caché.
 
-    Con `cleaner`, los textos nuevos del lote se limpian en varios procesos; el resultado es el mismo.
+    Con `cleaner`, los textos nuevos del lote se limpian en varios procesos; el resultado es el mismo. En `failed` se
+    anotan los símbolos que no se pudieron convertir al tipo pedido.
     """
+    out_type = clean_arrow_type(ops)
     n_rows = int(idx.shape[0])
     if n_rows == 0:
-        return pa.array([], type=pa.string())
+        return pa.array([], type=out_type)
 
     neg_mask = idx < 0
     has_nulls = bool(np.any(neg_mask))
     if has_nulls and bool(np.all(neg_mask)):
-        return pa.nulls(n_rows, type=pa.string())
+        return pa.nulls(n_rows, type=out_type)
 
     valid_positions = np.flatnonzero(~neg_mask) if has_nulls else None
     valid_syms = idx[valid_positions] if valid_positions is not None else idx
@@ -315,7 +320,7 @@ def clean_html_chunk_from_indices(
     # En QVD muchas filas comparten el mismo índice de símbolo; limpiamos cada símbolo único 1 vez.
     uniq_sym, first_rel, inv = np.unique(valid_syms, return_index=True, return_inverse=True)
     n_uniq = int(uniq_sym.shape[0])
-    uniq_cleaned: list[Optional[str]] = [None] * n_uniq
+    uniq_cleaned: list[Any] = [None] * n_uniq
 
     if cache is not None:
         uncached_k: list[int] = []
@@ -338,18 +343,20 @@ def clean_html_chunk_from_indices(
 
     if uncached_k:
         raw_vals = pc.take(arr, pa.array(uncached_pos, type=pa.int64())).to_pylist()
-        cleaned_vals = cleaner.clean(raw_vals) if cleaner is not None else _clean_html_batch(raw_vals)
-        for k, cleaned in zip(uncached_k, cleaned_vals):
+        cleaned_vals = cleaner.clean(raw_vals, ops) if cleaner is not None else limpieza.clean_batch(raw_vals, ops)
+        for k, raw, cleaned in zip(uncached_k, raw_vals, cleaned_vals):
             uniq_cleaned[k] = cleaned
+            if failed is not None and limpieza.not_converted(raw, cleaned, ops):
+                failed.add(int(uniq_sym[k]))
             if (
                 cache is not None
                 and cleaned is not None
                 and len(cache) < max_cache_size
-                and len(cleaned) <= 8192
+                and (not isinstance(cleaned, str) or len(cleaned) <= 8192)
             ):
                 cache[int(uniq_sym[k])] = cleaned
 
-    uniq_pa = pa.array(uniq_cleaned, type=pa.string())
+    uniq_pa = pa.array(uniq_cleaned, type=out_type)
     if has_nulls:
         full_inv = np.zeros(n_rows, dtype=np.int64)
         full_inv[valid_positions] = inv
@@ -483,22 +490,19 @@ def find_numeric_fields(header: QvdHeader) -> set[str]:
     return numeric
 
 
+def texts_have_html(samples: list[str]) -> bool:
+    n = len(samples)
+    if n == 0:
+        return False
+    tag_hits = sum(1 for s in samples if "<" in s and _RE_HTML_DETECT_TAG.search(s))
+    ent_hits = sum(1 for s in samples if "&" in s and _RE_HTML_DETECT_ENT.search(s))
+    # En tablas pequeñas/sintéticas alcanza 1 tag; en grandes exigimos >=2% tags o >=5% entidades.
+    return tag_hits >= (1 if n <= 20 else max(2, int(n * 0.02))) or ent_hits >= max(2, int(n * 0.05))
+
+
 def detect_html_columns(cols: list[PreparedColumn], sample_limit: int = 500) -> list[str]:
     """Detecta columnas string con presencia real de etiquetas o entidades HTML."""
-    detected: list[str] = []
-    for col in cols:
-        samples = _sample_symbol_strings(col, max_samples=sample_limit)
-        n = len(samples)
-        if n == 0:
-            continue
-        tag_hits = sum(1 for s in samples if "<" in s and _RE_HTML_DETECT_TAG.search(s))
-        ent_hits = sum(1 for s in samples if "&" in s and _RE_HTML_DETECT_ENT.search(s))
-        # En tablas pequeñas/sintéticas alcanza 1 tag; en grandes exigimos >=2% tags o >=5% entidades.
-        tag_threshold = 1 if n <= 20 else max(2, int(n * 0.02))
-        ent_threshold = max(2, int(n * 0.05))
-        if tag_hits >= tag_threshold or ent_hits >= ent_threshold:
-            detected.append(col.header.name)
-    return detected
+    return [c.header.name for c in cols if texts_have_html(_sample_symbol_strings(c, max_samples=sample_limit))]
 
 
 def resolve_clean_html_columns(
@@ -535,7 +539,7 @@ def resolve_clean_html_columns(
         if not pa.types.is_string(col.arrow_type):
             print(
                 f"[AVISO] {file_label}: columna '{name}' es {col.arrow_type} (no string); "
-                "omitida para limpieza HTML."
+                "no se limpia."
             )
             continue
         clean_name = f"{name}_LIMPIO"
@@ -850,7 +854,7 @@ def compare_all_rows(
 
 
 def _output_names(
-    cols: list[PreparedColumn], clean_set: set[str] | frozenset[str], hidden: frozenset[str] = frozenset()
+    cols: list[PreparedColumn], clean_set: Iterable[str], hidden: frozenset[str] = frozenset()
 ) -> list[str]:
     """Columnas de la salida, en orden. `hidden`: originales que solo se leen para generar su versión _LIMPIO."""
     names: list[str] = []
@@ -949,7 +953,7 @@ def verify_parquet_vs_qvd(
     cols: list[PreparedColumn],
     parquet_path: Path,
     max_samples: int = 1000,
-    clean_html_cols: Optional[list[str]] = None,
+    clean_html_cols: Optional[list[str] | limpieza.Specs] = None,
     hidden: frozenset[str] = frozenset(),
     rows: Optional[np.ndarray] = None,
 ) -> dict[str, Any]:
@@ -964,7 +968,7 @@ def verify_parquet_vs_qvd(
         raise AssertionError(
             f"Cantidad de filas distinta en {parquet_path.name}: Parquet={meta.num_rows}, QVD={n_records}"
         )
-    clean_set = set(clean_html_cols or ())
+    clean_set = limpieza.specs(clean_html_cols)
     pq_names = pf.schema_arrow.names
     expected_names = _output_names(cols, clean_set, hidden)
     if pq_names != expected_names:
@@ -1023,7 +1027,7 @@ def verify_parquet_vs_qvd(
                         )
                 if col.header.name in clean_set:
                     clean_name = f"{col.header.name}_LIMPIO"
-                    exp_clean = clean_html_text(qvd_val)
+                    exp_clean = limpieza.limpiar(qvd_val, clean_set[col.header.name])
                     pq_clean = pq_row[clean_name]
                     if not _values_equal(exp_clean, pq_clean):
                         mismatches += 1
@@ -1079,7 +1083,7 @@ def verify_csv_vs_qvd(
     csv_compression: str,
     inner_csv_name: str,
     max_samples: int = 1000,
-    clean_html_cols: Optional[list[str]] = None,
+    clean_html_cols: Optional[list[str] | limpieza.Specs] = None,
     hidden: frozenset[str] = frozenset(),
     rows: Optional[np.ndarray] = None,
 ) -> dict[str, Any]:
@@ -1087,7 +1091,7 @@ def verify_csv_vs_qvd(
     csv.field_size_limit(min(sys.maxsize, 128 * 1024 * 1024))
     delim = normalize_csv_delimiter(csv_sep)
     comp = csv_compression.lower()
-    clean_set = set(clean_html_cols or ())
+    clean_set = limpieza.specs(clean_html_cols)
 
     expected_names = _output_names(cols, clean_set, hidden)
 
@@ -1179,7 +1183,7 @@ def verify_csv_vs_qvd(
                                 )
                         pos_c += 1
                     if col.header.name in clean_set:
-                        exp_clean = clean_html_text(qvd_val)
+                        exp_clean = limpieza.limpiar(qvd_val, clean_set[col.header.name])
                         if not _csv_value_matches(exp_clean, csv_row[pos_c]):
                             mismatches += 1
                             if len(details) < 10:
@@ -1441,7 +1445,7 @@ def _classify_varchar_column(
 def profile_parquet_types(
     cols: list[PreparedColumn],
     parquet_path: Path,
-    clean_html_cols: Optional[list[str]] = None,
+    clean_html_cols: Optional[list[str] | limpieza.Specs] = None,
     cancel_event: Optional[threading.Event] = None,
     on_column: Optional[Callable[[int, int, str], None]] = None,
     hidden: frozenset[str] = frozenset(),
@@ -1455,7 +1459,7 @@ def profile_parquet_types(
     - `timestamp`: detecta si todas las horas son 00:00:00 (DATE).
     - `date`: reporta rango mínimo y máximo.
     """
-    clean_set = set(clean_html_cols or ())
+    clean_set = limpieza.specs(clean_html_cols)
     pq_sql = _sql_str(parquet_path)
     con = duckdb.connect()
     try:
@@ -1475,30 +1479,37 @@ def profile_parquet_types(
                 if src_name not in clean_set:
                     return
                 clean_name = f"{src_name}_LIMPIO"
+                kind = limpieza.result_type(clean_set[src_name])
+                about = f"columna generada: {limpieza.describe(clean_set[src_name])}"
                 if total_rows == 0:
                     profiles.append(
                         ColumnProfile(
                             name=clean_name,
                             xml_format="(derivada)",
-                            symbol_summary=f"HTML limpio de {src_name}",
-                            parquet_type="string",
+                            symbol_summary=f"Limpieza de {src_name}",
+                            parquet_type=kind,
                             total_rows=0,
                             null_count=0,
                             recommendation="Sin filas",
-                            notes="columna generada sin HTML",
+                            notes=about,
                         )
                     )
                     return
-                c_nulls, c_rec, c_note = _classify_varchar_column(
-                    con, pq_sql, clean_name, total_rows, group_values=_can_group(src_name)
-                )
-                c_notes = "columna generada sin HTML" + (f"; {c_note}" if c_note else "")
+                if kind == "string":
+                    c_nulls, c_rec, c_note = _classify_varchar_column(
+                        con, pq_sql, clean_name, total_rows, group_values=_can_group(src_name)
+                    )
+                else:
+                    column = '"' + clean_name.replace('"', '""') + '"'
+                    c_nulls = total_rows - con.execute(f"SELECT count({column}) FROM read_parquet({pq_sql})").fetchone()[0]
+                    c_rec, c_note = {"double": "DOUBLE", "date32": "DATE"}[kind], ""
+                c_notes = about + (f"; {c_note}" if c_note else "")
                 profiles.append(
                     ColumnProfile(
                         name=clean_name,
                         xml_format="(derivada)",
-                        symbol_summary=f"HTML limpio de {src_name}",
-                        parquet_type="string",
+                        symbol_summary=f"Limpieza de {src_name}",
+                        parquet_type=kind,
                         total_rows=total_rows,
                         null_count=c_nulls,
                         recommendation=c_rec,
@@ -1799,13 +1810,13 @@ def build_profiles_from_symbols_and_nulls(
     header: QvdHeader,
     cols: list[PreparedColumn],
     null_counts: dict[str, int],
-    clean_html_cols: Optional[list[str]] = None,
+    clean_html_cols: Optional[list[str] | limpieza.Specs] = None,
     hidden: frozenset[str] = frozenset(),
     total_rows: Optional[int] = None,
 ) -> list[ColumnProfile]:
     """Construye la tabla de perfiles para salidas CSV usando símbolos + nulos exactos del lote."""
     base_profiles = inspect_only_qvd(header, cols)
-    clean_set = set(clean_html_cols or ())
+    clean_set = limpieza.specs(clean_html_cols)
     out_profiles: list[ColumnProfile] = []
     for p in base_profiles:
         p.null_count = int(null_counts.get(p.name, 0))
@@ -1816,17 +1827,17 @@ def build_profiles_from_symbols_and_nulls(
         if p.name not in hidden:
             out_profiles.append(p)
         if p.name in clean_set:
-            clean_name = f"{p.name}_LIMPIO"
+            clean_name, kind = f"{p.name}_LIMPIO", limpieza.result_type(clean_set[p.name])
             out_profiles.append(
                 ColumnProfile(
                     name=clean_name,
                     xml_format="(derivada)",
-                    symbol_summary=f"HTML limpio de {p.name}",
-                    parquet_type="string",
+                    symbol_summary=f"Limpieza de {p.name}",
+                    parquet_type=kind,
                     total_rows=header.no_of_records if total_rows is None else total_rows,
                     null_count=int(null_counts.get(clean_name, 0)),
-                    recommendation="string (CSV UTF-8)",
-                    notes="columna generada sin HTML",
+                    recommendation="string (CSV UTF-8)" if kind == "string" else kind,
+                    notes=f"columna generada: {limpieza.describe(clean_set[p.name])}",
                 )
             )
     return out_profiles
@@ -1932,11 +1943,12 @@ def assign_output_stems(
 
 
 def _output_columns(
-    clean_set: set[str],
+    clean_set: limpieza.Specs,
     hidden: frozenset[str],
-    caches: dict[str, dict[int, str]],
+    caches: dict[str, dict[int, Any]],
     cleaner: Optional[HtmlCleanPool],
     timings: Optional[dict[str, float]] = None,
+    failed: Optional[dict[str, set[int]]] = None,
 ) -> Callable[[PreparedColumn, pa.Array, np.ndarray], list[pa.Array]]:
     """Qué columnas de salida genera cada campo leído: el original, su versión `_LIMPIO` o ambas."""
 
@@ -1945,7 +1957,10 @@ def _output_columns(
         out = [] if name in hidden else [arr]
         if name in clean_set:
             t_clean = time.perf_counter()
-            out.append(clean_html_chunk_from_indices(arr, idx, cache=caches.get(name), cleaner=cleaner))
+            out.append(clean_html_chunk_from_indices(
+                arr, idx, cache=caches.get(name), cleaner=cleaner, ops=clean_set[name],
+                failed=failed.setdefault(name, set()) if failed is not None else None,
+            ))
             if timings is not None:
                 timings["clean"] = timings.get("clean", 0.0) + time.perf_counter() - t_clean
         return out
@@ -1969,7 +1984,7 @@ def output_field_names(
             raise SelectionError(f"El nombre nuevo de «{name}» no es válido.")
         cleaned, mode = name.lower() in clean, dual_modes.get(name, "texto")
         if cleaned and mode == "numero" and name in chosen:
-            raise SelectionError(f"De «{name}» se exporta solo el número: no se puede limpiar su HTML.")
+            raise SelectionError(f"De «{name}» se exporta solo el número: no se puede limpiar su texto.")
         out[name] = [new] if name in chosen else []
         if name in chosen and mode == "ambos":
             out[name].append(f"{new}{NUMBER_SUFFIX}")
@@ -1990,6 +2005,12 @@ def describe_only_text(counts: dict[str, int]) -> str:
     """Aviso para los campos de los que se pidió el número y tienen valores que son solo texto."""
     detail = ", ".join(f"{name} ({format_number(n)})" for name, n in counts.items())
     return f"Hay valores que son solo texto, sin número, y quedan vacíos en: {detail}. Entre paréntesis, cuántos distintos."
+
+
+def describe_not_converted(counts: dict[str, int]) -> str:
+    """Aviso para las limpiezas a número o a fecha con valores que no se pudieron convertir."""
+    detail = ", ".join(f"{name}{limpieza.SUFFIX} ({format_number(n)})" for name, n in counts.items())
+    return f"Hay valores que no se pudieron convertir y quedan vacíos en: {detail}. Entre paréntesis, cuántos distintos."
 
 
 def _apply_field_changes(
@@ -2043,7 +2064,7 @@ def process_qvd_file(
     verify_samples: int,
     save_report: bool,
     clean_html_auto: bool = False,
-    clean_html_cols: Optional[list[str]] = None,
+    clean_html_cols: Optional[list[str] | limpieza.Specs] = None,
     progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     output_format: str = "parquet",
@@ -2070,6 +2091,10 @@ def process_qvd_file(
 
     La verificación compara una muestra de filas (`verify_samples`) decodificándolas de forma independiente. Con
     `verify_full`, además relee la salida y compara todas las filas y todos los campos.
+
+    `clean_html_cols` son los campos de texto a limpiar: una lista de nombres quita el HTML, y un mapa indica las
+    operaciones de cada uno (ver `limpieza.py`). Lo que no se puede convertir queda vacío y se informa en
+    `clean_not_converted`.
 
     `renames` cambia nombres de campos ({original: nuevo}); el resto de los argumentos usa siempre los originales.
     `dual_modes` indica, para los campos que guardan número y texto, si exportar "texto", "numero" o "ambos".
@@ -2132,6 +2157,8 @@ def process_qvd_file(
     renames, dual_modes = dict(renames or {}), {k: v for k, v in (dual_modes or {}).items() if v != "texto"}
     if not set(dual_modes.values()) <= set(DUAL_MODES):
         raise ValueError(f"Los valores posibles de dual_modes son: {', '.join(DUAL_MODES)}.")
+    clean_ops = {name.lower(): ops for name, ops in limpieza.specs(clean_html_cols).items()}
+    clean_html_cols = list(limpieza.specs(clean_html_cols))
     source_stat = qvd_path.stat()
     receipt_path = constancia.path_for(out_base, final_stem)
     # Lo que define la salida: si algo de esto cambia, hay que volver a convertir.
@@ -2139,17 +2166,21 @@ def process_qvd_file(
         "formato": fmt,
         "opciones": [compression] if fmt == "parquet" else [normalize_csv_delimiter(csv_sep), csv_compression, csv_quoting],
         "exportar": sorted(export_cols) if export_cols is not None else None,
-        "limpiar_html": sorted(c.lower() for c in clean_html_cols or []),
+        "limpiar_html": sorted(c for c, ops in clean_ops.items() if ops == limpieza.HTML),
         "detectar_html": clean_html_auto,
         "filtro": asdict(row_filter) if row_filter is not None else None,
         "renombrar": renames,
         "numero_o_texto": dual_modes,
     }
+    other_ops = {c: ops for c, ops in clean_ops.items() if ops != limpieza.HTML}
+    if other_ops:  # sin esto el pedido es igual al de las versiones anteriores, y sus constancias siguen sirviendo
+        request["limpieza"] = dict(sorted(other_ops.items()))
     wanted_level = VERIFY_NONE if skip_verify else VERIFY_ALL if verify_full else VERIFY_SAMPLE
 
     cols: list[PreparedColumn] = []
     active_clean_cols: list[str] = []
-    clean_caches: dict[str, dict[int, str]] = {}
+    clean_caches: dict[str, dict[int, Any]] = {}
+    not_converted: dict[str, set[int]] = {}
     cleaner: Optional[HtmlCleanPool] = None
     plan = plan_parallelism(workers)
     null_counts: dict[str, int] = {}
@@ -2277,6 +2308,7 @@ def process_qvd_file(
                     explicit_cols=clean_html_cols or [],
                     file_label=qvd_path.name,
                 )
+                active_ops = [clean_ops.get(c.lower(), limpieza.HTML) for c in active_clean_cols]
                 resolved_lower = {c.lower() for c in active_clean_cols}
                 report["clean_html_skipped"] = [
                     c for c in clean_html_cols or [] if c.lower() not in resolved_lower
@@ -2299,9 +2331,10 @@ def process_qvd_file(
                             report.setdefault("dual_only_text", {})[c.header.name] = int(c.null_symbols.sum())
                     if report.get("dual_only_text"):
                         print(f"[AVISO] {describe_only_text(report['dual_only_text'])}")
-                clean_set = set(active_clean_cols)
+                clean_set = dict(zip(active_clean_cols, active_ops))
                 clean_caches = {name: {} for name in active_clean_cols}
                 report["clean_html_columns"] = active_clean_cols
+                report["clean_operations"] = {name: list(ops) for name, ops in clean_set.items()}
                 prep_secs = time.perf_counter() - t_prep
 
                 report["dual_text_columns"] = [c.header.name for c in cols if c.loses_number and c.header.name not in hidden]
@@ -2312,7 +2345,7 @@ def process_qvd_file(
                     print(f"Inspección de símbolos completada en {format_number(prep_secs, 2)}s (sin escribir salida).")
                     if active_clean_cols:
                         print(
-                            "Limpieza HTML (se generarían): "
+                            "Limpieza (se generarían): "
                             + ", ".join(f"{c}_LIMPIO" for c in active_clean_cols)
                         )
                     elif clean_html_auto:
@@ -2329,13 +2362,13 @@ def process_qvd_file(
                     if c.header.name not in hidden:
                         schema_fields.append(pa.field(c.header.name, c.arrow_type, nullable=True))
                     if c.header.name in clean_set:
-                        schema_fields.append(pa.field(f"{c.header.name}_LIMPIO", pa.string(), nullable=True))
+                        schema_fields.append(pa.field(f"{c.header.name}_LIMPIO", clean_arrow_type(clean_set[c.header.name]), nullable=True))
                 if not schema_fields:
                     raise SelectionError("No hay ningún campo para exportar.")
                 schema = pa.schema(schema_fields)
                 chunk_rows = choose_chunk_rows(cols, target_chunk_mb, clean_html_set=clean_set)
                 clean_msg = (
-                    f" | +HTML limpio: {', '.join(f'{c}_LIMPIO' for c in active_clean_cols)}"
+                    f" | +limpieza: {', '.join(f'{c}_LIMPIO' for c in active_clean_cols)}"
                     if active_clean_cols
                     else ""
                 )
@@ -2351,9 +2384,10 @@ def process_qvd_file(
                     f"({fmt_desc}, lote={format_number(chunk_rows)} filas{clean_msg})..."
                 )
                 uses_zip = fmt == "csv" and csv_compression.lower() == "zip"
-                if active_clean_cols and plan.clean_processes:
+                with_html = any("html" in ops for ops in clean_set.values())
+                if with_html and plan.clean_processes:
                     cleaner = HtmlCleanPool(plan.clean_processes)
-                if uses_zip or active_clean_cols:
+                if uses_zip or with_html:
                     print(f"Recursos: {plan.describe()}.")
                 report["parallel"] = {
                     "cpus": plan.cpus,
@@ -2385,7 +2419,7 @@ def process_qvd_file(
                 try:
                     total_chunks = max(1, (out_rows + chunk_rows - 1) // chunk_rows)
                     done = 0
-                    derive = _output_columns(clean_set, hidden, clean_caches, cleaner, timings)
+                    derive = _output_columns(clean_set, hidden, clean_caches, cleaner, timings, not_converted)
                     with closing(reader.batches(rows, chunk_rows, schema, derive)) as batches:
                         _check_cancel()
                         for batch in batches:
@@ -2434,6 +2468,9 @@ def process_qvd_file(
                 report["write_seconds"] = round(write_secs, 3)
                 if active_clean_cols:
                     report["clean_seconds"] = round(timings.get("clean", 0.0), 3)
+                report["clean_not_converted"] = {name: len(found) for name, found in not_converted.items() if found}
+                if report["clean_not_converted"]:
+                    print(f"[AVISO] {describe_not_converted(report['clean_not_converted'])}")
 
                 if not skip_verify:
                     _check_cancel()
@@ -2446,7 +2483,7 @@ def process_qvd_file(
                             cols,
                             tmp_output_path,
                             max_samples=verify_samples,
-                            clean_html_cols=active_clean_cols,
+                            clean_html_cols=clean_set,
                             hidden=hidden,
                             rows=rows,
                         )
@@ -2460,12 +2497,12 @@ def process_qvd_file(
                             csv_compression=csv_compression,
                             inner_csv_name=inner_csv_name,
                             max_samples=verify_samples,
-                            clean_html_cols=active_clean_cols,
+                            clean_html_cols=clean_set,
                             hidden=hidden,
                             rows=rows,
                         )
                     if verify_full:
-                        if active_clean_cols and plan.clean_processes:
+                        if with_html and plan.clean_processes:
                             cleaner = HtmlCleanPool(plan.clean_processes)
 
                         def _on_rows(n: int) -> None:
@@ -2506,7 +2543,7 @@ def process_qvd_file(
                     _emit("profiling", 0.94, "Generando resumen de campos y nulos...")
                     t_prof = time.perf_counter()
                     profiles = build_profiles_from_symbols_and_nulls(
-                        header, cols, null_counts, clean_html_cols=active_clean_cols, hidden=hidden, total_rows=out_rows
+                        header, cols, null_counts, clean_html_cols=clean_set, hidden=hidden, total_rows=out_rows
                     )
                     prof_secs = time.perf_counter() - t_prof
                     print(f"\nResumen de campos y nulos ({format_number(prof_secs, 2)}s):")
@@ -2524,7 +2561,7 @@ def process_qvd_file(
             profiles = profile_parquet_types(
                 cols,
                 tmp_output_path,
-                clean_html_cols=active_clean_cols,
+                clean_html_cols=clean_set,
                 cancel_event=cancel_event,
                 hidden=hidden,
                 on_column=lambda i, n, name: _emit(
@@ -2746,7 +2783,7 @@ class _Tee(io.TextIOBase):
 
 # Opciones que ya vienen en la receta: indicarlas además sería ambiguo.
 _RECIPE_OWNED = (
-    "format", "compression", "csv_sep", "csv_compression", "csv_quoting", "clean_html", "columns", "exclude_columns",
+    "format", "compression", "csv_sep", "csv_compression", "csv_quoting", "clean_html", "clean", "columns", "exclude_columns",
     "filter", "filter_combine", "rename", "dual", "inspect_only", "skip_verify", "skip_profile",
 )
 
@@ -2849,6 +2886,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Agrega columna(s) <COL>_LIMPIO sin etiquetas/entidades HTML (preservando párrafos). "
             "Usar 'auto', nombres (ej: DETALLE) o por archivo (ej: NOTAS:DETALLE)."
+        ),
+    )
+    parser.add_argument(
+        "--clean", action="append", default=None, metavar="CAMPO=LIMPIEZA+LIMPIEZA",
+        help=(
+            "Agrega <CAMPO>_LIMPIO con el texto limpio o convertido a número o fecha. Limpiezas: "
+            + ", ".join(limpieza.BY_KEY) + ". Se puede repetir."
         ),
     )
     parser.add_argument(
@@ -3186,6 +3230,14 @@ def _run_cli(args: argparse.Namespace) -> int:
             else:
                 export_cols, row_filter = _selection_from_args(args, qvd_path)
                 selection = {"export_cols": export_cols, "row_filter": row_filter, "clean_html_cols": file_explicit}
+                if args.clean:
+                    names = [fh.name for fh in parse_qvd_header(qvd_path).fields]
+                    wanted = _pairs_from_args(args.clean, "--clean", names)
+                    try:
+                        extra = {name: limpieza.normalize(ops.replace(" ", "").split("+")) for name, ops in wanted.items()}
+                    except ValueError as exc:
+                        raise SelectionError(str(exc)) from None
+                    selection["clean_html_cols"] = {**limpieza.specs(file_explicit), **extra}
                 if args.rename or args.dual:
                     names = [fh.name for fh in parse_qvd_header(qvd_path).fields]
                     selection["renames"] = _pairs_from_args(args.rename or [], "--rename", names)
@@ -3237,7 +3289,7 @@ def _run_cli(args: argparse.Namespace) -> int:
         status = r["status"]
         dur_txt = _format_duration(float(r.get("elapsed_seconds", 0.0)))
         clean_cols = r.get("clean_html_columns") or []
-        clean_tag = f" | html_limpio={[f'{c}_LIMPIO' for c in clean_cols]}" if clean_cols else ""
+        clean_tag = f" | limpieza={[f'{c}_LIMPIO' for c in clean_cols]}" if clean_cols else ""
         if status == "OK" and not r.get("inspect_only"):
             ver = r.get("verification")
             ver_txt = (

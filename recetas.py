@@ -16,6 +16,7 @@ from typing import Any, Iterable, Optional
 import calidad
 import conversor_qvd as cqvd
 import filtros
+import limpieza
 
 SUFFIX = ".receta.json"
 VERSION = 1
@@ -34,11 +35,12 @@ class FileRecipe:
     path: str = ""  # de dónde se leyó al guardar: un QVD o, con comodines, una carpeta
     fields: list[str] = field(default_factory=list)  # campos que tenía al guardar
     export: Optional[list[str]] = None  # None: todos
-    clean: list[str] = field(default_factory=list)
+    clean: list[str] = field(default_factory=list)  # campos que se limpian
     row_filter: Optional[filtros.RowFilter] = None
     renames: dict[str, str] = field(default_factory=dict)
     duals: dict[str, str] = field(default_factory=dict)
     rules: list[calidad.Rule] = field(default_factory=list)  # no cambian la conversión: se comprueban aparte
+    clean_ops: dict[str, tuple[str, ...]] = field(default_factory=dict)  # los de `clean` que no son solo quitar HTML
 
     @property
     def is_partial(self) -> bool:
@@ -67,7 +69,7 @@ class FileRecipe:
         """Argumentos para `process_qvd_file`."""
         return {
             "export_cols": self.export,
-            "clean_html_cols": list(self.clean),
+            "clean_html_cols": {c: self.clean_ops.get(c, limpieza.HTML) for c in self.clean},
             "row_filter": self.row_filter,
             "renames": dict(self.renames),
             "dual_modes": dict(self.duals),
@@ -130,8 +132,11 @@ def to_dict(recipe: Recipe) -> dict[str, Any]:
     for f in recipe.files:
         item: dict[str, Any] = {"archivo": f.name, "ruta": f.path, "campos": f.fields}
         item["exportar"] = "todos" if f.export is None else f.export
-        if f.clean:
-            item["limpiar_html"] = f.clean
+        only_html = [c for c in f.clean if c not in f.clean_ops]
+        if only_html:
+            item["limpiar_html"] = only_html
+        if len(only_html) < len(f.clean):
+            item["limpieza"] = {c: list(f.clean_ops[c]) for c in f.clean if c in f.clean_ops}
         if f.row_filter is not None:
             item["filtro"] = {
                 "condiciones": [
@@ -199,7 +204,7 @@ def _file_from_dict(data: Any) -> FileRecipe:
     if not isinstance(data, dict) or not isinstance(data.get("archivo"), str) or not data["archivo"].strip():
         raise RecipeError("Falta el nombre de un archivo.")
     _reject_unknown(
-        data, ("archivo", "ruta", "campos", "exportar", "limpiar_html", "filtro", "renombrar", "numero_o_texto",
+        data, ("archivo", "ruta", "campos", "exportar", "limpiar_html", "limpieza", "filtro", "renombrar", "numero_o_texto",
          "calidad"),
         data["archivo"],
     )
@@ -234,10 +239,21 @@ def _file_from_dict(data: Any) -> FileRecipe:
         raise
     except ValueError as exc:
         raise RecipeError(str(exc)) from None
+    clean = _names(data, "limpiar_html")
+    clean_ops: dict[str, tuple[str, ...]] = {}
+    for name, ops in _typed(data, "limpieza", dict, {}).items():
+        if not isinstance(ops, list) or not ops or not all(isinstance(op, str) for op in ops):
+            raise RecipeError(f"«limpieza» tiene que indicar una lista de limpiezas para {name}.")
+        if name in clean:
+            raise RecipeError(f"{name} está a la vez en «limpiar_html» y en «limpieza».")
+        try:
+            clean_ops[name] = limpieza.normalize(ops)
+        except ValueError as exc:
+            raise RecipeError(str(exc)) from None
     return FileRecipe(
-        data["archivo"].strip(), _typed(data, "ruta", str, ""), _names(data, "campos"), export, _names(data, "limpiar_html"),
+        data["archivo"].strip(), _typed(data, "ruta", str, ""), _names(data, "campos"), export, [*clean, *clean_ops],
         row_filter, _text_map(data, "renombrar"), {k: v for k, v in duals.items() if v != "texto"},
-        rules,
+        rules, {name: ops for name, ops in clean_ops.items() if ops != limpieza.HTML},
     )
 
 

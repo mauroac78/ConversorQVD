@@ -9,13 +9,16 @@ queda en `RESULT_FILE`, que la aplicación lee al volver a abrirse.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -33,6 +36,11 @@ WORK_DIR = Path(tempfile.gettempdir()) / "ConversorQVD_actualizacion"
 RESULT_FILE = Path(tempfile.gettempdir()) / "ConversorQVD_actualizacion.json"
 LOG_FILE = Path(tempfile.gettempdir()) / "ConversorQVD_actualizacion.log"
 USER_AGENT = "ConversorQVD-actualizador"
+WAIT_NOTICE_SECONDS = 5.0  # sin recibir datos, para avisar que se está esperando
+RETRY_SECONDS = 2.0
+WAITING_TEXT = (
+    "Esperando a que la red entregue el archivo…\nAlgunas redes lo revisan antes: puede tardar unos minutos."
+)
 
 
 class UpdateError(Exception):
@@ -125,44 +133,129 @@ def latest_version(timeout: float = 8.0) -> str:
     return match[1] if match else ""
 
 
+class _Cut(Exception):
+    """La descarga se cortó. `retry` dice si vale la pena volver a intentar."""
+
+    def __init__(self, message: str, retry: bool = True) -> None:
+        super().__init__(message)
+        self.retry = retry
+
+
+def _read_url(url: str, timeout: float, out: "queue.Queue", stop: threading.Event) -> None:
+    """Lee `url` en un hilo propio y deja en `out` ('size', n), ('data', bloque), ('end', None) o ('error', _Cut)."""
+
+    def put(kind: str, value: object) -> bool:
+        while not stop.is_set():
+            try:
+                out.put((kind, value), timeout=0.25)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            put("size", int(response.headers.get("Content-Length") or 0))
+            while True:
+                block = response.read1(1 << 18)  # entrega lo que haya, sin esperar a completar el bloque
+                if not block:
+                    break
+                if not put("data", block):
+                    return
+        put("end", None)
+    except urllib.error.HTTPError as exc:
+        put("error", _Cut(f"GitHub respondió {exc.code}", retry=exc.code >= 500))
+    except (OSError, http.client.HTTPException) as exc:
+        put("error", _Cut(str(exc) or type(exc).__name__))
+    except Exception as exc:  # si el hilo terminara callado, la descarga quedaría esperando
+        put("error", _Cut(f"{type(exc).__name__}: {exc}", retry=False))
+
+
+def _download_once(
+    info: ReleaseInfo, partial: Path, progress: Callable[[int, int], None], waiting: Callable[[], None],
+    cancelled: Callable[[], bool], timeout: float,
+) -> Optional[str]:
+    """Un intento. Devuelve el SHA-256 de lo que bajó, o None si se canceló; lanza `_Cut` si se corta."""
+    blocks: queue.Queue = queue.Queue(maxsize=16)
+    stop = threading.Event()
+    threading.Thread(target=_read_url, args=(info.asset_url, timeout, blocks, stop), daemon=True).start()
+    digest, done, total = hashlib.sha256(), 0, info.size
+    last, told = time.monotonic(), False
+    try:
+        with partial.open("wb") as out:
+            while True:
+                if cancelled():
+                    return None  # el hilo que lee puede seguir esperando a la red: se abandona
+                try:
+                    kind, value = blocks.get(timeout=0.2)
+                except queue.Empty:
+                    if not told and time.monotonic() - last >= WAIT_NOTICE_SECONDS:
+                        told = True
+                        waiting()
+                    continue
+                last, told = time.monotonic(), False
+                if kind == "size":
+                    total = value or total
+                elif kind == "data":
+                    out.write(value)
+                    digest.update(value)
+                    done += len(value)
+                    progress(done, total)
+                elif kind == "error":
+                    raise value
+                else:
+                    if total and done < total:
+                        raise _Cut(f"llegaron {done} de {total} bytes")
+                    return digest.hexdigest()
+    finally:
+        stop.set()
+
+
 def download_asset(
     info: ReleaseInfo,
     dest: Path,
     progress: Optional[Callable[[int, int], None]] = None,
     cancel_event: Optional[threading.Event] = None,
-    timeout: float = 30.0,
+    timeout: float = 300.0,
+    status: Optional[Callable[[str], None]] = None,
+    attempts: int = 3,
 ) -> bool:
-    """Baja el ZIP a `dest` y comprueba el SHA-256. False si se canceló; UpdateError si no coincide."""
+    """Baja el ZIP a `dest` y comprueba el SHA-256. False si se canceló; UpdateError si no coincide.
+
+    El filtro web de algunas redes retiene el archivo para revisarlo y pasa más de un minuto sin entregar nada: por
+    eso `timeout`, que es el máximo sin recibir datos, es largo. `status` recibe el aviso de que está esperando o de
+    que se reintenta. Al cancelar vuelve enseguida, aunque la red no conteste.
+    """
+    cancel_event = cancel_event or threading.Event()
+    tell = status or (lambda _text: None)
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_suffix(dest.suffix + ".part")
-    digest = hashlib.sha256()
-    done = 0
-    request = urllib.request.Request(info.asset_url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response, partial.open("wb") as out:
-            total = int(response.headers.get("Content-Length") or info.size or 0)
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                block = response.read(1 << 20)
-                if not block:
-                    break
-                out.write(block)
-                digest.update(block)
-                done += len(block)
-                if progress is not None:
-                    progress(done, total)
+        for attempt in range(1, attempts + 1):
+            try:
+                digest = _download_once(
+                    info, partial, progress or (lambda _done, _total: None), lambda: tell(WAITING_TEXT),
+                    cancel_event.is_set, timeout,
+                )
+                break
+            except _Cut as exc:
+                if attempt == attempts or not exc.retry:
+                    raise UpdateError(
+                        f"Se cortó la descarga. Probá de nuevo más tarde o bajala con el navegador. ({exc})"
+                    ) from exc
+                tell(f"Se cortó la descarga. Intento {attempt + 1} de {attempts}…")
+                cancel_event.wait(RETRY_SECONDS)
+        if digest is None:
+            return False
+        if digest != info.sha256:
+            raise UpdateError("El archivo descargado no coincide con el publicado (SHA-256 distinto). No se instaló nada.")
+        partial.replace(dest)
+        return True
     except OSError as exc:
+        raise UpdateError(f"No se pudo guardar la descarga: {exc.strerror or exc}.") from exc
+    finally:
         partial.unlink(missing_ok=True)
-        raise UpdateError(f"Se cortó la descarga. Probá de nuevo más tarde. ({exc})") from exc
-    if cancel_event is not None and cancel_event.is_set():
-        partial.unlink(missing_ok=True)
-        return False
-    if digest.hexdigest() != info.sha256:
-        partial.unlink(missing_ok=True)
-        raise UpdateError("El archivo descargado no coincide con el publicado (SHA-256 distinto). No se instaló nada.")
-    partial.replace(dest)
-    return True
 
 
 def check_writable(app_dir: Path) -> None:

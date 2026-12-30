@@ -279,6 +279,8 @@ def suggest_rules(stats: Iterable[analisis.FieldStats]) -> list[Rule]:
     """
     out: list[Rule] = []
     for s in stats:
+        if s.source:  # una columna _LIMPIO no está en el archivo
+            continue
         if not s.rows or s.kind == "vacio":
             continue
         blanks = s.nulls + (s.empties or 0)

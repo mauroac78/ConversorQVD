@@ -11,7 +11,6 @@ la consulta sin acceso a otros archivos y, si le falta memoria, usa una carpeta 
 from __future__ import annotations
 
 import ctypes
-import difflib
 import gc
 import json
 import re
@@ -34,6 +33,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import conversor_qvd as cqvd
+import corrector
 import escritores
 import lector
 
@@ -47,7 +47,11 @@ Progress = Callable[[str], None]
 
 
 class QueryError(ValueError):
-    """La consulta no se puede resolver; el mensaje explica por qué."""
+    """La consulta no se puede resolver; el mensaje explica por qué. `problem`: dónde está el error y cómo corregirlo."""
+
+    def __init__(self, message: str, problem: Optional[corrector.Problem] = None) -> None:
+        super().__init__(message)
+        self.problem = problem
 
 
 # ----------------------------------------------------------------------------
@@ -218,10 +222,7 @@ class _Usage:
 
 def _statement(con: duckdb.DuckDBPyConnection, sql: str) -> str:
     """Comprueba que sea una sola consulta de lectura."""
-    try:
-        found = con.extract_statements(sql)
-    except duckdb.Error as exc:
-        raise QueryError(explain_error(exc)) from exc
+    found = con.extract_statements(sql)
     if not found:
         raise QueryError("Escribí una consulta. Con «Ejemplos» podés empezar por una ya armada.")
     if len(found) > 1:
@@ -440,7 +441,7 @@ def _running(
             raise cqvd.ConversionCancelledError("Consulta cancelada.")
 
     sources: list[_Source] = []
-    run = None
+    run, written = None, sql
     try:
         with _sandbox(temp_parent) as con:
             try:
@@ -483,43 +484,19 @@ def _running(
     except (duckdb.Error, pa.ArrowException, MemoryError) as exc:
         if cancel.is_set():
             raise cqvd.ConversionCancelledError("Consulta cancelada.") from None
-        raise QueryError(explain_error(exc, tables)) from exc
+        raise _query_error(tables, written, exc) from exc
     finally:
         gc.collect()
         for source in sources:
             source.close()
 
 
-def explain_error(exc: BaseException, tables: Optional[list[Table]] = None) -> str:
-    """Mensaje de DuckDB en español, con el original al final cuando agrega información."""
+def explain_error(exc: BaseException) -> str:
+    """Errores que dependen de los datos o del equipo; los del texto de la consulta los explica `corrector`."""
     text = str(exc).strip()
     first = re.sub(r"^[\w ]*Error: ", "", text.split("\n\n")[0].split("\nLINE")[0]).strip()
-    names = ", ".join(t.name for t in tables or ())
-    missing = re.search(r'Referenced (?:column|table) "([^"]+)"', first)
     if "Permission Error" in text or isinstance(exc, duckdb.PermissionException):
         return "La consulta solo puede usar los archivos de la lista: no tiene acceso a otros archivos ni a internet."
-    found = re.search(r"Table with name (.+?) does not exist", first)
-    if found:
-        return f"No hay ninguna tabla «{found[1]}»." + (f" Las tablas son: {names}." if names else "")
-    if missing and "column" in missing[0]:
-        # DuckDB solo sugiere entre los campos ya leídos: acá se busca en todos.
-        known = {c.name.casefold(): c.name for t in tables or () for c in t.columns}
-        near = difflib.get_close_matches(missing[1].casefold(), known, n=3, cutoff=0.6)
-        hint = f" ¿Quisiste escribir {' o '.join(known[n] for n in near)}?" if near else ""
-        return f"No existe el campo «{missing[1]}» en las tablas de la consulta.{hint}"
-    if missing:
-        return f"La consulta usa «{missing[1]}», pero esa tabla no está en el FROM."
-    found = re.search(r'syntax error at or near "(.*?)"', first)
-    if found:
-        return f"La consulta tiene un error de escritura cerca de «{found[1]}»."
-    if "syntax error at end of input" in first:
-        return "La consulta está incompleta."
-    found = re.search(r'Ambiguous reference to column name "([^"]+)"', first)
-    if found:
-        return f"«{found[1]}» está en más de una tabla: escribí también la tabla, por ejemplo TABLA.{found[1]}."
-    found = re.search(r'column "([^"]+)" must appear in the GROUP BY', first)
-    if found:
-        return f"Falta agrupar por «{found[1]}»: agregá GROUP BY ALL al final."
     if isinstance(exc, (duckdb.OutOfMemoryException, MemoryError)):
         return "No alcanzó la memoria o el espacio temporal. Probá con menos campos o filtrando antes con WHERE."
     found = re.search(r"Could not convert string '(.*?)' to (\w+)", first)
@@ -527,6 +504,17 @@ def explain_error(exc: BaseException, tables: Optional[list[Table]] = None) -> s
         return (f"El texto «{found[1][:80]}» no se puede convertir a {found[2]}. Con TRY_CAST(campo AS {found[2]}) "
                 "esos valores quedan vacíos.")
     return f"DuckDB no pudo resolver la consulta: {first[:600]}"
+
+
+def _query_error(tables: list[Table], sql: str, exc: BaseException) -> QueryError:
+    problem = None
+    if isinstance(exc, duckdb.Error) and not isinstance(exc, (duckdb.PermissionException, duckdb.OutOfMemoryException)):
+        checker = corrector.Checker(tables, ident)
+        try:
+            problem = checker.explain(sql, str(exc))
+        finally:
+            checker.close()
+    return QueryError(problem.message, problem) if problem else QueryError(explain_error(exc))
 
 
 # ----------------------------------------------------------------------------
@@ -708,7 +696,7 @@ def export_database(
                     gc.collect()
                     source.close()
         except (duckdb.Error, pa.ArrowException, MemoryError) as exc:
-            raise QueryError(explain_error(exc, tables)) from exc
+            raise QueryError(explain_error(exc)) from exc
         finally:
             out.close()
     return Exported(path, rows, columns, path.stat().st_size, time.perf_counter() - start)
@@ -813,6 +801,75 @@ def sql_duplicates(table: Table, column: str) -> str:
     c = ident(column)
     return (f"-- Valores de {column} que aparecen en más de una fila\nSELECT {c}, count(*) AS FILAS\n"
             f"FROM {ident(table.name)}\nWHERE {c} IS NOT NULL\nGROUP BY ALL\nHAVING count(*) > 1\nORDER BY FILAS DESC")
+
+
+def sql_types(table: Table, column: str) -> str:
+    c = ident(column)
+    return (f"-- CAST cambia el tipo y se detiene si un valor no se puede convertir. TRY_CAST lo deja vacío.\n"
+            f"SELECT {c},\n    CAST({c} AS VARCHAR) AS TEXTO,\n    TRY_CAST(CAST({c} AS VARCHAR) AS DOUBLE) AS NUMERO,\n"
+            f"    TRY_CAST(CAST({c} AS VARCHAR) AS BIGINT) AS ENTERO\nFROM {ident(table.name)}\nLIMIT 100")
+
+
+def sql_text_to_number(table: Table, column: str) -> str:
+    c = ident(column)
+    return (f"-- Para textos como «$ 1.234,56»: saca lo que no es número, saca los puntos y cambia la coma por un punto\n"
+            f"SELECT {c},\n    TRY_CAST(replace(replace(regexp_replace(CAST({c} AS VARCHAR), '[^0-9,.-]', '', 'g'), '.', ''), "
+            f"',', '.') AS DOUBLE) AS NUMERO\nFROM {ident(table.name)}\nWHERE {c} IS NOT NULL\nLIMIT 100")
+
+
+def sql_text_to_date(table: Table, column: str) -> str:
+    c = ident(column)
+    return (f"-- Para textos como «31/12/2024». Otros formatos: '%Y-%m-%d' o '%Y%m%d'. Lo que no coincide queda vacío\n"
+            f"SELECT {c},\n    CAST(try_strptime(CAST({c} AS VARCHAR), '%d/%m/%Y') AS DATE) AS FECHA_CONVERTIDA\n"
+            f"FROM {ident(table.name)}\nWHERE {c} IS NOT NULL\nLIMIT 100")
+
+
+def _pick_column(table: Table, column: str, types: tuple[str, ...]) -> str:
+    """Otro campo de la tabla, del primero de `types` que haya; si no hay ninguno, el mismo."""
+    others = [c for c in table.columns if c.name != column]
+    return ident(next((c.name for t in types for c in others if c.type == t), others[0].name if others else column))
+
+
+def _when(table: Table, column: str) -> str:
+    return _pick_column(table, column, ("timestamp", "date32", "int64", "double"))
+
+
+def _amount(table: Table, column: str) -> str:
+    """Qué sumar: un campo numérico o, si no hay, la cantidad de filas."""
+    kinds = {c.type for c in table.columns if c.name != column}
+    return f"sum({_pick_column(table, column, ('double', 'int64'))})" if kinds & {"double", "int64"} else "count(*)"
+
+
+def sql_number_rows(table: Table, column: str) -> str:
+    c = ident(column)
+    return (f"-- Numera las filas de cada {column}. PARTITION BY arma los grupos y ORDER BY decide el orden\n"
+            f"SELECT *,\n    row_number() OVER (PARTITION BY {c} ORDER BY {_when(table, column)}) AS NRO_EN_GRUPO\n"
+            f"FROM {ident(table.name)}\nLIMIT 100")
+
+
+def sql_last_of_group(table: Table, column: str) -> str:
+    c = ident(column)
+    return (f"-- Una fila por cada {column}: la última según el ORDER BY. QUALIFY filtra por una función de ventana\n"
+            f"SELECT *\nFROM {ident(table.name)}\n"
+            f"QUALIFY row_number() OVER (PARTITION BY {c} ORDER BY {_when(table, column)} DESC) = 1\nLIMIT 100")
+
+
+def sql_share(table: Table, column: str) -> str:
+    c, total = ident(column), _amount(table, column)
+    return (f"-- Total de cada {column}, su puesto y qué porcentaje es del total general\nSELECT {c},\n    {total} AS TOTAL,\n"
+            f"    rank() OVER (ORDER BY {total} DESC) AS PUESTO,\n"
+            f"    round(100.0 * {total} / sum({total}) OVER (), 2) AS PORCENTAJE\n"
+            f"FROM {ident(table.name)}\nGROUP BY {c}\nORDER BY PUESTO")
+
+
+def sql_running_total(table: Table, column: str) -> str:
+    c, when = ident(column), _when(table, column)
+    total = _amount(table, column)
+    previous = f",\n    lag({total[4:-1]}) OVER (PARTITION BY {c} ORDER BY {when}) AS ANTERIOR" if total != "count(*)" else ""
+    shown = f", {total[4:-1]}" if total != "count(*)" and total[4:-1] != when else ""
+    return (f"-- Acumulado fila por fila dentro de cada {column}; lag trae el valor de la fila anterior\nSELECT {c}, {when}{shown},\n"
+            f"    {total} OVER (PARTITION BY {c} ORDER BY {when} ROWS UNBOUNDED PRECEDING) AS ACUMULADO{previous}\n"
+            f"FROM {ident(table.name)}\nORDER BY {c}, {when}\nLIMIT 100")
 
 
 def sql_join(join: Join) -> str:

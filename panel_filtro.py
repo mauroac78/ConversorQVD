@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
 )
 
 import filtros
+from ayudas_qt import ignore_wheel, set_hint_color
 
 NO_VALUE = ("empty", "not_empty", "unique")
 _HINTS = {filtros.FECHA: "dd/mm/aaaa", filtros.NUMERO: "número", filtros.TEXTO: "texto a buscar"}
@@ -51,11 +52,14 @@ class ConditionRow(QWidget):
         self.cmb_field.addItems(list(kinds))
         self.cmb_field.setCurrentText(cond.field)
         self.cmb_op = QComboBox()
+        ignore_wheel(self.cmb_field, self.cmb_op)
         self.cmb_op.setMinimumContentsLength(15)
         self.cmb_op.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.txt_value = QLineEdit(cond.value if cond.op != "in" else "")
         self.lbl_and = QLabel("y")
         self.txt_value2 = QLineEdit(cond.value2)
+        for edit in (self.txt_value, self.txt_value2):
+            set_hint_color(edit)
         self.btn_list = QPushButton("Pegar lista…")
         self.btn_list.setToolTip("Pegá los valores, uno por línea. Sirve copiar una columna de Excel.")
         self.chk_exact = QCheckBox("Exacta")
@@ -188,10 +192,12 @@ class FilterPanel(QWidget):
         bar.setSpacing(6)
         lbl = QLabel("Exportar las filas que cumplen:")
         self.cmb_mode = QComboBox()
+        ignore_wheel(self.cmb_mode)
         lbl.setBuddy(self.cmb_mode)
         for text, key in (("todas las condiciones", "all"), ("alguna condición", "any"), ("una fórmula", "formula")):
             self.cmb_mode.addItem(text, key)
         self.txt_formula = QLineEdit()
+        set_hint_color(self.txt_formula)
         self.txt_formula.setPlaceholderText("Ejemplo: 1 Y NO (2 O 3)")
         self.txt_formula.setToolTip("Números de condición, paréntesis y Y, O, NO. También sirven AND, OR y NOT.")
         self.txt_formula.setAccessibleName("Fórmula para combinar las condiciones")

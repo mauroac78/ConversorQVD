@@ -41,8 +41,8 @@ CUERPO = f"""
   <ul>
     <li><b>Convertir muchos archivos a la vez</b>, incluso de varios gigabytes, sin trabar la computadora.</li>
     <li><b>Comprobar el resultado:</b> compara la copia con el original y avisa si encuentra alguna diferencia.</li>
-    <li><b>Limpiar textos con código HTML</b>, como notas o comentarios con <code>&lt;p&gt;</code> o
-    <code>&lt;br&gt;</code>, para que se lean como texto común.</li>
+    <li><b>Limpiar textos:</b> quitar espacios y etiquetas HTML, o convertir importes como <code>$ 1.234,56</code> en
+    números que se puedan sumar.</li>
     <li><b>Exportar solo una parte:</b> las columnas y las filas que elijas.</li>
     <li><b>Controlar la calidad de los datos:</b> campos vacíos, valores repetidos o fechas imposibles.</li>
     <li><b>Consultar los archivos</b> sin convertirlos: contar, buscar duplicados y cruzar dos o más.</li>
@@ -82,45 +82,55 @@ CUERPO = f"""
   <p class="requisitos">Requisitos: Windows de 64 bits. No hace falta instalar nada más.</p>
 
   <h3>La pantalla principal</h3>
-  <p>La ventana tiene tres pestañas: <b>1. Archivos y Campos</b>, donde preparás la conversión;
-  <b>2. Consultar</b>, que es opcional y sirve para hacer preguntas sobre los archivos, y <b>3. Resultado de la
-  conversión</b>, donde revisás cómo salió. Al abrirla se ve así:</p>
+  <p>Arriba están las seis secciones de la aplicación. Para una conversión simple alcanzan tres: <b>Archivos</b>,
+  <b>Convertir</b> y <b>Resultados</b>.</p>
+  <table class="etiquetas">
+    <tr><td><b>Archivos</b></td><td>Elegís qué archivos convertir.</td></tr>
+    <tr><td><b>Explorar</b></td><td>Opcional. Mirás qué tiene cada archivo, sin cambiar nada.</td></tr>
+    <tr><td><b>Preparar salida</b></td><td>Opcional. Elegís qué columnas y qué filas exportar, y con qué nombres.</td></tr>
+    <tr><td><b>Consultar</b></td><td>Opcional. Hacés preguntas sobre los archivos.</td></tr>
+    <tr><td><b>Convertir</b></td><td>Elegís el formato y la carpeta, revisás qué se va a escribir y convertís.</td></tr>
+    <tr><td><b>Resultados</b></td><td>Comprobás cómo salió.</td></tr>
+  </table>
+  <p>Al abrirla se ve así:</p>
   {img("01_inicio", "La pantalla principal, todavía sin archivos.")}
   {leyenda(
-      "<b>+ Archivos…</b> y <b>+ Carpeta…</b> sirven para elegir qué convertir.",
+      "<b>Secciones.</b> Podés pasar de una a otra en cualquier orden, con un clic o con <b>Ctrl+Tab</b>.",
+      "<b>Archivos…</b> y <b>Carpeta…</b> sirven para elegir qué convertir.",
       "<b>Lista de archivos.</b> También podés arrastrar archivos o carpetas desde el Explorador de Windows y "
-      "soltarlos acá.",
-      "<b>Carpeta de salida:</b> dónde se van a guardar los archivos convertidos.",
-      "<b>Formato de salida:</b> Parquet o CSV.",
-      "<b>Convertir:</b> empieza el proceso. Se activa cuando hay al menos un archivo en la lista.",
-      "<b>Actualizar:</b> consulta si hay una versión nueva y, si aceptás, la instala. Mirá "
-      "<a href='#actualizar'>Actualizar la aplicación</a>.",
-      "<b>Ayuda:</b> un resumen de cómo se usa, siempre a mano.",
+      "soltarlos en cualquier parte de la ventana. La lista queda a la vista en todas las secciones, menos en Consultar.",
+      "<b>El triángulo</b> oculta la lista y deja más lugar para las tablas. Con otro clic, vuelve. También podés cambiarle el "
+      "ancho arrastrando su borde derecho.",
+      "<b>Recetas:</b> guarda la configuración para repetirla. Mirá <a href='#recetas'>Repetir una conversión</a>.",
+      "<b>Ayuda:</b> un resumen de cómo se usa y la búsqueda de versiones nuevas.",
   )}
 </section>
 
 <section id="paso1">
   <h2><span class="paso">Paso 1</span> Agregar los archivos</h2>
-  <p>Usá <b>+ Archivos…</b> para elegir uno o varios <code>.qvd</code>, o <b>+ Carpeta…</b> para agregar todos
+  <p>En la sección <b>Archivos</b>, usá <b>Archivos…</b> para elegir uno o varios <code>.qvd</code>, o <b>Carpeta…</b> para agregar todos
   los que haya en una carpeta. También podés arrastrarlos desde el Explorador.</p>
-  {img("02_archivos", "Dos archivos cargados. A la derecha se ven las columnas del archivo seleccionado.")}
+  {img("02_archivos", "Dos archivos cargados, listos para convertir.")}
   {leyenda(
       "<b>Incluir:</b> destildá un archivo para dejarlo en la lista sin convertirlo.",
-      "<b>Subcarpetas:</b> si la tildás antes de usar <i>+ Carpeta…</i>, también se buscan archivos dentro de las "
+      "<b>Subcarpetas:</b> si la tildás antes de usar <i>Carpeta…</i>, también se buscan archivos dentro de las "
       "carpetas que estén adentro.",
-      "<b>Quitar</b> saca de la lista el archivo seleccionado, y <b>Limpiar</b> vacía la lista. Ninguno de los "
+      "<b>Quitar</b> saca de la lista el archivo seleccionado, y <b>Vaciar lista</b> los saca a todos. Ninguno de los "
       "dos borra archivos de tu computadora.",
-      "Para cada archivo se muestran sus <b>filas</b> (registros) y su <b>tamaño</b>.",
-      "Al hacer clic en un archivo, a la derecha aparecen sus <b>columnas</b> (también llamadas campos).",
+      "<b>Totales:</b> cuántos archivos cargaste, cuántos se van a convertir, cuántos tienen un filtro y cuántas filas suman.",
+      "<b>Configuración por archivo:</b> qué va a salir de cada uno. En <b>Cambios</b> se anota lo que le hayas modificado. "
+      "Con doble clic se abre en <b>Preparar salida</b>.",
       "Abajo se resume lo que se va a convertir: cantidad de archivos, filas totales y tamaño.",
+      "<b>Ir a Convertir</b> pasa a la sección donde se elige el formato y la carpeta.",
   )}
   <div class="nota">Si un archivo está dañado o incompleto, la aplicación lo avisa apenas lo agregás.</div>
 </section>
 
 <section id="conocer">
   <h2>Conocer los datos antes de convertir <span class="opcional">opcional</span></h2>
-  <p>Los botones arriba de la tabla de campos cambian lo que se ve del archivo seleccionado. Ninguno modifica el
-  <code>.qvd</code>.</p>
+  <p>La sección <b>Explorar</b> muestra el archivo elegido en la lista de cuatro maneras: <b>Vista previa</b>,
+  <b>Estadísticas</b>, <a href="#calidad">Calidad</a> e <b>Información técnica</b>. Nada de lo que hagas ahí modifica el
+  <code>.qvd</code> ni la conversión.</p>
   {img("13_estadisticas", "Estadísticas de cada campo, calculadas sobre todas las filas.")}
   {leyenda(
       "<b>Estadísticas</b> muestra un resumen de cada campo.",
@@ -129,7 +139,8 @@ CUERPO = f"""
       "<b>Aviso:</b> señala los campos vacíos, los que tienen un solo valor y los que podrían ser clave, porque no "
       "se repiten nunca.",
       "<b>Nulos:</b> cantidad de filas sin valor y su porcentaje.",
-      "<b>Gráficos…</b> muestra cada campo dibujado. También se abre con doble clic en un campo.",
+      "Al lado de la tabla se dibuja el campo elegido. <b>Ampliar gráficos</b> abre una ventana con todos. También se abre con "
+      "doble clic en un campo.",
       "<b>Comparar</b> busca diferencias con las estadísticas de otro archivo de la lista: campos que faltan, más "
       "valores vacíos u otro promedio. Sirve para ver si la versión de este mes se parece a la anterior.",
       "<b>Exportar…</b> guarda la tabla en CSV, para Excel, o en una página HTML.",
@@ -153,38 +164,46 @@ CUERPO = f"""
   <h3>Las primeras filas</h3>
   {img("14_previa", "Vista previa de las primeras 100 filas.")}
   {leyenda(
-      "<b>Vista previa</b> lee las primeras filas en el momento, sin convertir.",
+      "<b>Vista previa</b> lee las primeras filas del original en el momento, sin convertir.",
       "Cada columna muestra el tipo de dato. Con un clic en el encabezado, las filas que se ven se ordenan de mayor a "
       "menor; con otro, al revés, y con el tercero vuelven a su orden. No cambia la conversión. "
-      "Si marcaste una columna para limpiar, también aparece su versión <b>_LIMPIO</b>. Dejá el mouse sobre un "
-      "texto largo para leerlo completo.",
+      "Dejá el mouse sobre un texto largo para leerlo completo.",
   )}
+  <p>Para ver cómo va a quedar el archivo convertido, usá <a href="#parte">Vista de salida</a>.</p>
   <h3>De dónde salió el archivo</h3>
-  <p>En <b>Campos</b>, el menú <b>Más → Información técnica…</b> muestra cuándo se generó el QVD, qué documento de QlikView
-  lo creó, de dónde salieron los datos y cuánto ocupa cada campo. Muestra lo que el archivo trae anotado: puede faltar
-  algún dato.</p>
+  {img("24_tecnica", "Información técnica de un archivo.")}
+  {leyenda(
+      "<b>Información técnica</b> muestra cuándo se generó el QVD, qué documento de QlikView lo creó, de dónde salieron los "
+      "datos y cuánto ocupa cada campo. Es lo que el archivo trae anotado: puede faltar algún dato, como en este ejemplo.",
+      "<b>Copiar</b> copia esos datos para pegarlos en un correo o en una planilla.",
+  )}
   <div class="nota">Las estadísticas exportadas incluyen valores reales, como el mínimo, el máximo y el más
   frecuente. Tenelo en cuenta antes de compartirlas.</div>
 </section>
 
 <section id="parte">
   <h2>Exportar solo una parte <span class="opcional">opcional</span></h2>
-  <p>Si no necesitás el archivo completo, podés elegir qué columnas y qué filas van a la salida. Cada archivo de la
-  lista tiene su propia selección.</p>
+  <p>Si no necesitás el archivo completo, en la sección <b>Preparar salida</b> podés elegir qué columnas y qué filas van a
+  la salida. Cada archivo de la lista tiene su propia selección: elegilo primero a la izquierda.</p>
   <h3>Elegir columnas</h3>
   {img("16_exportar", "COD_PRODUCTO y COD_DEPOSITO no se van a exportar.")}
   {leyenda(
       "<b>Exportar:</b> destildá las columnas que no necesites. Al principio están todas tildadas.",
       "Las que no se exportan aparecen <b>tachadas</b>. Igual podés usarlas para filtrar, o exportar solo su versión "
       "_LIMPIO.",
-      "En <b>Más</b>, <b>Exportar ninguno</b> y <b>Exportar todos</b> cambian todas juntas: sirve para tildar después unas pocas.",
-      "La palabra <b>parcial</b> avisa que ese archivo no se va a exportar completo.",
+      "<b>Nombre en la salida:</b> doble clic para cambiarlo.",
+      "En <b>Más</b>, <b>Exportar ninguno</b> y <b>Exportar todos</b> cambian todas juntas: sirve para tildar después unas pocas. "
+      "También podés elegir varias con <b>Ctrl</b> o <b>Mayús</b> y usar <b>Exportar</b> o <b>No exportar</b>.",
+      "Debajo del nombre del archivo se anotan sus cambios: columnas <b>sin exportar</b>, <b>cambiadas</b> o <b>con limpieza</b>, "
+      "y si está <b>Con filtro</b>.",
   )}
   <h3>Cambiar el nombre de una columna</h3>
-  <p>Hacé doble clic en la columna, o elegila y usá <b>Cambiar campo…</b>. El nombre nuevo se usa solo en la salida.</p>
+  <p>Hacé doble clic en <b>Nombre en la salida</b>, o apretá <b>F2</b>, escribí el nombre nuevo y apretá <b>Enter</b>. Se usa
+  solo en la salida. Si lo dejás vacío, vuelve el original.</p>
+  <h3>Columnas con un número y un texto</h3>
   {img("18_campo", "Un campo que guarda, en cada valor, un número y un texto.", "460px")}
   <p>Algunas columnas de QlikView guardan <b>dos cosas en cada valor</b>: un número, como <code>1234,5</code>, y el texto con
-  el que se muestra, como <code>$ 1.234,50</code>. Normalmente se exporta el texto. En esas columnas, la misma ventana
+  el que se muestra, como <code>$ 1.234,50</code>. Normalmente se exporta el texto. En esas columnas, elegí la fila y usá <b>Cambiar campo…</b>: la ventana
   permite elegir <b>el número</b>, que sirve para sumar y ordenar, o <b>los dos</b>, y entonces se agrega una columna
   terminada en <b>_NUMERO</b>.</p>
   <div class="nota">La columna <b>Se genera</b> muestra cómo va a salir cada campo que cambiaste.</div>
@@ -195,8 +214,8 @@ CUERPO = f"""
       "<b>+ Condición</b> agrega una. Podés poner todas las que necesites.",
       "Cada condición tiene una columna, una comparación y un valor. Los textos no distinguen mayúsculas ni acentos: "
       "<i>clasico</i> encuentra <i>Clásico</i>. Para que los distinga, tildá <b>Exacta</b>.",
-      "<b>Combinar:</b> todas las condiciones, alguna, o una fórmula con sus números. Aparece cuando hay más de una.",
-      "<b>Contar filas</b> calcula cuántas cumplen, sin convertir. Después, <b>Vista previa</b> muestra las primeras.",
+      "<b>Exportar las filas que cumplen:</b> todas las condiciones, alguna, o una fórmula con sus números. Aparece cuando hay más de una.",
+      "<b>Contar filas</b> calcula cuántas cumplen, sin convertir. Después, <b>Vista de salida</b> muestra las primeras.",
       "El <b>resultado</b> del conteo. Si falta corregir algo, también se avisa acá.",
   )}
   <table class="etiquetas">
@@ -210,35 +229,60 @@ CUERPO = f"""
   <div class="nota ok">El archivo que se genera termina en <b>_filtrado</b>, por ejemplo
   <code>PRODUCTOS_filtrado.parquet</code>, así que no reemplaza a uno completo. Si ninguna fila cumple, no se crea y
   la aplicación lo avisa.</div>
+  <h3>Ver cómo va a quedar</h3>
+  {img("25_salida", "Sin dos columnas, y con DESCRIPCION convertida en PRODUCTO.")}
+  {leyenda(
+      "<b>Vista de salida</b> aplica todo lo que elegiste, sin convertir.",
+      "Las primeras 100 filas tal como van a salir: con las columnas y los nombres elegidos, los filtros y las versiones "
+      "<b>_LIMPIO</b>. Arriba se resumen las limpiezas y el filtro aplicados.",
+  )}
   <p>Los campos y los filtros se pierden al cerrar la aplicación, salvo que los guardes en una
-  <a href="#recetas">receta</a>. Las <b>Estadísticas</b> siempre son del archivo completo.</p>
+  <a href="#recetas">receta</a>. Las <b>Estadísticas</b> siempre son del archivo completo. Si limpiaste algún campo,
+  incluyen también su columna <b>_LIMPIO</b>.</p>
 </section>
 
 <section id="paso2">
-  <h2><span class="paso">Paso 2</span> Limpiar textos con HTML <span class="opcional">opcional</span></h2>
-  <p>Algunas columnas de texto, como notas o comentarios cargados desde una página web, traen etiquetas HTML
-  mezcladas con el texto. Por ejemplo, <code>&lt;p&gt;Se recibió la nota&lt;/p&gt;&lt;br&gt;</code> en lugar de
-  <i>Se recibió la nota</i>. Este paso es solo para esos casos; si tus datos no tienen HTML, salteálo.</p>
-  {img("03_html", "Autodetectar HTML marcó la columna DESCRIPCION, que tenía etiquetas.")}
+  <h2><span class="paso">Paso 2</span> Limpiar textos <span class="opcional">opcional</span></h2>
+  <p>A veces un dato está, pero escrito de una forma que no se puede usar: un importe con el signo <code>$</code>, un nombre con
+  espacios de más o una nota con etiquetas HTML, como <code>&lt;p&gt;Se recibió la nota&lt;/p&gt;</code>. Se arregla en
+  <b>Preparar salida → Limpieza</b>, antes de convertir. Si tus datos ya están bien, salteá este paso.</p>
+  {img("03_limpieza", "IMPORTE pasa de texto a número. Un valor, «a convenir», no se puede convertir.")}
   {leyenda(
-      "<b>Autodetectar HTML</b> revisa todos los archivos de la lista y marca solas las columnas que tienen "
-      "etiquetas HTML.",
-      "<b>Limpiar:</b> también podés marcar o desmarcar columnas a mano. Las que no son de texto aparecen "
-      "grisadas, porque no se pueden limpiar. En <b>Más</b>, <b>Limpiar ninguno</b> desmarca todas.",
-      "<b>Se genera:</b> muestra el nombre de la columna nueva, con el texto limpio.",
-      "La columna <b>HTML</b> de la lista indica cuántas columnas se van a limpiar en cada archivo.",
+      "<b>Limpieza</b> muestra solo los campos de texto. Elegí uno, o varios con <b>Ctrl</b> o <b>Mayús</b>.",
+      "<b>Sugerencia:</b> lo que conviene hacer según una muestra de los valores. Dejá el mouse encima para ver por qué. No se "
+      "aplica sola.",
+      "<b>Aplicar sugerencias</b> las usa todas. Lo que ya elegiste no cambia.",
+      "<b>Convertir a:</b> deja el texto como está o lo convierte en un número o en una fecha.",
+      "Las demás <b>limpiezas</b> se pueden combinar. Se aplican siempre en el orden de la lista.",
+      "<b>Exportar también el campo original:</b> destildalo si solo querés la columna limpia.",
+      "Cuántos valores de la muestra cambian y cuántos <b>no se pueden convertir</b>, con ejemplos de antes y después.",
+      "<b>Autodetectar HTML</b> busca etiquetas en todos los archivos incluidos y elige esa limpieza donde haga falta.",
+      "En la lista, cada archivo dice cuántos campos salen <b>con limpieza</b>.",
   )}
+  <h3>Importes y otros números</h3>
+  <p>Fijate cómo están escritos en tu archivo, porque <code>1.234</code> puede ser mil doscientos treinta y cuatro o uno con
+  decimales:</p>
+  <table class="etiquetas">
+    <tr><td><b>Con coma decimal</b></td><td><code>$ 1.234,56</code> pasa a ser 1234,56. Es lo habitual en Argentina.</td></tr>
+    <tr><td><b>Con punto decimal</b></td><td><code>USD 1,234.56</code> pasa a ser 1234,56.</td></tr>
+    <tr><td><b>Se quita solo</b></td><td>$, AR$, U$S, US$, USD, ARS, €, EUR, £, R$, % y los separadores de miles. <code>15 %</code> pasa
+    a ser 15.</td></tr>
+    <tr><td><b>Negativos</b></td><td><code>-5</code>, <code>5-</code> y <code>(5)</code> son menos cinco.</td></tr>
+    <tr><td><b>Fechas</b></td><td><code>31/12/2024</code>, <code>31-12-2024</code> o <code>2024-12-31</code>: siempre día, mes y año, con el
+    año de cuatro cifras.</td></tr>
+  </table>
+  <div class="nota">Lo que no se puede convertir, como <code>a convenir</code> o un número de más de 15 cifras, <b>queda vacío</b>
+  en la columna limpia. La aplicación nunca lo adivina, y al terminar avisa en qué campos pasó.</div>
   <div class="nota ok">La columna original <b>no se toca</b>: se agrega otra al lado, con el mismo nombre más
-  <b>_LIMPIO</b> (en el ejemplo, <code>DESCRIPCION_LIMPIO</code>). El texto limpio conserva los párrafos.</div>
-  <p>La autodetección revisa una muestra de los valores, así que conviene mirar qué marcó antes de convertir.</p>
+  <b>_LIMPIO</b> (en el ejemplo, <code>DESCRIPCION_LIMPIO</code>). Al quitar el HTML se conservan los párrafos.</div>
+  <p>Las sugerencias salen de una muestra de los valores: mirá los ejemplos antes de convertir.</p>
 </section>
 
 <section id="paso3">
   <h2><span class="paso">Paso 3</span> Elegir dónde y cómo guardar</h2>
-  {img("04_opciones", "Opciones de salida, con el formato CSV elegido.")}
+  <p>Todo se elige en la sección <b>Convertir</b>.</p>
+  {img("04_opciones", "La sección Convertir, con el formato CSV elegido.")}
   {leyenda(
-      "<b>Carpeta de salida:</b> escribila o usá <b>Elegir…</b> para buscarla.",
-      "<b>Misma carpeta</b> borra la carpeta elegida: así, cada archivo convertido se guarda junto a su <code>.qvd</code>.",
       "<b>Formato de salida:</b> Parquet o CSV. Mirá la tabla de abajo para decidir.",
       "<b>Separador</b> (solo CSV): el carácter que separa las columnas. <b>Punto y coma</b> es el que usa Excel "
       "en español.",
@@ -251,12 +295,16 @@ CUERPO = f"""
       "de los archivos marcados. Si no aparece, muestra una tilde verde. Si aparece, dice en qué columnas y "
       "ofrece otro con el botón <b>Usar</b>. En archivos grandes tarda un poco (en uno de 10 GB, cerca de un "
       "minuto y medio), pero podés seguir eligiendo opciones mientras tanto.",
+      "<b>Carpeta de salida:</b> escribila o usá <b>Elegir…</b> para buscarla.",
+      "<b>Misma carpeta</b> borra la carpeta elegida: así, cada archivo convertido se guarda junto a su <code>.qvd</code>.",
       "<b>Omitir si la salida ya existe:</b> si ya hay un archivo convertido con el mismo nombre, lo deja como "
       "está y no lo vuelve a generar.",
       "<b>Verificar integridad contra QVD:</b> compara el resultado con el original. Dejala siempre tildada. "
       "Normalmente revisa una muestra de filas; con <b>Verificar todas las filas</b> compara el archivo entero, y tarda más.",
       "<b>Salida estimada</b> y espacio libre en el disco. Es una aproximación, con una diferencia de alrededor del "
       "25 %. Si el resultado puede no entrar, la aplicación pregunta antes de convertir.",
+      "<b>Qué se va a escribir:</b> cada archivo que se va a generar, con sus filas y columnas. <b>Qué va a pasar</b> avisa si es "
+      "nuevo o si ya existe uno con ese nombre.",
   )}
   <h3>¿Parquet o CSV?</h3>
   <table class="comparar">
@@ -293,7 +341,7 @@ CUERPO = f"""
 
 <section id="paso4">
   <h2><span class="paso">Paso 4</span> Convertir</h2>
-  <p>Tocá <b>Convertir a Parquet</b> (o <b>Convertir a CSV</b>). Mientras trabaja, la ventana sigue respondiendo y
+  <p>Tocá <b>Convertir a Parquet</b> (o <b>Convertir a CSV</b>), abajo a la derecha. Mientras trabaja, la ventana sigue respondiendo y
   muestra el avance:</p>
   {img("05_progreso", "Un archivo grande a mitad de camino.")}
   {leyenda(
@@ -329,16 +377,16 @@ CUERPO = f"""
 
 <section id="paso5">
   <h2><span class="paso">Paso 5</span> Revisar los resultados</h2>
-  <p>Al terminar, la aplicación pasa sola a la pestaña <b>3. Resultado de la conversión</b>.</p>
+  <p>Al terminar, la aplicación pasa sola a la sección <b>Resultados</b>.</p>
   {img("06_resumen", "Resultado de un lote de tres archivos: dos salieron bien y uno tenía un problema.")}
   {leyenda(
       "<b>Estado general</b> del último proceso. Abajo, en esta guía, se explica qué significa cada uno.",
-      "<b>Archivo procesado:</b> elegí de qué archivo querés ver el detalle.",
+      "<b>Archivo:</b> elegí de cuál querés ver el detalle. También podés elegirlo en la lista de la izquierda.",
       "<b>Indicadores</b> del archivo elegido: filas, tamaño, verificación, tiempo y columnas limpiadas.",
       "<b>Resumen del lote:</b> una fila por archivo, con su estado. Aparece cuando convertís más de uno. Un clic "
       "en una fila muestra ese archivo; doble clic abre sus columnas.",
       "<b>Resumen</b> del proceso, y abajo, la carpeta donde quedó guardado.",
-      "<b>Volver a configuración:</b> regresa a la primera pestaña, con los mismos archivos, por ejemplo para "
+      "<b>Volver a configuración:</b> regresa a <b>Convertir</b>, con los mismos archivos, por ejemplo para "
       "convertirlos a otro formato.",
       "<b>Nuevo lote:</b> vacía la lista para empezar con otros archivos. Conserva la carpeta y el formato elegidos.",
   )}
@@ -350,20 +398,20 @@ CUERPO = f"""
       "<b>Tamaño salida:</b> cuánto ocupa el archivo nuevo y cuánto se redujo respecto del original.",
       "<b>Verificación:</b> <i>Correcta</i> significa que la copia coincide con el original. Debajo dice cuántas "
       "filas se compararon, y el título, si fue una <b>muestra</b> o <b>todas las filas</b>.",
-      "<b>Campos _LIMPIO:</b> cuántas columnas de texto se limpiaron de HTML.",
+      "<b>Campos _LIMPIO:</b> cuántas columnas limpias se agregaron.",
       "<b>Filtro:</b> escribí parte de un nombre o de un tipo para encontrar columnas rápido.",
       "<b>Tipo salida:</b> cómo quedó guardada cada columna en el archivo nuevo.",
       "<b>Tipo sugerido:</b> el tipo que mejor le quedaría según sus datos. Es solo una recomendación; no cambia "
       "el archivo.",
       "<b>Detalle:</b> información útil, como el rango de valores, el largo de los textos o los valores posibles.",
-      "<b>Abrir carpeta destino:</b> abre en el Explorador la carpeta donde quedó el archivo.",
-      "<b>Exportar tabla CSV…:</b> guarda esta tabla de columnas en un archivo, por ejemplo para documentar los datos.",
+      "<b>Abrir carpeta:</b> abre en el Explorador la carpeta donde quedó el archivo.",
+      "<b>Guardar campos…</b> guarda esta tabla de columnas en un archivo CSV, por ejemplo para documentar los datos.",
   )}
-  <p>Las etiquetas verdes ayudan a reconocer el tipo de dato de un vistazo. Son las mismas en toda la aplicación. Si pasás el mouse por encima,
+  <p>Las etiquetas de colores ayudan a reconocer el tipo de dato de un vistazo. Son las mismas en toda la aplicación. Si pasás el mouse por encima,
   aparece una explicación:</p>
   <table class="etiquetas">
     <tr><td><span class="chip">123</span></td><td>Números: enteros o con decimales.</td></tr>
-    <tr><td><span class="chip">A-Z</span></td><td>Texto.</td></tr>
+    <tr><td><span class="chip">ABC</span></td><td>Texto.</td></tr>
     <tr><td><span class="chip"><svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><rect x="2.5" y="3" width="11" height="9.5" rx="1"/><path d="M2.5 6h11M5.5 1.5v2.5M10.5 1.5v2.5"/></svg></span></td><td>Fechas.</td></tr>
     <tr><td><span class="chip"><svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="7" r="5.5"/><path d="M8 4v3l2.2 1.3"/></svg></span></td><td>Fechas con hora.</td></tr>
     <tr><td><span class="chip"><svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><path d="M3.5 7.5l3 3 6-7"/></svg></span></td><td>Sí o no: columnas con solo dos valores posibles, como 0 y 1.</td></tr>
@@ -396,7 +444,7 @@ CUERPO = f"""
 
 <section id="consultar">
   <h2>Consultar los archivos <span class="opcional">opcional</span></h2>
-  <p>La pestaña <b>2. Consultar</b> responde preguntas sobre los archivos de la lista <b>sin convertirlos</b>: cuántas filas
+  <p>La sección <b>Consultar</b> responde preguntas sobre los archivos de la lista <b>sin convertirlos</b>: cuántas filas
   hay por categoría, qué valores se repiten o qué datos coinciden entre dos archivos. Las consultas se escriben en
   <b>SQL</b>, pero no hace falta saberlo para empezar: <b>Ejemplos</b> las escribe por vos.</p>
   {img("20_consultar", "Productos por categoría, cruzando dos archivos.")}
@@ -404,10 +452,11 @@ CUERPO = f"""
       "Cada archivo es una <b>tabla</b>. El ícono de cada campo indica su tipo de dato, y a la derecha se marca si "
       "puede ser una clave. Con doble clic en una tabla o un campo, su nombre se agrega a la consulta. También podés seleccionar "
       "varios campos, con <b>Ctrl</b> o <b>Mayús</b>, y arrastrarlos: se agregan separados por comas.",
-      "En <b>Ejemplos</b> elegí qué querés averiguar. Después podés cambiar el texto.",
+      "En <b>Ejemplos</b> elegí qué querés averiguar. Después podés cambiar el texto. Si la consulta tiene un error, se marca "
+      "dónde está y, cuando se sabe cómo arreglarlo, aparece <b>Corregir</b>.",
       "Apretá <b>Ejecutar</b>, o <b>Ctrl+Enter</b>.",
       "Acá se ve cuántas filas tiene el resultado y cuánto tardó, o qué hay que corregir.",
-      "Se muestran las primeras 1.000 filas, numeradas. El ícono de cada columna indica su tipo de dato: <b>A-Z</b> es "
+      "Se muestran las primeras 1.000 filas, numeradas. El ícono de cada columna indica su tipo de dato: <b>ABC</b> es "
       "texto, <b>123</b> es número, el calendario es fecha y el reloj, fecha y hora. Con un clic en el encabezado, "
       "las filas que se ven se ordenan de mayor a menor; con otro, al revés, y con el tercero vuelven a su orden. Para "
       "ordenar el resultado completo, usá <code>ORDER BY</code> en la consulta.",
@@ -432,17 +481,20 @@ CUERPO = f"""
     parecen no repetirse en uno de los archivos: suelen ser los correctos.</li>
     <li><b>Unir archivos con los mismos campos:</b> pone uno a continuación del otro, por ejemplo ventas de dos años. La
     columna <b>ORIGEN</b> dice de qué archivo salió cada fila.</li>
+    <li><b>Convertir tipos:</b> un texto en número o en fecha.</li>
+    <li><b>Comparar cada fila con las demás:</b> numerarlas, quedarse con la última de cada grupo, calcular qué parte del total
+    es cada una o ir acumulando.</li>
   </ul>
   <div class="nota">Si el campo del cruce <b>se repite en los dos archivos</b>, cada fila de uno se combina con todas las que
   coinciden en el otro, y los totales salen más grandes de lo real. El menú lo avisa.</div>
   <h3>Lo que conviene saber</h3>
   <ul>
-    <li>Las consultas usan <b>todas las filas y los campos</b> de cada archivo. Los filtros y los campos que elegiste en la
-    primera pestaña no se aplican.</li>
+    <li>Las consultas usan <b>todas las filas y los campos</b> de cada archivo. Los filtros y los campos que elegiste en
+    <b>Preparar salida</b> no se aplican.</li>
     <li>Una consulta <b>no modifica</b> los archivos y solo puede leer los de la lista.</li>
     <li>Si un campo guarda un número y un texto, aparece dos veces: con su nombre está el texto, y terminado en
     <b>_NUMERO</b>, el número, que es el que sirve para sumar.</li>
-    <li>El CSV sale con el separador y las comillas elegidos en la primera pestaña.</li>
+    <li>El CSV sale con el separador y las comillas elegidos en <b>Convertir</b>.</li>
     <li>El texto de la consulta se pierde al cerrar la aplicación. Para conservarlo, usá <b>Archivo → Guardar consulta…</b></li>
     <li>Pedí solo los campos que necesites: con archivos de varios GB, <code>SELECT *</code> tarda mucho más.</li>
   </ul>
@@ -450,7 +502,7 @@ CUERPO = f"""
 
 <section id="calidad">
   <h2>Controlar la calidad de los datos <span class="opcional">opcional</span></h2>
-  <p>En la vista <b>Calidad</b> se escribe qué tiene que cumplir cada campo, y la aplicación cuenta las filas que no lo
+  <p>En <b>Explorar → Calidad</b> se escribe qué tiene que cumplir cada campo, y la aplicación cuenta las filas que no lo
   cumplen. No cambia los datos ni la conversión.</p>
   {img("23_calidad", "Reglas comprobadas sobre un archivo de productos.")}
   {leyenda(
@@ -484,8 +536,8 @@ CUERPO = f"""
 
 <section id="recetas">
   <h2>Repetir una conversión con recetas <span class="opcional">opcional</span></h2>
-  <p>Una <b>receta</b> guarda toda la configuración: los archivos incluidos, sus campos, nombres y filtros, la limpieza de
-  HTML y las opciones de salida. No guarda los datos.</p>
+  <p>Una <b>receta</b> guarda toda la configuración: los archivos incluidos, sus campos, nombres y filtros, las
+  limpiezas y las opciones de salida. No guarda los datos.</p>
   {img("19_recetas", "El menú Recetas.", "420px")}
   <ul>
     <li><b>Guardar como receta…</b> crea un archivo terminado en <code>.receta.json</code>. Podés compartirlo con otra
@@ -520,7 +572,7 @@ CUERPO = f"""
 
 <section id="estados">
   <h2>Qué significa cada estado</h2>
-  <p>Arriba a la derecha de la ventana siempre se ve en qué estado está la aplicación:</p>
+  <p>Abajo a la izquierda de la ventana siempre se ve en qué estado está la aplicación:</p>
   <table class="estados">
     <tr><td><span class="est">Preparado</span></td><td>Lista para empezar. Abajo se indica cuántos archivos se van a
       convertir.</td></tr>
@@ -579,12 +631,13 @@ CUERPO = f"""
 
 <section id="actualizar">
   <h2>Actualizar la aplicación</h2>
-  <p>Arriba a la derecha, junto a <b>? Ayuda</b>, el botón <b>↻ Actualizar</b> consulta si hay una versión nueva.
-  Además, al abrirse, la aplicación lo averigua sola y, si la hay, lo avisa junto al nombre, sin interrumpirte. Con un clic
+  <p>En el menú <b>Ayuda</b>, arriba a la derecha, <b>Buscar actualizaciones…</b> consulta si hay una versión nueva.
+  Además, al abrirse, la aplicación lo averigua sola y, si la hay, lo avisa debajo del nombre, sin interrumpirte. Con un clic
   en el aviso ves las novedades:</p>
-  {img("21_aviso", "Aviso de versión nueva, junto a la versión que tenés.")}
+  {img("21_aviso", "Aviso de versión nueva, debajo del nombre.")}
+  {img("26_menu_ayuda", "El menú Ayuda.", "240px")}
   <p>Esa consulta solo pide a GitHub el número de la última versión: no envía datos tuyos ni de los archivos. Sin
-  internet, no aparece nada. Para desactivarla, abrí <b>? Ayuda</b> y destildá <b>Avisar si hay una versión nueva al
+  internet, no aparece nada. Para desactivarla, abrí <b>Ayuda → Cómo usar la aplicación</b> y destildá <b>Avisar si hay una versión nueva al
   abrir</b>.</p>
   {img("12_actualizar", "Pregunta antes de instalar una versión nueva.", "520px")}
   <ul>
@@ -607,11 +660,14 @@ CUERPO = f"""
     <tr><td><kbd>Ctrl</kbd> + <kbd>O</kbd></td><td>Agregar archivos</td></tr>
     <tr><td><kbd>Ctrl</kbd> + <kbd>Mayús</kbd> + <kbd>O</kbd></td><td>Agregar una carpeta</td></tr>
     <tr><td><kbd>Supr</kbd></td><td>Quitar de la lista el archivo seleccionado</td></tr>
-    <tr><td><kbd>Ctrl</kbd> + <kbd>Enter</kbd></td><td>Convertir</td></tr>
+    <tr><td><kbd>Ctrl</kbd> + <kbd>Enter</kbd></td><td>Convertir, en la sección Convertir; ejecutar la consulta, en Consultar</td></tr>
+    <tr><td><kbd>Ctrl</kbd> + <kbd>Tab</kbd></td><td>Pasar a la sección siguiente; con <kbd>Mayús</kbd>, a la anterior</td></tr>
+    <tr><td><kbd>Ctrl</kbd> + <kbd>B</kbd></td><td>Ocultar o mostrar la lista de archivos</td></tr>
+    <tr><td><kbd>F2</kbd></td><td>Cambiar el nombre de la columna elegida, sobre <b>Nombre en la salida</b></td></tr>
     <tr><td><kbd>Mayús</kbd> + <kbd>Esc</kbd></td><td>Cancelar el proceso en curso</td></tr>
     <tr><td><kbd>F1</kbd></td><td>Abrir la ayuda</td></tr>
   </table>
-  <p>El botón <b>? Ayuda</b>, arriba a la derecha, abre un resumen de esta guía dentro de la aplicación. Su botón <b>Abrir guía completa</b> abre esta guía en el navegador.</p>
+  <p><b>Ayuda → Cómo usar la aplicación</b> abre un resumen de esta guía dentro de la aplicación. Su botón <b>Abrir guía completa</b> abre esta guía en el navegador.</p>
   {img("10_ayuda", "La ayuda incluida en la aplicación.", "560px")}
 </section>
 
@@ -620,6 +676,32 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.2.0</span><time>30 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Seis secciones</b> en lugar de tres pestañas: Archivos, Explorar, Preparar salida, Consultar, Convertir y
+        Resultados. La lista de archivos queda siempre a la izquierda, y se puede ocultar.</li>
+        <li><b>Limpieza de textos:</b> quitar espacios, HTML o signos de moneda, y convertir textos en números o fechas.</li>
+        <li><b>Vista de salida:</b> las primeras filas tal como van a quedar, con las limpiezas y el filtro aplicados.</li>
+        <li><b>Gráficos</b> al lado de las estadísticas, con diagrama de caja y largo de los textos.</li>
+        <li><b>Corrector de consultas:</b> marca el error y propone cómo arreglarlo. También hay ejemplos nuevos.</li>
+        <li><b>Varias columnas a la vez:</b> se eligen con Ctrl o Mayús y se tildan juntas.</li>
+        <li><b>Qué se va a escribir:</b> antes de convertir, una tabla muestra cada archivo que se va a generar.</li>
+        <li><b>Nombres en la tabla:</b> se cambian con doble clic, sin abrir otra ventana.</li>
+        <li><b>Marcas en la lista:</b> cada archivo dice si tiene filtro, columnas sin exportar u otros cambios.</li>
+        <li>La <b>rueda del mouse</b> desplaza la página y ya no cambia las opciones por accidente.</li>
+        <li><b>Buscar actualizaciones</b> pasa al menú <b>Ayuda</b>.</li>
+      </ul>
+    </article>
+    <article><header><span class="ver">1.1.1</span><time>se publica con la 1.2.0</time></header>
+      <ul>
+        <li><b>Actualizar</b> funciona también en redes que revisan los archivos antes de entregarlos: espera más tiempo y, si
+        la descarga se corta, reintenta sola.</li>
+        <li>La ventana entra en <b>pantallas chicas</b>: los botones de abajo quedan a la vista y el resto se desplaza.</li>
+        <li><b>Resultados</b> y <b>Registro</b> ofrecen solo las acciones que sirven para lo que se ve.</li>
+        <li>Los tiempos cortos se muestran en segundos, y los textos de ayuda se leen mejor.</li>
+        <li>El botón <b>Actualizar</b> pasa a llamarse <b>Buscar actualizaciones</b>.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.1.0</span><time>29 de diciembre de 2026</time></header>
       <ul>
         <li><b>Gráficos</b> de cada campo: distribución de números y fechas, y valores más frecuentes.</li>
@@ -689,13 +771,13 @@ CUERPO = f"""
       </ul></article>
     <article><header><span class="ver">0.4.0</span><time>21 de diciembre de 2026</time></header>
       <ul>
-        <li><b>Actualizar:</b> un botón junto a <b>? Ayuda</b> consulta si hay una versión nueva y, si aceptás, la
+        <li><b>Actualizar:</b> un botón junto a <b>Ayuda</b> consulta si hay una versión nueva y, si aceptás, la
         instala sola.</li>
         <li>Los botones de la ayuda y el de <b>Usar</b> separador se ven como botones.</li>
       </ul></article>
     <article><header><span class="ver">0.3.1</span><time>21 de diciembre de 2026</time></header>
       <ul>
-        <li>Esta guía viaja siempre junto al programa y se abre desde la ayuda: <b>? Ayuda</b> o <b>F1</b>, y
+        <li>Esta guía viaja siempre junto al programa y se abre desde la ayuda: <b>Ayuda</b> o <b>F1</b>, y
         después <b>Abrir guía completa</b>.</li>
       </ul></article>
     <article><header><span class="ver">0.3.0</span><time>21 de diciembre de 2026</time></header>
@@ -745,7 +827,7 @@ CUERPO = f"""
 
 INDICE = [
     ("que-es", "¿Qué es?"), ("abrir", "Antes de empezar"), ("paso1", "1 · Agregar archivos"),
-    ("conocer", "Conocer los datos"), ("paso2", "2 · Limpiar HTML"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
+    ("conocer", "Conocer los datos"), ("parte", "Exportar una parte"), ("paso2", "2 · Limpiar textos"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
     ("paso5", "5 · Revisar resultados"), ("consultar", "Consultar"), ("calidad", "Calidad de datos"), ("recetas", "Recetas"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
     ("actualizar", "Actualizar"), ("atajos", "Atajos de teclado"), ("versiones", "Historial de versiones"),
 ]
@@ -868,13 +950,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet o CSV, paso a paso.</p>
-  <span class="version">Versión 1.1.0</span>
+  <span class="version">Versión 1.2.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.1.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.2.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>
