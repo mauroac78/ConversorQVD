@@ -76,6 +76,20 @@ def parse_error(con: duckdb.DuckDBPyConnection, sql: str) -> Optional[str]:
     return None
 
 
+def _incomplete(con: duckdb.DuckDBPyConnection, sql: str, error: str) -> bool:
+    """Si a la consulta le falta algo al final. DuckDB 1 lo dice; DuckDB 2 señala la última palabra, como si estuviera mal.
+
+    Con una palabra más al final, el error desaparece o pasa a esa palabra: lo anterior estaba bien.
+    """
+    if "end of input" in error:
+        return True
+    toks = tokens(sql)
+    if not toks or f'near "{toks[-1].text}"' not in error:
+        return False
+    longer = parse_error(con, sql + "\nzz_fin")
+    return longer is None or 'near "zz_fin"' in longer
+
+
 def _close_paren(toks: list[Token], i: int) -> int:
     """Posición del paréntesis que cierra al de `i`, o -1."""
     depth = 0
@@ -91,7 +105,7 @@ def _replace(sql: str, start: int, end: int, text: str) -> str:
 
 
 def without_over(sql: str) -> Optional[Problem]:
-    """Una función de ventana sin OVER. Se mira en el texto: DuckDB solo dice que la función no existe."""
+    """Una función de ventana sin OVER. Se mira en el texto: el error de DuckDB no lo explica."""
     toks = tokens(sql)
     for i, t in enumerate(toks[:-1]):
         if t.low not in WINDOW or toks[i + 1].text != "(" or (i and toks[i - 1].text == "."):
@@ -213,7 +227,7 @@ def explain_syntax(con: duckdb.DuckDBPyConnection, sql: str, error: str, names: 
         return missing
     toks = tokens(sql)
     first = error.split("\nLINE")[0]
-    if "unterminated quoted" in first:
+    if "unterminated" in first:
         single = "identifier" not in first
         quote = "'" if single else '"'
         bad = next((t for t in reversed(toks) if t.text[0] == quote and (len(t.text) == 1 or t.text[-1] != quote)), toks[-1])
@@ -223,7 +237,7 @@ def explain_syntax(con: duckdb.DuckDBPyConnection, sql: str, error: str, names: 
         return Problem(f"DuckDB no admite esta consulta: {re.sub(r'^[A-Za-z ]*Error: ', '', first).strip()}")
     found = re.search(r'at or near "(.*)"', first, re.S)
     at = len(toks)
-    if found:
+    if found and not _incomplete(con, sql, error):
         # DuckDB corta el renglón al mostrarlo; el lugar sale de comparar con el error que da la consulta cortada ahí.
         same = [i for i, t in enumerate(toks) if t.text == found[1]]
         at = next((i for i in same if _fails_at(con, sql, toks, i)), same[0] if same else len(toks))
@@ -249,11 +263,12 @@ def explain_syntax(con: duckdb.DuckDBPyConnection, sql: str, error: str, names: 
 
 def _fails_at(con: duckdb.DuckDBPyConnection, sql: str, toks: list[Token], i: int) -> bool:
     """Si el texto hasta la pieza `i` ya tiene el error, y hasta la anterior solo está incompleto."""
-    cut = parse_error(con, sql[: toks[i].end])
-    if cut is None or "end of input" in cut:
+    upto, before = sql[: toks[i].end], sql[: toks[i].start]
+    cut = parse_error(con, upto)
+    if cut is None or _incomplete(con, upto, cut):
         return False
-    before = parse_error(con, sql[: toks[i].start])
-    return before is None or "end of input" in before
+    rest = parse_error(con, before)
+    return rest is None or _incomplete(con, before, rest)
 
 
 def _find(sql: str, name: str, call: bool = False) -> tuple[int, int]:
@@ -286,6 +301,12 @@ def explain_binding(
     def options(near: list[str]) -> str:
         return f" ¿Quisiste escribir {' o '.join(near)}?" if near else ""
 
+    if "Window functions are not supported" in first:  # DuckDB 1 dice, en cambio, que la función no existe
+        missing = without_over(sql)
+        if missing:
+            return missing
+    if "not implemented" in first:
+        return Problem(f"DuckDB no admite esta consulta: {first.splitlines()[0]}")
     m = re.search(r"Table with name (.+?) does not exist", first)
     if m:
         near = _near(m[1], tables, 0.6)

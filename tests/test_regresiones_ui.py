@@ -3236,6 +3236,11 @@ def test_corrector_sql(tmp: Path, chico: Path, grande: Path) -> None:
         "SELECT * FROM CLIENTES a JOIN VENTAS_2024 b": ("agregá ON", "JOIN", ""),
         "SELECT x.NOMBRE FROM CLIENTES": ("no está en el FROM", "x", ""),
         "SELECT NOMBRE FROM CLIENTES WHERE": ("falta algo después de «WHERE»", "WHERE", ""),
+        "SELECT NOMBRE FROM CLIENTES ORDER BY": ("falta algo después de «BY»", "BY", ""),
+        "SELECT NOMBRE FROM": ("falta algo después de «FROM»", "FROM", ""),
+        "SELECT NOMBRE FROM CLIENTES WHERE -- sigue": ("falta algo después de «WHERE»", "WHERE", ""),
+        'SELECT "NOMBRE FROM CLIENTES': ("Falta cerrar un nombre", '"NOMBRE FROM CLIENTES', ""),
+        "SELECT ntile(4) FROM CLIENTES": ("necesita OVER", "ntile", ""),
         "SELECT 'FORM', NOMBRE -- FORM\nFORM CLIENTES": ("¿quisiste decir FROM?", "FORM", "SELECT 'FORM', NOMBRE -- FORM\nFROM CLIENTES"),
     }
     for sql, (mensaje, lugar, corregida) in casos.items():
