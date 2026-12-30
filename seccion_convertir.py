@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QFont
@@ -31,6 +31,24 @@ import tema
 from ayudas_qt import ElidedLabel
 
 
+DEFAULT_NAMES = ("consulta", "datos")
+QUERY_INFO = (
+    "Se guarda el resultado completo, no solo las filas que se ven en Consultar. Para eso, la consulta se ejecuta "
+    "otra vez: si usa valores al azar o la hora actual, puede dar algo distinto.\n\n"
+    "Los campos, nombres y limpiezas de Preparar salida no se aplican. La verificación contra el QVD, el reporte y "
+    "la constancia son solo para los archivos incluidos."
+)
+ORIGINALS_INFO = (
+    "Una base con todos los archivos de la lista, también los que no están marcados. Cada uno es una tabla con todas sus "
+    "filas y campos.\n\nNo se aplica nada de Preparar salida: ni campos, ni nombres, ni filtros, ni limpiezas."
+)
+BASE_INFO = (
+    "Una sola base, con una tabla por archivo. Si un archivo falla, no se guarda: la base anterior queda como estaba. "
+    "Mientras se arma, hace falta lugar para los datos dos veces."
+)
+NO_FILES = "Todavía no hay archivos incluidos. Marcá al menos uno en la lista de la izquierda."
+
+
 @dataclass
 class PlanRow:
     """Un archivo que se va a escribir. Lo que todavía no se sabe es None: nunca se muestra como cero."""
@@ -38,7 +56,7 @@ class PlanRow:
     source: str  # QVD de origen
     target: str  # ruta completa de la salida
     name: str
-    rows: Optional[int]
+    rows: Union[int, str, None]  # un texto cuando solo se sabe en parte
     columns: Optional[int]
     size: Optional[int]  # bytes estimados
     note: str  # qué va a pasar con ese archivo
@@ -74,7 +92,7 @@ class PlanTable(QTableWidget):
         for r, row in enumerate(rows):
             texts = (
                 row.name,
-                "Sin contar" if row.rows is None else cqvd.format_number(row.rows),
+                "Sin contar" if row.rows is None else row.rows if isinstance(row.rows, str) else cqvd.format_number(row.rows),
                 "—" if row.columns is None else str(row.columns),
                 "—" if row.size is None else cqvd._format_size(row.size),
                 row.note,
@@ -139,7 +157,8 @@ class ColumnsPage(QFrame):
         self.layout().insertWidget(self.layout().count() - 1, widget)
 
     def set_columns(self, count: int) -> None:
-        self._columns.setDirection(QHBoxLayout.LeftToRight if count > 1 else QHBoxLayout.TopToBottom)
+        for row in (self._title_row, self._columns):
+            row.setDirection(QHBoxLayout.LeftToRight if count > 1 else QHBoxLayout.TopToBottom)
 
 
 class ConvertPage(ColumnsPage):
@@ -161,14 +180,31 @@ class ConvertPage(ColumnsPage):
             row.addStretch(1)
             return row
 
-        lbl_fmt = QLabel("Formato de salida:")
+        lbl_source = QLabel("Qué convertir:")
+        self.cmb_source = QComboBox()
+        lbl_source.setBuddy(self.cmb_source)
+        self.cmb_source.setAccessibleName("Qué convertir")
+        self.cmb_source.addItem("Archivos incluidos", "files")
+        self.cmb_source.addItem("Resultado de la consulta", "query")
+        self.cmb_source.addItem("Originales, a DuckDB", "originals")
+
+        lbl_fmt = QLabel("Formato:")
         self.cmb_format = QComboBox()
         lbl_fmt.setBuddy(self.cmb_format)
         self.cmb_format.setMinimumContentsLength(22)
         self.cmb_format.addItem("Parquet (.parquet)", "parquet")
         self.cmb_format.addItem("CSV (.csv / comprimido)", "csv")
-        self._title_row.addWidget(lbl_fmt)  # decide qué opciones se ven, así que va antes que ellas
-        self._title_row.addWidget(self.cmb_format)
+        self.cmb_format.addItem("Base DuckDB (.duckdb)", "duckdb")
+        self.lbl_format = lbl_fmt
+        choices = QWidget()  # deciden qué opciones se ven, así que van antes que ellas
+        choices.setObjectName("InlineOpts")
+        row = QHBoxLayout(choices)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        for widget in (lbl_source, self.cmb_source, lbl_fmt, self.cmb_format):
+            row.addWidget(widget)
+        row.addStretch(1)
+        self._title_row.addWidget(choices)
 
         lbl_pq_comp = QLabel("Compresión:")
         self.cmb_compression = QComboBox()
@@ -247,9 +283,18 @@ class ConvertPage(ColumnsPage):
         check_lay.addWidget(self.btn_use_sep, 0, Qt.AlignTop)
         check_lay.addWidget(self.btn_scan_ctl, 0, Qt.AlignTop)
 
-        for widget in (self.w_parquet_opts, self.w_csv_opts, self.w_csv_opts2):
+        lbl_name = QLabel("Nombre del archivo:")
+        self.txt_name = QLineEdit("consulta")
+        lbl_name.setBuddy(self.txt_name)
+        self.txt_name.setAccessibleName("Nombre del archivo de salida")
+        self.txt_name.setMinimumWidth(230)
+        self.w_name = QWidget()
+        self.w_name.setObjectName("InlineOpts")
+        self.w_name.setLayout(field(lbl_name, self.txt_name))
+
+        for widget in (self.w_name, self.w_parquet_opts, self.w_csv_opts, self.w_csv_opts2):
             o_lay.addWidget(widget)
-        for combo in (self.cmb_format, self.cmb_compression, self.cmb_csv_sep, self.cmb_csv_compression, self.cmb_csv_quoting):
+        for combo in (self.cmb_source, self.cmb_format, self.cmb_compression, self.cmb_csv_sep, self.cmb_csv_compression, self.cmb_csv_quoting):
             combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
             combo.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             ayudas_qt.ignore_wheel(combo)
@@ -299,14 +344,21 @@ class ConvertPage(ColumnsPage):
         # Omitir lo que existe impediría actualizar lo que cambió: se usa una de las dos.
         self.chk_only_changed.toggled.connect(lambda on: on and self.chk_skip_existing.setChecked(False))
         self.chk_skip_existing.toggled.connect(lambda on: on and self.chk_only_changed.setChecked(False))
-        existing = QHBoxLayout()
+        self.w_existing = QWidget()
+        self.w_existing.setObjectName("InlineOpts")
+        existing = QHBoxLayout(self.w_existing)
+        existing.setContentsMargins(0, 0, 0, 0)
         existing.setSpacing(16)
         existing.addWidget(self.chk_skip_existing)
         existing.addWidget(self.chk_only_changed)
         existing.addStretch(1)
-        o_lay.addLayout(existing)
+        o_lay.addWidget(self.w_existing)
         for box in (self.chk_verify, self.chk_verify_full, self.chk_profile, self.chk_save_report, self.chk_receipt):
             v_lay.addWidget(box)
+        self.lbl_query_info = QLabel("")
+        self.lbl_query_info.setProperty("class", "Muted")
+        self.lbl_query_info.setWordWrap(True)
+        v_lay.addWidget(self.lbl_query_info)
 
         # Tamaño estimado de la salida y espacio disponible
         self.lbl_estimate = ElidedLabel("")
@@ -314,18 +366,89 @@ class ConvertPage(ColumnsPage):
         self.lbl_estimate.setToolTip(
             "Se calcula con una muestra de filas de cada archivo: puede diferir del tamaño final alrededor de un 25 %."
         )
+        self.lbl_base_info = QLabel(BASE_INFO)
+        self.lbl_base_info.setProperty("class", "Muted")
+        self.lbl_base_info.setWordWrap(True)
+        v_lay.addWidget(self.lbl_base_info)
         lbl_plan = QLabel("Qué se va a escribir")
         lbl_plan.setProperty("class", "CardTitle")
         self.tbl_plan = PlanTable()
-        self.lbl_plan_empty = QLabel("Todavía no hay archivos incluidos. Marcá al menos uno en la lista de la izquierda.")
+        self.lbl_plan_empty = QLabel(NO_FILES)
         self.lbl_plan_empty.setProperty("class", "Muted")
         self.lbl_plan_empty.setWordWrap(True)
         v_lay.addWidget(self.lbl_estimate)
-        for widget in (self.w_csv_check, lbl_plan, self.tbl_plan, self.lbl_plan_empty):
+        self.btn_to_query = QPushButton("Ir a Consultar")
+        self.lbl_done = QLabel("")
+        self.lbl_done.setObjectName("lbl_query_status")  # mismos colores que el resultado en Consultar
+        self.lbl_done.setTextFormat(Qt.PlainText)
+        self.lbl_done.setWordWrap(True)
+        self.lbl_done.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.btn_open_done = QPushButton("Abrir carpeta")
+        self.w_done = QWidget()
+        self.w_done.setObjectName("InlineOpts")
+        done_lay = QHBoxLayout(self.w_done)
+        done_lay.setContentsMargins(0, 0, 0, 0)
+        done_lay.addWidget(self.lbl_done, 1)
+        done_lay.addWidget(self.btn_open_done, 0, Qt.AlignTop)
+        to_query = QWidget()
+        to_query.setObjectName("InlineOpts")
+        to_lay = QHBoxLayout(to_query)
+        to_lay.setContentsMargins(0, 0, 0, 0)
+        to_lay.addWidget(self.btn_to_query)
+        to_lay.addStretch(1)
+        for widget in (self.w_csv_check, lbl_plan, self.tbl_plan, self.lbl_plan_empty, to_query, self.w_done):
             self.add_footer(widget)
+        self.show_done("")
+        self.show_source()
         self.show_plan([])
 
-    def show_plan(self, rows: list[PlanRow]) -> None:
+    def from_query(self) -> bool:
+        return self.cmb_source.currentData() == "query"
+
+    def from_originals(self) -> bool:
+        return self.cmb_source.currentData() == "originals"
+
+    def output_format(self) -> str:
+        return "duckdb" if self.from_originals() else self.cmb_format.currentData() or "parquet"
+
+    def one_file(self) -> bool:
+        """Si todo va a un único archivo, que lleva el nombre escrito en la página."""
+        return self.cmb_source.currentData() != "files" or self.output_format() == "duckdb"
+
+    def show_source(self) -> None:
+        """Deja a la vista solo las opciones que valen para lo que se va a convertir y su formato."""
+        files, one, fmt = self.cmb_source.currentData() == "files", self.one_file(), self.output_format()
+        if self.txt_name.text() in DEFAULT_NAMES:
+            self.txt_name.setText(DEFAULT_NAMES[0 if self.from_query() else 1])
+        self.lbl_query_info.setText(QUERY_INFO if self.from_query() else ORIGINALS_INFO)
+        for widget, visible in (
+            (self.lbl_format, not self.from_originals()), (self.cmb_format, not self.from_originals()),
+            (self.w_name, one), (self.w_parquet_opts, fmt == "parquet"), (self.w_csv_opts, fmt == "csv"),
+            (self.w_csv_opts2, fmt == "csv"), (self.lbl_query_info, not files), (self.lbl_base_info, files and one),
+            (self.chk_verify, files), (self.chk_verify_full, files), (self.chk_profile, files),
+            (self.w_existing, not one), (self.chk_save_report, not one), (self.chk_receipt, not one),
+        ):
+            widget.setVisible(visible)
+        self.txt_out_dir.setPlaceholderText(
+            "Carpeta del primer archivo de la lista (opcional)" if one else "Misma carpeta de cada .qvd (opcional)"
+        )
+        self.btn_out_clear.setText("Quitar" if one else "Misma carpeta")
+
+    def show_done(self, text: str, state: str = "", folder: bool = False) -> None:
+        """Cómo terminó la última conversión de una consulta."""
+        self.w_done.setVisible(bool(text))
+        self.lbl_done.setText(text)
+        self.lbl_done.setProperty("estado", state)
+        self.lbl_done.style().unpolish(self.lbl_done)
+        self.lbl_done.style().polish(self.lbl_done)
+        self.btn_open_done.setVisible(folder)
+
+    def show_plan(self, rows: list[PlanRow], problem: str = "", to_query: bool = False, base: str = "") -> None:
+        """`problem`: por qué no hay nada para escribir. `to_query`: si se arregla en Consultar. `base`: cada renglón es
+        una tabla de esa base, y no un archivo."""
+        self.tbl_plan.horizontalHeaderItem(0).setText(f"Tabla en {base}" if base else PlanTable.HEADERS[0])
+        self.lbl_plan_empty.setText(problem or NO_FILES)
+        self.btn_to_query.setVisible(to_query)
         self.tbl_plan.setVisible(bool(rows))
         self.lbl_plan_empty.setVisible(not rows)
         self.tbl_plan.load(rows)

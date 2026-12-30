@@ -1,5 +1,14 @@
 # Cambios de ConversorQVD
 
+## 1.3.0 (30/12/2026)
+
+- **Consultar con filtros:** las consultas usan solo las filas que cumplen los filtros de **Preparar salida**. **La misma consulta puede dar otro resultado que en la 1.2.0** si un archivo tiene filtro. El resultado dice qué filtros se aplicaron, y con **Originales completos** se usan todas las filas, como antes. Los campos y las limpiezas elegidos no cambian las consultas. En la línea de comandos, `--query` sigue usando todas las filas.
+- **Convertir el resultado de una consulta:** **Convertir resultado**, en **Consultar**, o **Qué convertir → Resultado de la consulta**, en **Convertir**. Guarda todas las filas, con el formato y la carpeta elegidos. Si después de ejecutarla cambia la consulta, un filtro o un archivo, pide ejecutarla de nuevo; nunca convierte los archivos en su lugar.
+- **DuckDB como formato de salida:** los archivos incluidos van a una sola base `.duckdb`, con una tabla por archivo y los campos, nombres, filtros y limpiezas elegidos. Cada tabla se verifica contra el QVD y se vuelve a comprobar en la base. Si un archivo falla o se cancela, la base no se guarda y la anterior queda como estaba. Solo en la aplicación: las recetas y la línea de comandos siguen con Parquet y CSV.
+- **Originales, a DuckDB:** en **Qué convertir**, guarda en una base todos los archivos de la lista, completos y sin nada de **Preparar salida**.
+- **Bases abiertas en otro programa:** se avisa antes de empezar, y no al terminar de escribir.
+- **Motor:** módulo `base_duckdb.py`.
+
 ## 1.2.0 (30/12/2026)
 
 - **Seis secciones:** **Archivos**, **Explorar**, **Preparar salida**, **Consultar**, **Convertir** y **Resultados** reemplazan a las tres pestañas. Se pasa de una a otra en cualquier orden, también con `Ctrl+Tab`.

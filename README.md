@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 1.2.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.3.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -28,7 +28,8 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Usa los núcleos de cada PC:** comprime el ZIP en varios hilos (con zlib-ng) y limpia el HTML en varios procesos desde 4 núcleos lógicos. En una PC con un solo núcleo funciona igual, aunque tarda más. `--workers` limita cuántos usar.
 - **Exportar solo una parte:** elegí campos y filtrá filas con condiciones sobre fechas, números y textos, combinadas con Y, O, NO y paréntesis (`--columns`, `--exclude-columns`, `--filter`, `--filter-combine`). La salida termina en `_filtrado`.
 - **Cambiar campos:** otro nombre en la salida (`--rename`) y, en los campos que guardan número y texto, exportar el texto, el número o los dos (`--dual`).
-- **Consultar sin convertir:** SQL sobre uno o varios QVD (sección **Consultar** o `--query`), con consultas de ejemplo, cruces sugeridos y unión de archivos con los mismos campos. El resultado se exporta a Parquet, CSV o DuckDB. Las consultas no tienen acceso a otros archivos.
+- **Base DuckDB (en la aplicación):** todos los archivos incluidos en una sola base, con una tabla por archivo, o los originales completos. La base anterior se reemplaza solo si ningún archivo falló.
+- **Consultar sin convertir:** SQL sobre uno o varios QVD (sección **Consultar** o `--query`), con consultas de ejemplo, cruces sugeridos y unión de archivos con los mismos campos. En la aplicación, cada tabla respeta los filtros de filas de **Preparar salida**, salvo que se elija **Originales completos**. El resultado se convierte desde **Convertir** a Parquet o CSV, y también a una base DuckDB. Las consultas no tienen acceso a otros archivos.
 - **Recetas y automatización:** una receta (`.receta.json`) guarda los archivos, los campos, los filtros y las opciones de salida. Se repite desde la ventana o con `--recipe`, también desde una tarea programada. Si a un QVD le falta un campo de la receta, no se convierte y se avisa.
 - **Solo lo que cambió y constancia:** `--only-changed` omite los QVD que siguen iguales; `--receipt` deja una constancia con SHA-256, filas, filtros y nivel de verificación.
 - **Reglas de calidad:** qué tiene que cumplir cada campo (no está vacío, no se repite, está entre dos valores, está en una lista, tiene cierto largo…), con cuántas filas no cumplen, ejemplos e informe HTML. Distingue errores de avisos, y las reglas se guardan en la receta.
@@ -61,6 +62,7 @@ ConversorQVD/
 ├── graficos.py                # Histograma y valores más frecuentes
 ├── ventanas_datos.py          # Gráficos, comparación e información técnica
 ├── consultas.py               # Consultas SQL sobre los QVD, cruces y exportación
+├── base_duckdb.py             # Lote de QVD a una sola base DuckDB
 ├── corrector.py               # Corrector de consultas: qué está mal, dónde y cómo se arregla
 ├── panel_consulta.py          # Sección «Consultar»
 ├── navegacion.py              # Barra de secciones

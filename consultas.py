@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -35,6 +36,7 @@ import pyarrow.parquet as pq
 import conversor_qvd as cqvd
 import corrector
 import escritores
+import filtros
 import lector
 
 PREVIEW_ROWS = 1000
@@ -75,6 +77,7 @@ class Table:
     path: Path
     header: lector.QvdHeader
     columns: list[Column]
+    row_filter: Optional[filtros.RowFilter] = None  # filas que ven las consultas (None: todas)
 
     @property
     def rows(self) -> int:
@@ -102,8 +105,17 @@ def table_name(path: Path) -> str:
     return f"T_{name}" if name[0].isdigit() else name
 
 
-def make_tables(sources: Iterable[Path | lector.QvdHeader]) -> list[Table]:
+def table_names(paths: Iterable[Path]) -> list[str]:
+    """Los nombres que `make_tables` les da a esos archivos."""
+    taken: set[str] = set()
+    return [_unique(table_name(p), taken) for p in paths]
+
+
+def make_tables(
+    sources: Iterable[Path | lector.QvdHeader], row_filters: Optional[dict[Path, filtros.RowFilter]] = None
+) -> list[Table]:
     """Una tabla por QVD, con nombres que no se repiten. Lee solo las cabeceras."""
+    row_filters = row_filters or {}
     tables, taken = [], set()
     for source in sources:
         header = source if isinstance(source, lector.QvdHeader) else lector.parse_qvd_header(source)
@@ -117,7 +129,7 @@ def make_tables(sources: Iterable[Path | lector.QvdHeader]) -> list[Table]:
             if col.source in duals and extra.casefold() not in names:
                 names.add(extra.casefold())
                 columns.insert(columns.index(col) + 1, Column(extra, col.source, number=True, type="double"))
-        tables.append(Table(_unique(table_name(header.path), taken), header.path, header, columns))
+        tables.append(Table(_unique(table_name(header.path), taken), header.path, header, columns, row_filters.get(header.path)))
     return tables
 
 
@@ -263,8 +275,13 @@ class _Source:
     resultado incompleto sin ningún error.
     """
 
-    def __init__(self, table: Table, wanted: set[str], check: Callable[[], None], progress: Progress) -> None:
+    def __init__(
+        self, table: Table, wanted: set[str], check: Callable[[], None], progress: Progress,
+        matched: Optional[np.ndarray] = None,
+    ) -> None:
         self.table, self._check, self._progress = table, check, progress
+        self._matched = matched  # números de las filas que cumplen el filtro (None: todas)
+        self.rows = table.rows if matched is None else len(matched)
         chosen = [c for c in table.columns if c.name in wanted]
         if not chosen and table.columns:  # «count(*)» no nombra campos: alcanza con el más liviano
             size = {f.name: f.length for f in table.header.fields}
@@ -303,9 +320,9 @@ class _Source:
             yield lector.materialize_column_chunk(self._numbers[col.header.name], idx)
 
     def batches(self) -> Iterator[pa.RecordBatch]:
-        done, total = 0, self.table.rows
+        done, total = 0, self.rows
         size = lector.choose_chunk_rows(self.reader.columns, CHUNK_MB)
-        for batch in self.reader.batches(chunk_rows=size, schema=self.schema, derive=self._derive):
+        for batch in self.reader.batches(self._matched, chunk_rows=size, schema=self.schema, derive=self._derive):
             self._check()
             yield batch
             done += batch.num_rows
@@ -364,29 +381,49 @@ def _clean_leftovers(parent: Path) -> None:
 
 
 @contextmanager
+def _temp_folder(parent: Optional[Path] = None) -> Iterator[Path]:
+    """Carpeta temporal nueva. Si el programa se corta, la borra el próximo que use la misma ubicación."""
+    _clean_leftovers(parent or Path(tempfile.gettempdir()))
+    temp = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=parent))
+    try:
+        with (temp / IN_USE).open("w"):
+            yield temp
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+@contextmanager
 def _sandbox(temp_parent: Optional[Path] = None) -> Iterator[duckdb.DuckDBPyConnection]:
     """Conexión en memoria sin acceso a archivos, a internet ni a las variables del programa.
 
     DuckDB deja usar su carpeta temporal aun con el acceso bloqueado: por eso es una nueva y vacía.
     """
-    _clean_leftovers(temp_parent or Path(tempfile.gettempdir()))
-    temp = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=temp_parent))
-    con = mark = None
-    try:
-        mark = (temp / IN_USE).open("w")
+    with _temp_folder(temp_parent) as temp:
         con = duckdb.connect(config={"temp_directory": str(temp), "memory_limit": f"{memory_limit() >> 20}MiB"})
-        for option in (
-            "autoinstall_known_extensions=false", "autoload_known_extensions=false", "allow_community_extensions=false",
-            "python_enable_replacements=false", "enable_external_access=false", "lock_configuration=true",
-        ):
-            con.execute(f"SET {option}")
-        yield con
-    finally:
-        if con is not None:
+        try:
+            for option in (
+                "autoinstall_known_extensions=false", "autoload_known_extensions=false", "allow_community_extensions=false",
+                "python_enable_replacements=false", "enable_external_access=false", "lock_configuration=true",
+            ):
+                con.execute(f"SET {option}")
+            yield con
+        finally:
             con.close()
-        if mark is not None:
-            mark.close()
-        shutil.rmtree(temp, ignore_errors=True)
+
+
+def _matching_rows(table: Table, cancel: threading.Event, progress: Progress) -> Optional[np.ndarray]:
+    """Filas que cumplen el filtro de la tabla, o None si no tiene. Un filtro inválido corta la consulta."""
+    if table.row_filter is None:
+        return None
+    try:
+        rows = filtros.count_rows(
+            table.path, table.row_filter, cancel, lambda _f, text: progress(f"Filtrando {table.name}: {text}")
+        )
+    except filtros.FilterError as exc:
+        raise QueryError(f"No se pudo aplicar el filtro de {table.name}. {exc}") from exc
+    if rows is None:
+        raise cqvd.ConversionCancelledError("Consulta cancelada.")
+    return rows
 
 
 @dataclass
@@ -395,6 +432,7 @@ class _Running:
     schema: pa.Schema
     bigints: list[int]  # posiciones de los totales de 128 bits, que se entregan como enteros de 64
     notices: list[str]
+    filtered: list[str]  # tablas usadas a las que se les aplicó un filtro
 
     def batches(self) -> Iterator[pa.RecordBatch]:
         for batch in self.reader:
@@ -450,7 +488,8 @@ def _running(
                 by_name = {t.name: t for t in tables}
                 with cqvd._interrupt_on_cancel(con, cancel):
                     for name, columns in needed.items():
-                        sources.append(_Source(by_name[name], columns, check, progress))
+                        matched = _matching_rows(by_name[name], cancel, progress)
+                        sources.append(_Source(by_name[name], columns, check, progress, matched))
                         if len(needed) == 1:
                             con.register(name, sources[-1])
                             continue
@@ -460,7 +499,7 @@ def _running(
                         con.register(raw, sources[-1])
                         con.execute(
                             f"CREATE TEMP VIEW {ident(name)} AS SELECT s.* FROM {raw} s "
-                            f"POSITIONAL JOIN (SELECT NULL::BOOLEAN AS __z FROM range({by_name[name].rows}))"
+                            f"POSITIONAL JOIN (SELECT NULL::BOOLEAN AS __z FROM range({sources[-1].rows}))"
                         )
                     progress("Resolviendo la consulta…")
                     relation = con.sql(sql)
@@ -472,7 +511,8 @@ def _running(
                         pa.field(_unique(f.name, taken), pa.int64() if i in bigints else f.type)
                         for i, f in enumerate(reader.schema)
                     ]
-                    run = _Running(reader, pa.schema(fields), bigints, _type_notices(sources))
+                    run = _Running(reader, pa.schema(fields), bigints, _type_notices(sources),
+                                   [s.table.name for s in sources if s.table.row_filter is not None])
                     yield run
             finally:
                 # El lector del resultado retiene los archivos: se suelta antes de cerrar la conexión y los QVD.
@@ -530,6 +570,7 @@ class Preview:
     more: bool  # hay más filas que las que se muestran
     seconds: float
     notices: list[str] = field(default_factory=list)
+    filtered: list[str] = field(default_factory=list)
 
 
 def _plain(value: Any) -> Any:
@@ -552,7 +593,8 @@ def preview(
             if len(rows) > limit:
                 break
         names, types, notices = run.schema.names, [str(f.type) for f in run.schema], run.notices
-    return Preview(names, types, rows[:limit], len(rows) > limit, time.perf_counter() - start, notices)
+        filtered = run.filtered
+    return Preview(names, types, rows[:limit], len(rows) > limit, time.perf_counter() - start, notices, filtered)
 
 
 @dataclass
@@ -563,6 +605,7 @@ class Exported:
     size: int
     seconds: float
     notices: list[str] = field(default_factory=list)
+    filtered: list[str] = field(default_factory=list)
 
 
 class _DuckWriter:
@@ -575,15 +618,22 @@ class _DuckWriter:
         target = ident(name)
         self.con.register("lote_actual", pa.Table.from_batches([], schema=schema))
         self.con.execute(f"CREATE TABLE {target} AS SELECT * FROM lote_actual")
-        rows = 0
+        # La suma de las huellas de las filas, antes y después de guardar, detecta cualquier valor cambiado.
+        names = [f"c{i}" for i in range(len(schema))]
+        alias = f"t({', '.join(names)})"
+        summary = f"SELECT count(*), coalesce(sum(hash({', '.join(names)})::HUGEINT), 0) FROM"
+        rows = marks = 0
         for batch in batches:
             self.con.register("lote_actual", pa.Table.from_batches([batch]))
             self.con.execute(f"INSERT INTO {target} SELECT * FROM lote_actual")
+            marks += int(self.con.execute(f"{summary} lote_actual AS {alias}").fetchall()[0][1])
             rows += batch.num_rows
         self.con.unregister("lote_actual")
-        stored = self.con.execute(f"SELECT count(*) FROM {target}").fetchall()[0][0]
+        stored, stored_marks = self.con.execute(f"{summary} {target} AS {alias}").fetchall()[0]
         if stored != rows:
             raise QueryError(f"{name}: se guardaron {stored} filas de {rows}.")
+        if int(stored_marks) != marks:
+            raise QueryError(f"{name}: lo guardado no coincide con lo leído. No se guardó la base.")
         return rows
 
     def close(self) -> None:
@@ -609,6 +659,14 @@ def _replacing(path: Path, tables: list[Table]) -> Iterator[Path]:
     if any(path.resolve() == t.path.resolve() for t in tables):
         raise QueryError("La salida no puede reemplazar a uno de los QVD.")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".duckdb" and path.exists():
+        # Se sabe ahora y no después de escribir todo. Un .wal ajeno se aplicaría sobre la base nueva y la dañaría.
+        if path.with_name(path.name + ".wal").exists():
+            raise QueryError(f"{path.name} tiene cambios sin terminar de guardar. Cerrala en el programa que la usa.")
+        try:
+            path.open("r+b").close()
+        except PermissionError:
+            raise QueryError(f"No se puede reemplazar {path.name}: está abierta en otro programa o es de solo lectura.") from None
     partial = path.with_name(f"{path.name}.parcial")
     leftovers = (partial, partial.with_name(partial.name + ".wal"))
     for p in leftovers:
@@ -634,7 +692,7 @@ def export(
             nested = [f.name for f in run.schema if pa.types.is_nested(f.type)]
             if kind == "csv" and nested:
                 raise QueryError(f"Un CSV no admite listas: convertí a texto {', '.join(nested)} o guardá en Parquet.")
-            columns, notices = len(run.schema), run.notices
+            columns, notices, filtered = len(run.schema), run.notices, run.filtered
 
             def counted() -> Iterator[pa.RecordBatch]:
                 done = 0
@@ -666,13 +724,13 @@ def export(
                     writer.close()
                 if kind == "parquet" and pq.read_metadata(partial).num_rows != rows:
                     raise QueryError("El Parquet no tiene la cantidad de filas esperada: no se guardó.")
-    return Exported(path, rows, columns, path.stat().st_size, time.perf_counter() - start, notices)
+    return Exported(path, rows, columns, path.stat().st_size, time.perf_counter() - start, notices, filtered)
 
 
 def export_database(
     tables: list[Table], path: Path, cancel: Optional[threading.Event] = None, progress: Optional[Progress] = None
 ) -> Exported:
-    """Guarda cada QVD completo como una tabla de un archivo .duckdb."""
+    """Guarda cada QVD completo, sin filtros, como una tabla de un archivo .duckdb."""
     start = time.perf_counter()
     if output_kind(path)[0] != "duckdb":
         raise QueryError("El archivo tiene que terminar en .duckdb.")

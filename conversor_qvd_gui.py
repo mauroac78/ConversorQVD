@@ -99,6 +99,7 @@ if str(_APP_DIR) not in sys.path:
 
 import actualizacion  # noqa: E402
 import analisis  # noqa: E402
+import base_duckdb  # noqa: E402
 import ayudas_qt  # noqa: E402
 from ayudas_qt import ElidedLabel  # noqa: E402
 import calidad  # noqa: E402
@@ -165,6 +166,7 @@ STATUS_TEXT = {
     "ERROR": ("Error", "{n} con error"),
     "CANCELLED": ("Cancelado", "{n} cancelado(s)"),
     "NO_ROWS": ("Sin filas", "{n} sin filas que cumplan el filtro"),
+    base_duckdb.NOT_SAVED: ("Sin guardar", "{n} sin guardar"),
 }
 
 
@@ -741,6 +743,11 @@ class HelpDialog(QDialog):
                   dobles automáticas (<i>En texto / saltos de línea</i>) para que los Enter dentro
                   de una nota larga <b>no rompan las filas</b>. Debajo de las opciones, la aplicación
                   avisa si el separador elegido aparece dentro de los textos y sugiere otro.</li>
+                  <li><b>Base DuckDB (.duckdb):</b> una sola base con una tabla por archivo. Si un archivo falla, la
+                  base no se guarda y la anterior queda como estaba.</li>
+                  <li>En <b>Qué convertir</b> también se puede elegir el <b>resultado de la consulta</b> o los
+                  <b>originales, a DuckDB</b>: todos los archivos de la lista completos, sin nada de <i>Preparar
+                  salida</i>.</li>
                   <li><b>Qué se va a escribir</b> muestra cada archivo que se va a generar, si ya existe uno con ese
                   nombre, el <b>tamaño estimado</b> y el espacio libre en el disco.</li>
                 </ul>
@@ -763,8 +770,11 @@ class HelpDialog(QDialog):
             <p style="margin-top:4px;">En la sección <i>Consultar</i>, cada archivo de la lista es una tabla y se puede
             consultar con SQL. <b>Ejemplos</b> escribe consultas frecuentes: contar por campo, buscar duplicados, cruzar dos
             archivos, unir varios con los mismos campos, convertir tipos o numerar y acumular filas. Si la consulta tiene un
-            error, lo marca y, cuando sabe cómo se arregla, ofrece <b>Corregir</b>. Se muestran las primeras 1.000 filas; <b>Exportar</b> guarda todas
-            en Parquet, CSV o una base DuckDB. Los filtros y campos elegidos en <i>Preparar salida</i> no se aplican. Una
+            error, lo marca y, cuando sabe cómo se arregla, ofrece <b>Corregir</b>. Se muestran las primeras 1.000 filas; <b>Convertir resultado</b> las guarda
+            todas con el formato y la carpeta de <i>Convertir</i>, y <b>Exportar</b>, en el archivo que elijas,
+            en Parquet, CSV o una base DuckDB. Las consultas usan solo las filas que cumplen
+            los filtros de <i>Preparar salida</i>; para usar todas, elegí <b>Originales completos</b>. Los campos y las
+            limpiezas elegidos ahí no se aplican. Una
             consulta solo puede leer los archivos de la lista.</p>
 
             <h3 style="color:%TEXTO%; margin-bottom:4px;">Atajos de teclado</h3>
@@ -1006,12 +1016,12 @@ class BatchWorker(QThread):
 
         t0 = time.perf_counter()
         results: list[dict[str, Any]] = []
-        total = len(self.tasks)
 
         try:
-            for idx, item in enumerate(self.tasks):
+            if self.options["output_format"] == "duckdb" and not self.options["inspect_only"]:
+                results = self._build_database()
+            for idx, item in enumerate(self.tasks if not results else ()):
                 qvd_path: Path = item["path"]
-                clean_cols: limpieza.Specs = item["clean_cols"]
                 if self.cancel_event.is_set():
                     results.append(
                         {
@@ -1024,56 +1034,8 @@ class BatchWorker(QThread):
                     )
                     continue
 
-                self.file_started.emit(idx, total, qvd_path.name)
-
-                def _on_prog(payload: dict[str, Any], _idx: int = idx) -> None:
-                    self.file_progress.emit(_idx, total, payload)
-
-                t_file = time.perf_counter()
-                try:
-                    res = cqvd.process_qvd_file(
-                        qvd_path=qvd_path,
-                        output_dir=self.options["output_dir"],
-                        compression=self.options["compression"],
-                        target_chunk_mb=self.options["target_chunk_mb"],
-                        inspect_only=self.options["inspect_only"],
-                        skip_existing=self.options["skip_existing"],
-                        skip_verify=self.options["skip_verify"],
-                        skip_profile=self.options["skip_profile"],
-                        verify_samples=self.options["verify_samples"],
-                        verify_full=self.options["verify_full"],
-                        save_report=self.options["save_report"],
-                        clean_html_auto=False,
-                        clean_html_cols=clean_cols,
-                        progress_callback=_on_prog,
-                        cancel_event=self.cancel_event,
-                        output_format=self.options["output_format"],
-                        csv_sep=self.options["csv_sep"],
-                        csv_compression=self.options["csv_compression"],
-                        csv_quoting=self.options["csv_quoting"],
-                        output_stem=item.get("output_stem"),
-                        export_cols=item.get("export_cols"),
-                        row_filter=item.get("row_filter"),
-                        renames=item.get("renames"),
-                        dual_modes=item.get("duals"),
-                        only_changed=self.options["only_changed"],
-                        save_receipt=self.options["save_receipt"],
-                    )
-                except Exception as exc:
-                    res = {
-                        "qvd_path": str(qvd_path),
-                        "output_format": self.options["output_format"],
-                        "inspect_only": self.options["inspect_only"],
-                        "status": "PERMISSION_ERROR" if isinstance(exc, PermissionError) else "ERROR",
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "user_message": cqvd.describe_error(exc),
-                        "elapsed_seconds": time.perf_counter() - t_file,
-                    }
-                    self.log_line.emit(f"[ERROR] {qvd_path.name}: {res['user_message']}")
-                    self.log_line.emit("Detalle técnico:\n" + traceback.format_exc().rstrip())
-
-                results.append(res)
-                self.file_finished.emit(idx, res)
+                results.append(self._convert(idx, self.options))
+                self.file_finished.emit(idx, results[-1])
         finally:
             stream.flush()
             sys.stdout = orig_out
@@ -1081,6 +1043,84 @@ class BatchWorker(QThread):
 
         elapsed = time.perf_counter() - t0
         self.batch_finished.emit(results, elapsed)
+
+    def _build_database(self) -> list[dict[str, Any]]:
+        """Todos los archivos a una sola base. Cada uno pasa antes por un Parquet temporal."""
+        options = {
+            **self.options, "output_format": "parquet", "compression": "snappy", "skip_existing": False,
+            "only_changed": False, "save_receipt": False, "save_report": False,
+        }
+        total, share = len(self.tasks), 0.85  # el resto del avance de cada archivo es la copia a su tabla
+
+        def progress(idx: int, frac: float, text: str) -> None:
+            self.file_progress.emit(idx, total, {
+                "file": self.tasks[idx]["path"].name, "stage": "database", "pct": share + (1 - share) * frac, "message": text,
+            })
+
+        results = base_duckdb.build(
+            self.options["database"], [task["table"] for task in self.tasks],
+            lambda idx, folder: self._convert(idx, {**options, "output_dir": folder}, share),
+            self.file_finished.emit, self.cancel_event.is_set, progress,
+        )
+        done = len(results)
+        for idx, task in enumerate(self.tasks):
+            if idx >= done:
+                results.append({"status": "CANCELLED", "error": "Cancelado antes de iniciar archivo.", "elapsed_seconds": 0.0})
+            results[idx].setdefault("qvd_path", str(task["path"]))
+        return results
+
+    def _convert(self, idx: int, options: dict[str, Any], share: float = 1.0) -> dict[str, Any]:
+        """Convierte un archivo. Un error queda en el resultado, para que siga el resto del lote."""
+        item, total = self.tasks[idx], len(self.tasks)
+        qvd_path: Path = item["path"]
+        self.file_started.emit(idx, total, qvd_path.name)
+
+        def _on_prog(payload: dict[str, Any]) -> None:
+            self.file_progress.emit(idx, total, {**payload, "pct": payload.get("pct", 0.0) * share})
+
+        t_file = time.perf_counter()
+        try:
+            return cqvd.process_qvd_file(
+                qvd_path=qvd_path,
+                output_dir=options["output_dir"],
+                compression=options["compression"],
+                target_chunk_mb=options["target_chunk_mb"],
+                inspect_only=options["inspect_only"],
+                skip_existing=options["skip_existing"],
+                skip_verify=options["skip_verify"],
+                skip_profile=options["skip_profile"],
+                verify_samples=options["verify_samples"],
+                verify_full=options["verify_full"],
+                save_report=options["save_report"],
+                clean_html_auto=False,
+                clean_html_cols=item["clean_cols"],
+                progress_callback=_on_prog,
+                cancel_event=self.cancel_event,
+                output_format=options["output_format"],
+                csv_sep=options["csv_sep"],
+                csv_compression=options["csv_compression"],
+                csv_quoting=options["csv_quoting"],
+                output_stem=item.get("output_stem"),
+                export_cols=item.get("export_cols"),
+                row_filter=item.get("row_filter"),
+                renames=item.get("renames"),
+                dual_modes=item.get("duals"),
+                only_changed=options["only_changed"],
+                save_receipt=options["save_receipt"],
+            )
+        except Exception as exc:
+            res = {
+                "qvd_path": str(qvd_path),
+                "output_format": options["output_format"],
+                "inspect_only": options["inspect_only"],
+                "status": "PERMISSION_ERROR" if isinstance(exc, PermissionError) else "ERROR",
+                "error": f"{type(exc).__name__}: {exc}",
+                "user_message": cqvd.describe_error(exc),
+                "elapsed_seconds": time.perf_counter() - t_file,
+            }
+            self.log_line.emit(f"[ERROR] {qvd_path.name}: {res['user_message']}")
+            self.log_line.emit("Detalle técnico:\n" + traceback.format_exc().rstrip())
+            return res
 
 
 class AutoDetectWorker(QThread):
@@ -1427,6 +1467,10 @@ class MainWindow(QMainWindow):
         self._batch_no = 0
         self._count_item: Optional[QvdFileItem] = None
         self._query_kind = ""  # «ver», «exportar» o «base» mientras corre una consulta
+        self._tables_cache: list[consultas.Table] = []  # tablas de los originales, para el plan de Convertir
+        self._query_run: Optional[dict[str, Any]] = None  # última consulta ejecutada: qué la define y qué dio
+        self._query_saved: Optional[dict[str, Any]] = None  # último resultado convertido desde Convertir
+        self._query_unfiltered = False  # se eligió no aplicar los filtros cargados
         self._query_status: Optional[dict[str, str]] = None  # último cierre, para la barra inferior
         self._panel_item: Optional[QvdFileItem] = None
         self._panel_kinds: dict[str, str] = {}
@@ -1520,6 +1564,9 @@ class MainWindow(QMainWindow):
         self.query_panel.run_requested.connect(self._run_query)
         self.query_panel.export_requested.connect(self._export_query)
         self.query_panel.database_requested.connect(self._export_database)
+        self.query_panel.btn_convert.clicked.connect(self._go_convert_query)
+        self.query_panel.editor.textChanged.connect(self._sync_query_result)
+        self.query_panel.cmb_rows.currentIndexChanged.connect(self._sync_query_result)
         self.tab_files = ayudas_qt.scrollable(self.files_page)
         self.tab_fields = ayudas_qt.scrollable(self.fields_card)
         self.tab_convert = ayudas_qt.scrollable(self._build_convert_page())
@@ -1607,7 +1654,7 @@ class MainWindow(QMainWindow):
         self.btn_convert = QPushButton("Convertir a Parquet")
         iconos.set_icon(self.btn_convert, "ejecutar", tema.ACTION_TEXT)
         self.btn_convert.setObjectName("PrimaryBtn")
-        self.btn_convert.clicked.connect(lambda: self.start_batch(inspect_only=False))
+        self.btn_convert.clicked.connect(self._convert)
 
         # Lleva a la sección que sigue; no hace falta usarlo para convertir.
         self.btn_next = QPushButton("")
@@ -1718,8 +1765,8 @@ class MainWindow(QMainWindow):
 
     def _toggle_side_panel(self) -> None:
         """Oculta o muestra la lista de archivos. La selección y las casillas no cambian."""
-        if self.tabs.currentIndex() == QUERY:
-            return  # ahí está la lista de tablas
+        if self.btn_side.isHidden():
+            return  # la sección no usa la lista
         inside = self.side_panel.isAncestorOf(self.focusWidget()) if self.focusWidget() is not None else False
         self._side_hidden = not self._side_hidden
         if inside:
@@ -1727,7 +1774,8 @@ class MainWindow(QMainWindow):
         self._show_side_panel()
 
     def _show_side_panel(self) -> None:
-        query = self.tabs.currentIndex() == QUERY  # ahí ocupa su lugar la lista de tablas
+        # En Consultar ocupa su lugar la lista de tablas; al convertir una consulta, los archivos marcados no cuentan.
+        query = self.tabs.currentIndex() == QUERY or (self.tabs.currentIndex() == CONVERT and not self._from_files())
         self.side_panel.setVisible(not query and not self._side_hidden)
         self.btn_side.setVisible(not query)
         self.files_page.set_list_visible(not self._side_hidden)
@@ -1809,6 +1857,8 @@ class MainWindow(QMainWindow):
             self._show_result_of_item()
 
     def _go_next(self) -> None:
+        if self.tabs.currentIndex() != EXPLORE:
+            self._set_source("files")  # se viene de elegir archivos: es lo que se va a convertir
         self.tabs.setCurrentIndex(PREPARE if self.tabs.currentIndex() == EXPLORE else CONVERT)
 
     def _update_bottom_bar(self, busy: Optional[bool] = None) -> None:
@@ -1819,7 +1869,7 @@ class MainWindow(QMainWindow):
         for widget, visible in (
             (self.progress_bar, busy),
             (self.lbl_note, not busy),
-            (self.btn_inspect, section in (FILES, CONVERT)),
+            (self.btn_inspect, section == FILES or (section == CONVERT and self._from_files())),
             (self.btn_convert, section == CONVERT),
             (self.btn_next, section in (FILES, EXPLORE, PREPARE)),
             (self.btn_cancel, busy),
@@ -1835,6 +1885,7 @@ class MainWindow(QMainWindow):
         self.txt_field_filter.clear()
         self.txt_res_filter.clear()
         self._clear_all_files()
+        self._set_source("files")
         self.tabs.setCurrentIndex(FILES)
 
     def _clear_results(self) -> None:
@@ -1908,7 +1959,6 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+B"), self, activated=self._toggle_side_panel)
         for keys in ("Ctrl+Return", "Ctrl+Enter"):  # ejecuta la acción principal de la pestaña que se ve
             QShortcut(QKeySequence(keys), self, activated=self._run_main_action)
-        self.btn_convert.setToolTip("Convertir los archivos incluidos (Ctrl+Enter)")
         QShortcut(QKeySequence("Del"), self.tbl_files, activated=self.btn_remove_file.click, context=Qt.WidgetShortcut)
         self.btn_remove_file.setToolTip("Quitar de la lista el archivo seleccionado (Supr)")
 
@@ -2272,7 +2322,7 @@ class MainWindow(QMainWindow):
             "chk_receipt", "chk_save_report", "chk_skip_existing", "chk_verify", "chk_verify_full",
             "cmb_compression", "cmb_csv_compression", "cmb_csv_quoting", "cmb_csv_sep", "cmb_format",
             "lbl_estimate", "lbl_sep_check", "lbl_sep_error", "txt_csv_sep_custom", "txt_out_dir", "w_csv_check",
-            "w_csv_opts", "w_csv_opts2", "w_parquet_opts", "tbl_plan",
+            "w_csv_opts", "w_csv_opts2", "w_parquet_opts", "tbl_plan", "cmb_source",
         ):
             setattr(self, name, getattr(page, name))
         self._suggested_sep: Optional[str] = None
@@ -2282,6 +2332,10 @@ class MainWindow(QMainWindow):
         self.btn_use_sep.clicked.connect(self._apply_suggested_sep)
         self.btn_scan_ctl.clicked.connect(self._toggle_delim_scan)
         self.btn_out_dir.clicked.connect(self._pick_output_dir)
+        self.cmb_source.currentIndexChanged.connect(self._on_source_changed)
+        page.txt_name.textChanged.connect(self._schedule_estimate)
+        page.btn_to_query.clicked.connect(lambda: self.tabs.setCurrentIndex(QUERY))
+        page.btn_open_done.clicked.connect(self._open_query_folder)
         self.txt_out_dir.textChanged.connect(self._schedule_estimate)
         for combo in (self.cmb_format, self.cmb_compression, self.cmb_csv_compression, self.cmb_csv_quoting):
             combo.currentIndexChanged.connect(self._schedule_estimate)
@@ -2678,12 +2732,8 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def _on_format_changed(self) -> None:
-        fmt = self.cmb_format.currentData() or "parquet"
-        is_csv = fmt == "csv"
-        self.w_parquet_opts.setVisible(not is_csv)
-        self.w_csv_opts.setVisible(is_csv)
-        self.w_csv_opts2.setVisible(is_csv)
-        self.btn_convert.setText("Convertir a CSV" if is_csv else "Convertir a Parquet")
+        self.convert_page.show_source()
+        self._sync_convert_button()
         self._reset_status()
         self._schedule_delim_scan()
 
@@ -2849,11 +2899,26 @@ class MainWindow(QMainWindow):
             text = _plural("{n} tabla(s) para consultar.", len(self.items))
         elif not self.items:
             text = "Agregá archivos .qvd o una carpeta (o arrastralos aquí) para comenzar."
+        elif self.tabs.currentIndex() == CONVERT and not self._from_files():
+            if self._query_saved is not None:
+                self._show_status(**self._query_saved["status"])
+                return
+            path, problem = self._single_target()
+            if self._from_query():
+                problem = self._query_problem(files=True) or problem
+                text = "Todavía no hay un resultado para convertir." if problem else f"Se va a guardar el resultado en {path.name}."
+            else:
+                text = problem or _plural(f"Se van a guardar {{n}} archivo(s) completo(s) en {path.name}.", len(self.items))
         elif not included:
             text = "Marcá al menos un archivo para convertir."
         elif self.tabs.currentIndex() == CONVERT:
-            kind = "CSV" if self._is_csv() else "Parquet"
-            text = _plural(f"Se {'va' if len(included) == 1 else 'van'} a escribir {{n}} archivo(s) {kind}.", len(included))
+            verb = "Se va" if len(included) == 1 else "Se van"
+            if self._one_base():
+                path, problem = self._single_target()
+                text = problem or _plural(f"{verb} a guardar {{n}} tabla(s) en {path.name}.", len(included))
+            else:
+                kind = "CSV" if self._is_csv() else "Parquet"
+                text = _plural(f"{verb} a escribir {{n}} archivo(s) {kind}.", len(included))
             counts = [it.header.no_of_records if it.active_filter is None else len(it.matched) if it.matched is not None else None
                       for it in included]
             note = _plural("{n} fila(s)", sum(n for n in counts if n is not None)) if None not in counts else "Hay filtros sin contar"
@@ -3261,6 +3326,8 @@ class MainWindow(QMainWindow):
     def _build_recipe(self, name: str) -> recetas.Recipe:
         """Receta con los archivos incluidos y las opciones a la vista. Lanza ValueError si el separador no sirve."""
         out = self._output_settings()
+        if out["output_format"] not in cqvd.VALID_FORMATS:
+            raise ValueError("Las recetas guardan conversiones a Parquet o CSV. Elegí uno de esos formatos en Convertir.")
         if self._is_csv():
             out["csv_sep"] = self._resolve_selected_csv_sep()
         folder = self.txt_out_dir.text().strip().strip('"')
@@ -4228,24 +4295,215 @@ class MainWindow(QMainWindow):
                 self.query_panel.set_tables([])
                 self.query_panel.show_message(cqvd.describe_error(exc), "error")
             self._query_status = None
+        self.query_panel.set_filters({
+            it.header.path: "; ".join(filtros.describe(it.active_filter, it.kinds))
+            for it in self.items if it.active_filter is not None
+        })
+        self._sync_query_result()
+
+    # -- convertir el resultado de una consulta ---------------------------
+
+    def _from_query(self) -> bool:
+        return self.convert_page.from_query()
+
+    def _from_files(self) -> bool:
+        return self.cmb_source.currentData() == "files"
+
+    def _set_source(self, source: str) -> None:
+        self.cmb_source.setCurrentIndex(self.cmb_source.findData(source))
+
+    def _on_source_changed(self) -> None:
+        self.convert_page.show_source()
+        self._show_side_panel()
+        self._update_bottom_bar()
+        self._update_delim_check()
+        self._schedule_estimate()
+        self._reset_status()
+
+    def _query_identity(self, sql: str) -> tuple:
+        """Lo que define el resultado de una consulta. Si algo de esto cambia, hay que ejecutarla de nuevo."""
+        use = self.query_panel.use_filters()
+        return sql.strip(), use, tuple((it.path, it.active_filter if use else None) for it in self.items)
+
+    def _query_problem(self, files: bool = False) -> str:
+        """Por qué el último resultado no se puede convertir, o "" si sigue vigente. `files`: mira también el disco."""
+        run = self._query_run
+        if run is None:
+            return "Todavía no hay un resultado: ejecutá una consulta en Consultar."
+        sql, use, sources = self._query_identity(self.query_panel.editor.toPlainText())
+        old_sql, old_use, old_sources = run["identity"]
+        if sql != old_sql:
+            return "La consulta cambió desde que se ejecutó."
+        if use != old_use:
+            return "Cambió la elección entre filas filtradas y originales desde que se ejecutó la consulta."
+        if sources != old_sources:
+            return "Cambiaron los filtros o los archivos de la lista desde que se ejecutó la consulta."
+        if files and [self._scan_key(it.path) for it in self.items] != run["stamps"]:
+            return "Uno de los archivos cambió en el disco desde que se ejecutó la consulta."
+        return ""
+
+    def _sync_query_result(self) -> None:
+        problem = self._query_problem()
+        self.query_panel.set_result(not problem, problem if self._query_run is not None else "")
+
+    def _go_convert_query(self) -> None:
+        self._set_source("query")
+        self.tabs.setCurrentIndex(CONVERT)
+
+    def _one_base(self) -> bool:
+        """Los archivos incluidos van a una sola base DuckDB."""
+        return self._from_files() and self.convert_page.output_format() == "duckdb"
+
+    def _single_target(self) -> tuple[Optional[Path], str]:
+        """Archivo donde se guarda todo, cuando la salida es una sola, o el motivo por el que no se puede."""
+        fmt, compression = self.convert_page.output_format(), self.cmb_csv_compression.currentData() or "none"
+        suffix = f".{fmt}" if fmt != "csv" else next(s for s, c in consultas.CSV_SUFFIXES.items() if c == compression)
+        name = self.convert_page.txt_name.text().strip()
+        if name.lower().endswith(suffix):
+            name = name[: -len(suffix)].rstrip()
+        if not name:
+            return None, "Escribí un nombre para el archivo."
+        if re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith("."):
+            return None, 'El nombre del archivo no puede tener < > : " / \\ | ? * ni terminar en punto.'
+        raw = self.txt_out_dir.text().strip().strip('"')
+        if not raw and not self.items:
+            return None, "Elegí la carpeta de salida."
+        first = next((it for it in self.items if it.included or not self._from_files()), None)
+        return (Path(raw) if raw else first.path.parent if first is not None else Path()) / f"{name}{suffix}", ""
+
+    def _sync_convert_button(self) -> None:
+        query, fmt = self._from_query(), self.convert_page.output_format()
+        self.btn_convert.setText(
+            "Convertir resultado" if query else {"csv": "Convertir a CSV", "duckdb": "Convertir a DuckDB"}.get(fmt, "Convertir a Parquet")
+        )
+        self.btn_convert.setToolTip(
+            "Guardar el resultado completo de la consulta (Ctrl+Enter)" if query
+            else "Convertir los archivos incluidos (Ctrl+Enter)" if self._from_files()
+            else "Guardar todos los archivos de la lista, completos (Ctrl+Enter)"
+        )
+        ready = (
+            not self._query_problem() if query else any(it.included or not self._from_files() for it in self.items)
+        ) and (not self.convert_page.one_file() or self._single_target()[0] is not None)
+        self.btn_convert.setEnabled(ready and not self._is_busy())
+
+    def _refresh_query_plan(self) -> None:
+        """Convertir, cuando lo elegido es el resultado de una consulta."""
+        self._show_query_plan()
+        self._reset_status()
+
+    def _show_query_plan(self) -> None:
+        path, problem = self._single_target()
+        stale = self._query_problem(files=True) if self._from_query() else ""
+        saved = self._query_saved
+        if saved is not None and (stale or saved["path"] != path):
+            saved = self._query_saved = None  # lo que se guardó ya no es lo que se guardaría ahora
+        self.convert_page.show_done(*(saved["done"] if saved is not None else ("",)))
+        if self._from_originals():
+            self._show_base_plan(path, problem, [
+                PlanRow(str(t.path), str(path), t.name, t.rows, len(t.columns), None, "Todas las filas y campos")
+                for t in self._original_tables()
+            ] if not problem else [])
+            return
+        if stale or problem:
+            again = f"{stale} Volvé a ejecutarla para poder convertirla." if self._query_run is not None else stale
+            self.convert_page.show_plan([], again if stale else problem, to_query=bool(stale))
+            return
+        note = self._single_note()
+        run = self._query_run
+        rows = f"Más de {cqvd.format_number(run['rows'])}" if run["more"] else run["rows"]
+        self.convert_page.show_plan([
+            PlanRow("el resultado de la consulta", str(path), path.name, rows, run["columns"], None, note,
+                    "aviso" if note.startswith("Ya existe") else "")
+        ])
+
+    def _from_originals(self) -> bool:
+        return self.convert_page.from_originals()
+
+    def _original_tables(self) -> list[consultas.Table]:
+        """Las mismas tablas de Consultar. Se arman de nuevo solo si cambió la lista."""
+        headers = [it.header for it in self.items]
+        if [t.header for t in self._tables_cache] != headers:
+            self._tables_cache = consultas.make_tables(headers)
+        return self._tables_cache
+
+    def _single_note(self) -> str:
+        if self._existing is None:
+            return "Revisando la carpeta…" if self._estimate_pending() else "—"
+        return "Ya existe: se pregunta antes de reemplazar" if self._existing[0][0] else "Archivo nuevo"
+
+    def _show_base_plan(self, path: Optional[Path], problem: str, rows: list[PlanRow]) -> None:
+        """Las tablas que va a tener la base. Que ya exista se dice una vez, en el encabezado del plan."""
+        exists = self._existing is not None and self._existing[0][0]
+        self.convert_page.show_plan(rows, problem, base=f"{path.name}{' (ya existe)' if exists else ''}" if path is not None else "")
+
+    def _confirm_replace(self, path: Path) -> bool:
+        what = "Se reemplaza la base completa, con todas sus tablas." if path.suffix == ".duckdb" else ""
+        return not path.exists() or QMessageBox.question(
+            self, "Salida existente", f"{path.name} ya existe. ¿Querés reemplazarlo?" + (f"\n\n{what}" if what else ""),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes
+
+    def _convert(self) -> None:
+        """Convierte lo que está elegido. Si es una consulta que ya no vale, no convierte los archivos en su lugar."""
+        if self._from_files():
+            self.start_batch(inspect_only=False)
+            return
+        if self._is_busy():
+            return
+        path, problem = self._single_target()
+        if self._from_query():
+            problem = self._query_problem(files=True) or problem
+        if problem:
+            self._schedule_estimate()  # muestra el motivo en la página
+            QMessageBox.warning(self, "No se puede convertir", problem)
+            return
+        if not self._confirm_replace(path):
+            return
+        if self._from_originals():
+            self._export_database(path, "originales")
+            return
+        self._export_query(self.query_panel.editor.toPlainText(), path, "convertir")
+
+    def _open_query_folder(self) -> None:
+        if self._query_saved is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._query_saved["path"].parent)))
 
     def _start_query(self, kind: str, title: str, sql: str, func: Callable[..., Any]) -> None:
         if self._is_busy() or not self.items:
             return
         paths = [it.path for it in self.items]
+        whole = kind in ("base", "originales")
+        use = not whole and self.query_panel.use_filters()
+        row_filters = {it.path: it.active_filter for it in self.items if it.active_filter is not None} if use else {}
+        self._query_unfiltered = not whole and not use and any(it.active_filter is not None for it in self.items)
         self._query_kind = kind
-        self._query_status = None
+        self._query_status = self._query_saved = None
+        if kind == "ver":
+            self._query_run = None
+            self._query_started = {
+                "identity": self._query_identity(sql), "stamps": [self._scan_key(it.path) for it in self.items]
+            }
+            self._sync_query_result()
         self._show_status("Procesando", f"{title}...")
         self._set_state(self.progress_bar, "estado", "")
         self.progress_bar.setRange(0, 0)  # no se puede saber cuánto falta
-        self.query_panel.show_message(f"{title}…")
+        if kind in ("convertir", "originales"):
+            self.convert_page.show_done(f"{title}…")
+        else:
+            self.query_panel.show_message(f"{title}…")
         if kind == "ver":
             self._fill_data_table(self.query_panel.results, [])  # que no quede a la vista el resultado anterior
         self._stop_delim_scan()
         # Las cabeceras se leen de nuevo: el archivo pudo cambiar desde que se agregó.
-        worker = QueryWorker(lambda cancel, report: func(consultas.make_tables(paths), cancel, report))
+        worker = QueryWorker(lambda cancel, report: func(consultas.make_tables(paths, row_filters), cancel, report))
         self._detect_worker = worker
         self._detect_task = self.log.begin("Consulta SQL", title, [("query", title)])
+        for it in self.items:
+            if it.path in row_filters:
+                rule = "; ".join(filtros.describe(it.active_filter, it.kinds))
+                hidden = "; ".join(filtros.describe(it.active_filter, it.kinds, values=False))
+                self._detect_task.note(f"Filtro de {it.path.name}: {rule}", "info",
+                                       without_values=f"Filtro de {it.path.name}: {hidden}")
         if sql.strip():
             self._detect_task.note(sql.strip(), "info", without_values="(texto de la consulta oculto)")
         self._detect_task.start_step("query")
@@ -4261,8 +4519,8 @@ class MainWindow(QMainWindow):
             lambda tables, cancel, report: consultas.preview(tables, sql, cancel=cancel, progress=report),
         )
 
-    def _export_query(self, sql: str, path: Path) -> None:
-        opts = {}
+    def _export_query(self, sql: str, path: Path, kind: str = "exportar") -> None:
+        opts = {"compression": self.cmb_compression.currentText()} if kind == "convertir" else {}
         if consultas.output_kind(path)[0] == "csv":
             try:
                 sep = self._resolve_selected_csv_sep()
@@ -4271,13 +4529,13 @@ class MainWindow(QMainWindow):
                 return
             opts = {"csv_sep": sep, "csv_quoting": self.cmb_csv_quoting.currentData() or "needed"}
         self._start_query(
-            "exportar", f"Exportando a {path.name}", sql,
+            kind, f"Exportando a {path.name}", sql,
             lambda tables, cancel, report: consultas.export(tables, sql, path, cancel, report, **opts),
         )
 
-    def _export_database(self, path: Path) -> None:
+    def _export_database(self, path: Path, kind: str = "base") -> None:
         self._start_query(
-            "base", f"Exportando a {path.name}", "",
+            kind, f"Exportando a {path.name}", "",
             lambda tables, cancel, report: consultas.export_database(tables, path, cancel, report),
         )
 
@@ -4307,12 +4565,16 @@ class MainWindow(QMainWindow):
             if kind == "ver":
                 rows = len(result.rows)
                 text = (
-                    f"Primeras {num(rows)} filas, en {secs}. Para tener todas, usá Exportar." if result.more
+                    f"Primeras {num(rows)} filas, en {secs}. Para guardar todas, usá Convertir resultado o Exportar." if result.more
                     else _plural("{n} fila(s)", rows) + f", en {secs}."
                 )
             else:
                 path = result.path
                 text = f"{path.name}: {num(result.rows)} filas, {cqvd._format_size(result.size)}, en {secs}."
+            if result.filtered:
+                text += f"\nCon {'el filtro' if len(result.filtered) == 1 else 'los filtros'} de {', '.join(result.filtered)}."
+            elif self._query_unfiltered:
+                text += "\nSin aplicar filtros: se usaron los originales completos."
             text = "\n".join([text, *result.notices])
         if task is not None:
             if error:
@@ -4330,11 +4592,24 @@ class MainWindow(QMainWindow):
             self._fill_data_table(self.query_panel.results, list(zip(result.names, columns)))
             self.query_panel.show_result(result.types, columns, result.more)
             self._fit_data_columns(self.query_panel.results)
-        self.query_panel.show_message(text, state, path)
-        if error:
+            self._query_run = {
+                **self._query_started, "rows": len(result.rows), "more": result.more, "columns": len(result.names)
+            }
+        in_page = kind in ("convertir", "originales")
+        if not in_page:
+            self.query_panel.show_message(text, state, path)
+        if error and kind != "originales":
             self.query_panel.show_problem(problem)
+        self._sync_query_result()
         closing = "Consulta cancelada." if cancelled else "La consulta no se pudo completar." if error else "Consulta terminada."
-        self._query_status = {"badge": badge, "text": closing, "state": state if state == "error" else ""}
+        if in_page:
+            closing = "Cancelado: no se guardó nada nuevo." if cancelled else "No se pudo guardar." if error else (
+                "Resultado guardado." if kind == "convertir" else "Base guardada.")
+        status = {"badge": badge, "text": closing, "state": state if state == "error" else ""}
+        if in_page:
+            self._query_saved = {"path": path or self._single_target()[0], "done": (text, state, path is not None), "status": status}
+        else:
+            self._query_status = status
         self._update_action_buttons()
         self._refresh_extra_views()
         self._reset_status()
@@ -4353,7 +4628,7 @@ class MainWindow(QMainWindow):
         except ValueError:
             sep = ";"
         return {
-            "output_format": self.cmb_format.currentData() or "parquet",
+            "output_format": self.convert_page.output_format(),
             "compression": self.cmb_compression.currentText(),
             "csv_sep": sep,
             "csv_compression": self.cmb_csv_compression.currentData() or "none",
@@ -4365,7 +4640,11 @@ class MainWindow(QMainWindow):
         included = [it for it in self.items if it.included]
         raw = self.txt_out_dir.text().strip().strip('"')
         folder = Path(raw) if raw else None
-        fmt, compression = self.cmb_format.currentData() or "parquet", self.cmb_csv_compression.currentData() or "none"
+        fmt, compression = self.convert_page.output_format(), self.cmb_csv_compression.currentData() or "none"
+        if self._one_base():
+            path = self._single_target()[0]
+            names = consultas.table_names(it.path for it in included)
+            return [(it, name, path) for it, name in zip(included, names)] if path is not None else []
         stems = cqvd.assign_output_stems([it.path for it in included], folder, [it.is_partial for it in included])
         return [
             (it, stem, cqvd.resolve_output_path(it.path, folder or it.path.parent, fmt, compression, output_stem=stem))
@@ -4374,20 +4653,30 @@ class MainWindow(QMainWindow):
 
     def _refresh_plan(self) -> None:
         """Tabla de Convertir con lo que se va a escribir. Se arma solo cuando está a la vista."""
+        self._sync_convert_button()
         if self.tabs.currentIndex() != CONVERT:
             return
+        if not self._from_files():
+            self._refresh_query_plan()
+            return
+        base = self._one_base()
+        self.convert_page.show_done("")
         rows = []
         for i, (it, _stem, path) in enumerate(self._planned_outputs()):
             problem = it.selection_problem()
             count = it.header.no_of_records if it.active_filter is None else None if it.matched is None else len(it.matched)
             columns = None if problem else sum(map(len, it.output_names().values()))
-            size = self._estimated[i][0] if self._estimated is not None else None
-            note, state = self._plan_note(i)
+            size = self._estimated[i][0] if self._estimated is not None and not base else None
+            note, state = self._plan_note(i) if not base else ("Tabla nueva", "")
             if problem:
                 note, state = f"Falta corregir: {problem}", "error"
             elif it.active_filter is not None and count == 0:
                 note, state = "Ninguna fila cumple el filtro: no se crea", "aviso"
-            rows.append(PlanRow(str(it.path), str(path), path.name, count, columns, size, note, state))
+            rows.append(PlanRow(str(it.path), str(path), _stem if base else path.name, count, columns, size, note, state))
+        if base:
+            path, problem = self._single_target()
+            self._show_base_plan(path, problem if any(it.included for it in self.items) else "", rows)
+            return
         self.convert_page.show_plan(rows)
 
     def _plan_note(self, index: int) -> tuple[str, str]:
@@ -4411,7 +4700,7 @@ class MainWindow(QMainWindow):
         self._estimated = self._existing = None
         if self._estimate_worker is not None:
             self._estimate_worker.cancel_event.set()
-        if any(it.included for it in self.items):
+        if not self._from_files() or any(it.included for it in self.items):
             self._estimate_timer.start()
         else:
             self._estimate_timer.stop()
@@ -4422,6 +4711,17 @@ class MainWindow(QMainWindow):
             self._estimate_timer.start()  # el anterior ya está cancelado: se espera a que termine
             return
         if self._is_busy() or self._closing:
+            return
+        if self.convert_page.one_file():
+            target = self._single_target()[0]
+            if target is None:
+                return
+            self._estimate_worker = QuickWorker(
+                self._estimate_seq,
+                lambda _ev: [(0, analisis.free_space(target.parent), (os.path.exists(target), False))],
+            )
+            self._estimate_worker.finished_task.connect(self._on_estimate_ready)
+            self._estimate_worker.start()
             return
         settings = self._output_settings()
         targets = [
@@ -4473,7 +4773,11 @@ class MainWindow(QMainWindow):
 
     def _show_estimate(self, failed: bool = False) -> None:
         state = ""
-        if not any(it.included for it in self.items):
+        if self.convert_page.one_file():
+            text = "El tamaño se sabe recién al guardar."
+            for name, _need, free in self._space_check():
+                text += f" · Libres en {name} {cqvd._format_size(free)}"
+        elif not any(it.included for it in self.items):
             text = ""
         elif self._estimated is None:
             text = "No se pudo estimar el tamaño de la salida." if failed else "Estimando el tamaño de la salida…"
@@ -4622,7 +4926,7 @@ class MainWindow(QMainWindow):
         return f"{os.path.normcase(os.path.abspath(path))}|{stamp}"
 
     def _is_csv(self) -> bool:
-        return (self.cmb_format.currentData() or "parquet") == "csv"
+        return self.convert_page.output_format() == "csv"
 
     def _delim_targets(self) -> list[tuple[str, Path]]:
         return [(self._scan_key(it.path), it.path) for it in self.items if it.included]
@@ -4761,7 +5065,7 @@ class MainWindow(QMainWindow):
             sep = self._resolve_selected_csv_sep()
         except ValueError:
             sep = None
-        self.w_csv_check.setVisible(self._is_csv() and state != "vacio" and sep is not None)
+        self.w_csv_check.setVisible(self._is_csv() and not self._from_query() and state != "vacio" and sep is not None)
         scanning = self._scan_worker is not None and self._scan_worker.isRunning()
         self._suggested_sep = None
         text, look = "", ""
@@ -4856,7 +5160,9 @@ class MainWindow(QMainWindow):
         focused = self.focusWidget()
         has_included = any(it.included for it in self.items)
 
-        self.btn_convert.setEnabled(not busy and has_included)
+        self._sync_convert_button()
+        if busy:
+            self.btn_convert.setEnabled(False)
         self.btn_inspect.setEnabled(not busy and has_included)
         self.btn_autodetect.setEnabled(not busy and has_included)
         self.btn_cancel.setEnabled(busy)
@@ -4870,6 +5176,9 @@ class MainWindow(QMainWindow):
             self.btn_clear_files,
             self.btn_out_dir,
             self.btn_out_clear,
+            self.cmb_source,
+            self.convert_page.txt_name,
+            self.convert_page.btn_to_query,
             self.cmb_format,
             self.cmb_compression,
             self.cmb_csv_sep,
@@ -5021,7 +5330,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Falta corregir la selección", f"{it.path.name}: {problem}")
                 return
 
-        output_format = self.cmb_format.currentData() or "parquet"
+        output_format = self.convert_page.output_format()
+        base = output_format == "duckdb" and not inspect_only
+        if base:
+            target, problem = self._single_target()
+            if problem:
+                QMessageBox.warning(self, "No se puede convertir", problem)
+                return
+            if not self._confirm_replace(target):
+                return
         csv_sep = ";"
         try:
             # El separador solo importa al escribir CSV.
@@ -5056,12 +5373,13 @@ class MainWindow(QMainWindow):
                 "renames": dict(it.renames),
                 "duals": dict(it.duals),
                 "kinds": dict(it.kinds),
+                "table": stem,
             }
             for it, stem in zip(included, stems)
         ]
 
         skip_existing = self.chk_skip_existing.isChecked()
-        if not inspect_only and not skip_existing:
+        if not inspect_only and not skip_existing and not base:
             outputs = [path for _it, _stem, path in planned]
             # Con «solo si cambió», se actualiza sin preguntar lo que generó este programa y tiene su constancia.
             known = self.chk_only_changed.isChecked()
@@ -5078,6 +5396,7 @@ class MainWindow(QMainWindow):
         options = {
             "output_dir": out_dir,
             "output_format": output_format,
+            "database": target if base else None,
             "compression": self.cmb_compression.currentText(),
             "csv_sep": csv_sep,
             "csv_compression": csv_compression,
@@ -5122,7 +5441,7 @@ class MainWindow(QMainWindow):
         self._worker.start()
         # Después de start(): antes, isRunning() todavía es False y "Cancelar" quedaba deshabilitado.
         self._update_action_buttons()
-        for it, stem in zip(included, stems):
+        for it, stem in zip(included, stems) if not base else ():
             if stem not in (it.path.stem, it.path.stem + cqvd.PARTIAL_SUFFIX):
                 self._log_message("Nombre repetido en el lote", f"{it.path} se guardará como '{stem}'.")
 
@@ -5206,8 +5525,10 @@ class MainWindow(QMainWindow):
     def _on_worker_batch_finished(self, results: list[dict[str, Any]], elapsed: float) -> None:
         self._elapsed_timer.stop()
         self.last_batch_elapsed = elapsed
+        if self._worker is not None and self._worker.options["database"] is not None:
+            self._settle_database(results)
         cancelled = any(r.get("status") == "CANCELLED" for r in results)
-        has_err = any(r.get("status") not in ("OK", "SKIPPED", "CANCELLED", "NO_ROWS") for r in results)
+        has_err = any(r.get("status") not in ("OK", "SKIPPED", "CANCELLED", "NO_ROWS", base_duckdb.NOT_SAVED) for r in results)
 
         summary = _summarize_batch([r for r in results if r.get("status") != "CANCELLED"])
         warned = any(
@@ -5243,12 +5564,36 @@ class MainWindow(QMainWindow):
         if all(r.get("inspect_only") for r in results):
             return "Solo se inspeccionó: no se escribieron archivos."
         written = [r for r in results if r.get("status") in ("OK", "VERIFY_FAIL")]
+        base = next((r for r in written if r.get("database_table")), None)
+        if base is not None:
+            return f"Guardado en {base['output_path']} · {cqvd._format_size(base['database_size_bytes'])}"
+        if any(r.get("output_format") == "duckdb" for r in results):
+            return "La base no se guardó. Si ya existía, quedó como estaba."
         folders = {str(Path(r["output_path"]).parent) for r in written}
         if not folders:
             return "No se guardaron archivos nuevos."
         if len(folders) == 1:
             return f"Guardado en {folders.pop()}"
         return f"Guardado en {len(folders)} carpetas, junto a cada .qvd"
+
+    def _settle_database(self, results: list[dict[str, Any]]) -> None:
+        """La base se guarda al final: recién ahí se sabe cómo quedó cada archivo."""
+        shown = {r["qvd_path"] for r in self.results}
+        self.results = [r for r in results if r["qvd_path"] in shown or r.get("status") == "ERROR"]
+        self.cmb_result_file.clear()
+        for i, res in enumerate(self.results):
+            tag = STATUS_TEXT.get(res["status"], STATUS_TEXT["ERROR"])[0] + (" · DUCKDB" if res["status"] == "OK" else "")
+            self.cmb_result_file.addItem(f"{Path(res['qvd_path']).name}  [{tag}]", i)
+        saved = next((r for r in results if r.get("status") == "OK"), None)
+        path = self._worker.options["database"]
+        if saved is not None:
+            n = sum(r.get("status") == "OK" for r in results)
+            self._log_message(
+                "Base DuckDB guardada", f"{path} · {_plural('{n} tabla(s)', n)} · {cqvd._format_size(saved['database_size_bytes'])}", registro.OK
+            )
+        else:
+            why = next((r["user_message"] for r in results if r.get("status") == "ERROR" and r.get("user_message")), "")
+            self._log_message("Base DuckDB sin guardar", f"{path}{': ' + why if why else ''}")
 
     def _fill_batch_table(self) -> None:
         """Una fila por archivo. Se muestra solo si el lote tiene más de uno."""
@@ -5376,7 +5721,9 @@ class MainWindow(QMainWindow):
             title = "Conversión"
             if self._worker is not None and self._worker.tasks[idx].get("row_filter") is not None:
                 steps.append(("filter", "Filtro de filas"))
-            if opts.get("output_format") == "csv":
+            if opts.get("output_format") == "duckdb":
+                sub, write = "a DuckDB", "Escritura del Parquet temporal"
+            elif opts.get("output_format") == "csv":
                 comp = opts.get("csv_compression", "none")
                 sub = "a CSV" + ("" if comp == "none" else f" en {comp.upper()}")
                 write = "Escritura del CSV" + ("" if comp == "none" else f" y compresión {comp.upper()}")
@@ -5390,7 +5737,9 @@ class MainWindow(QMainWindow):
                 steps.append(("verify", "Verificación contra el QVD"))
             if not opts.get("skip_profile"):
                 steps.append(("profile", "Tipos y nulos"))
-            if opts.get("save_receipt") or opts.get("only_changed"):
+            if opts.get("output_format") == "duckdb":
+                steps.append(("database", "Tabla en la base"))
+            elif opts.get("save_receipt") or opts.get("only_changed"):
                 steps.append(("receipt", "Constancia"))
         where = f" · archivo {idx + 1} de {total}" if total > 1 else ""
         self._batch_task = self.log.begin(title, f"{fname} {sub}".rstrip() + where, steps)
@@ -5422,6 +5771,9 @@ class MainWindow(QMainWindow):
                 # Se alternan por lotes: a cada paso se le cuenta solo su tiempo.
                 clean.secs = payload["clean_seconds"]
                 write.secs = max(0.0, time.perf_counter() - write.started - clean.secs)
+        elif stage == "database":
+            self._close_write_steps(task)
+            task.start_step("database", detail=str(payload.get("message", "")).split(": ", 1)[-1])
         elif stage == "receipt":
             self._close_write_steps(task)
             task.start_step("receipt")
@@ -5456,6 +5808,11 @@ class MainWindow(QMainWindow):
             task.note(f"Campos que no se exportan: {', '.join(res['excluded_columns'])}", "info")
         if res.get("renamed_columns"):
             task.note("Campos renombrados: " + ", ".join(f"{a} → {b}" for a, b in res["renamed_columns"].items()), "info")
+        if res.get("database_table"):
+            task.end_step("database", registro.OK, res["database_table"])
+        if res.get("database_renamed"):
+            task.note("Campos con otro nombre en la base, porque DuckDB no distingue mayúsculas: "
+                      + ", ".join(f"{a} → {b}" for a, b in res["database_renamed"].items()), "info")
         if status == "NO_ROWS":
             task.finish(registro.WARN, "Ninguna fila cumple el filtro: no se creó el archivo")
         elif status == "SKIPPED":
@@ -5542,6 +5899,10 @@ class MainWindow(QMainWindow):
                 + f"Se guardó aparte, como «{Path(res['output_path']).name}»: no la uses sin revisar el «Registro de "
                 "ejecución»." + (" La salida anterior no se modificó." if res.get("previous_output_kept") else "")
             )
+        elif status == base_duckdb.NOT_SAVED:
+            state = "aviso"
+            parts.append("Este archivo se convirtió bien, pero la base no se guardó porque el lote no terminó o falló otro "
+                         "archivo. Si la base ya existía, quedó como estaba.")
         elif status == "CANCELLED":
             parts.append("Se canceló antes de terminar. No se guardó una salida nueva.")
         elif status == "NO_ROWS":
@@ -5569,6 +5930,11 @@ class MainWindow(QMainWindow):
         if res.get("clean_not_converted"):
             state = state or "aviso"
             parts.append(cqvd.describe_not_converted(res["clean_not_converted"]))
+        if status == "OK" and res.get("database_table") and res.get("output_path"):  # hasta el final no hay base
+            parts.append(f"Es la tabla «{res['database_table']}» de {Path(res['output_path']).name}.")
+        if res.get("database_renamed"):
+            parts.append("DuckDB no distingue mayúsculas: " + ", ".join(
+                f"«{a}» se llama «{b}»" for a, b in res["database_renamed"].items()) + ".")
         if res.get("receipt_error"):
             state = state or "aviso"
             parts.append("La salida se guardó, pero no se pudo escribir la constancia.")

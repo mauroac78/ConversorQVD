@@ -480,9 +480,11 @@ class QueryPanel(QWidget):
     def __init__(self, results: DataTable) -> None:
         super().__init__()
         self.tables: list[consultas.Table] = []
+        self._filters: dict[Path, str] = {}  # archivo -> descripción de su filtro
         self.folder: Callable[[], str] = lambda: ""  # carpeta que se propone al guardar
         self._busy = False
         self._result_path: Optional[Path] = None
+        self._message, self._stale = ("", ""), ""  # texto y estado; por qué el resultado ya no corresponde
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         split = QSplitter(Qt.Horizontal)
@@ -495,6 +497,14 @@ class QueryPanel(QWidget):
         self.lbl_tables.setProperty("class", "Muted")
         self.lbl_tables.setWordWrap(True)
         lay.addWidget(self.lbl_tables)
+        self.cmb_rows = QComboBox()
+        self.cmb_rows.setAccessibleName("Filas que usan las consultas")
+        self.cmb_rows.setToolTip("Los filtros se cargan en Preparar salida. Los campos y las limpiezas no cambian las consultas.")
+        self.cmb_rows.addItem("Con filtros de filas", True)
+        self.cmb_rows.addItem("Originales completos", False)
+        ignore_wheel(self.cmb_rows)
+        self.cmb_rows.currentIndexChanged.connect(self._show_filters)
+        lay.addWidget(self.cmb_rows)
         self.tree = TablesTree()
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setDragEnabled(True)
@@ -601,7 +611,11 @@ class QueryPanel(QWidget):
         self.lbl_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.btn_open = QPushButton("Abrir carpeta")
         self.btn_open.clicked.connect(self._open_folder)
+        self.btn_convert = QPushButton("Convertir resultado")
+        self.btn_convert.setObjectName("AccentBtn")
+        self.btn_convert.setToolTip("Va a Convertir, para elegir el formato y la carpeta y guardar el resultado completo.")
         row.addWidget(self.lbl_status, 1)
+        row.addWidget(self.btn_convert, 0, Qt.AlignTop)
         row.addWidget(self.btn_open, 0, Qt.AlignTop)
         blay.addLayout(row)
         self.results = results
@@ -626,6 +640,7 @@ class QueryPanel(QWidget):
         self._check_timer.timeout.connect(self.check_now)
         self.editor.textChanged.connect(self._check_later)
         self.show_message("")
+        self.set_result(False)
         self.show_problem(None)
         self.set_tables([])
 
@@ -670,11 +685,10 @@ class QueryPanel(QWidget):
         key_font.setBold(True)
         grid = table_icon(self.devicePixelRatioF())
         for t in tables:
-            top = QTreeWidgetItem([f"{t.name}  ({cqvd.format_number(t.rows)} filas)"])
+            top = QTreeWidgetItem([""])
             top.setIcon(0, grid)
             top.setData(0, Qt.UserRole, consultas.ident(t.name))
             top.setData(0, Qt.UserRole + 1, (t.name, ""))
-            top.setToolTip(0, str(t.path))
             for c in t.columns:
                 kind, key = type_kind(c.type), keys.get((t.name, c.name))
                 child = QTreeWidgetItem([c.name, key.kind if key else ""])
@@ -697,11 +711,8 @@ class QueryPanel(QWidget):
             top.setFirstColumnSpanned(True)
         if len(tables) <= 3:
             self.tree.expandAll()
-        self.lbl_tables.setText(
-            "Cada archivo de la lista es una tabla, con todas sus filas y campos."
-            + (" PK y FK son posibles claves." if keys else "")
-            if tables else "Agregá archivos en la pestaña 1 para consultarlos."
-        )
+        self._has_keys = bool(keys)
+        self._show_filters()
         self.menu_join.clear()
         for join in consultas.suggest_joins(tables)[:15]:
             self.menu_join.addAction(join.describe(), lambda j=join: self.set_sql(consultas.sql_join(j)))
@@ -714,6 +725,29 @@ class QueryPanel(QWidget):
             if menu.isEmpty():
                 menu.addAction(tip).setEnabled(False)
         self._sync()
+
+    def use_filters(self) -> bool:
+        return bool(self.cmb_rows.currentData())
+
+    def set_filters(self, filters: dict[Path, str]) -> None:
+        """Descripción del filtro de cada archivo que tiene uno. No rearma el árbol: conserva lo que estaba abierto."""
+        if filters != self._filters:
+            self._filters = filters
+            self._show_filters()
+
+    def _show_filters(self) -> None:
+        active = self._filters if self.use_filters() else {}
+        for i, t in enumerate(self.tables):
+            top, rule = self.tree.topLevelItem(i), active.get(t.path)
+            top.setText(0, f"{t.name}  ({cqvd.format_number(t.rows)} filas{', con filtro' if rule else ''})")
+            top.setToolTip(0, str(t.path) + (f"\nFiltro: {rule}" if rule else ""))
+        if not self.tables:
+            text = "Agregá archivos en la sección Archivos para consultarlos."
+        elif any(t.path in active for t in self.tables):
+            text = "Cada archivo es una tabla. En los que dicen «con filtro», la consulta usa solo las filas que cumplen."
+        else:
+            text = "Cada archivo de la lista es una tabla, con todas sus filas y campos."
+        self.lbl_tables.setText(text + (" PK y FK son posibles claves." if self.tables and self._has_keys else ""))
 
     def set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -730,14 +764,30 @@ class QueryPanel(QWidget):
         self.btn_run.setEnabled(ready and written)
         self.btn_fix.setEnabled(not self._busy)
         self.tree.setEnabled(not self._busy)
+        self.cmb_rows.setEnabled(not self._busy)
+        self.btn_convert.setEnabled(not self._busy)
 
     def show_message(self, text: str, state: str = "", path: Optional[Path] = None) -> None:
-        self.lbl_status.setText(text or "El resultado se ve acá.")
+        self._message = (text or "El resultado se ve acá.", state)
+        self._result_path = path
+        self.btn_open.setVisible(path is not None)
+        self._show_status()
+
+    def set_result(self, ready: bool, stale: str = "") -> None:
+        """`ready`: hay un resultado que se puede convertir. `stale`: por qué el que se ve ya no corresponde."""
+        self.btn_convert.setVisible(ready)
+        if stale != self._stale:
+            self._stale = stale
+            self._show_status()
+
+    def _show_status(self) -> None:
+        text, state = self._message
+        if self._stale and state != "error":
+            text, state = f"{text}\n{self._stale} Volvé a ejecutarla para ver el resultado actual.", "aviso"
+        self.lbl_status.setText(text)
         self.lbl_status.setProperty("estado", state)
         self.lbl_status.style().unpolish(self.lbl_status)
         self.lbl_status.style().polish(self.lbl_status)
-        self._result_path = path
-        self.btn_open.setVisible(path is not None)
 
     # -- corrector ------------------------------------------------------------
 

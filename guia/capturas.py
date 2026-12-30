@@ -291,7 +291,7 @@ w.tabs.setCurrentIndex(gui.CONVERT)
 w.cmb_csv_compression.setCurrentIndex(w.cmb_csv_compression.findData("zip"))
 t.revisado(w)
 guardar(w, "04_opciones", [
-    w.cmb_format, w.cmb_csv_sep,
+    w.cmb_source, w.cmb_format, w.cmb_csv_sep,
     w.cmb_csv_compression, w.cmb_csv_quoting, union(w, w.lbl_sep_check, w.btn_use_sep),
     w.txt_out_dir, w.btn_out_clear, w.chk_skip_existing, union(w, w.chk_verify, w.chk_verify_full), w.lbl_estimate, w.tbl_plan,
 ])
@@ -389,13 +389,13 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="1.3.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="1.4.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 
 
 w.resize(1260, 840)
-w.update_notice.show_version("1.3.0")
+w.update_notice.show_version("1.4.0")
 guardar(w, "21_aviso", [w.update_notice], recorte=QRect(0, 0, 1260, 100))
 
 
@@ -429,8 +429,19 @@ panel.btn_run.click()
 t.esperar(lambda: w._detect_worker is None)
 assert panel.results.rowCount() == 8, panel.lbl_status.text()
 guardar(w, "20_consultar", [
-    panel.tree, panel.btn_examples, panel.btn_run, panel.lbl_status, panel.results, panel.btn_export,
+    panel.tree, panel.cmb_rows, panel.btn_examples, panel.btn_run, panel.lbl_status, panel.results, panel.btn_convert,
+    panel.btn_export,
 ])
+
+# 27 · Convertir a una base DuckDB
+w.tabs.setCurrentIndex(gui.CONVERT)
+w.cmb_format.setCurrentIndex(w.cmb_format.findData("duckdb"))
+w.resize(1260, 640)
+real = ocultar_rutas(w)
+guardar(w, "27_duckdb", [
+    w.cmb_source, w.cmb_format, w.convert_page.txt_name, w.tbl_plan, w.btn_convert,
+])
+restaurar(w, real)
 w.close()
 
 # 10 · Ayuda

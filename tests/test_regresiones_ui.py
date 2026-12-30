@@ -32,6 +32,7 @@ import consultas  # noqa: E402
 import panel_consulta  # noqa: E402
 import seccion_archivos  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
+import filtros  # noqa: E402
 import conversor_qvd_gui as gui  # noqa: E402
 
 os.environ["PYTHONIOENCODING"] = "utf-8"  # los programas que lanzan las pruebas escriben en UTF-8
@@ -3038,6 +3039,441 @@ def test_consultas_contra_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
     # Los archivos quedan libres.
     for t in tablas:
         t.path.rename(t.path.with_suffix(".movido"))
+
+
+def test_consultas_con_filtros(tmp: Path, chico: Path, grande: Path) -> None:
+    """Con filtros, cada tabla tiene solo sus filas: lo mismo que consultar una copia ya filtrada."""
+    import duckdb
+    import pyarrow as pa
+
+    rutas = tienda(tmp)
+    F, C = filtros.RowFilter, filtros.Condition
+    reglas = {
+        rutas[0]: F((C("NRO", "ge", "1200"), C("CLIENTE", "lt", "150"))),
+        rutas[2]: F((C("CLIENTE", "lt", "60"),)),
+        rutas[3]: F((C("ZONA", "eq", "no existe"),)),  # ninguna fila
+    }
+    tablas = consultas.make_tables(rutas, reglas)
+    completas = consultas.make_tables(rutas)
+    con = duckdb.connect()
+    for t, sin in zip(tablas, completas):
+        origen = consultas._Source(sin, {c.name for c in t.columns}, lambda: None, lambda _t: None)
+        todo = pa.Table.from_batches(list(origen.batches()), schema=origen.schema)
+        if t.path in reglas:
+            todo = todo.take(pa.array(filtros.count_rows(t.path, reglas[t.path])))
+        con.execute(f'CREATE TABLE "{t.name}" AS SELECT * FROM todo')
+        del todo
+        origen.close()
+    cuenta = {t.name: con.execute(f'SELECT count(*) FROM "{t.name}"').fetchall()[0][0] for t in tablas}
+    assert 0 < cuenta["VENTAS_2024"] < 3800 and cuenta["VENTAS_2025"] == 5000, cuenta
+    assert cuenta["CLIENTES"] == 60 and cuenta["T_3_zonas"] == 0, cuenta
+    orden = lambda filas: sorted(map(repr, filas))
+    extra = ("SELECT count(*), count(ZONA) FROM CLIENTES, T_3_zonas",
+             "SELECT count(*), count(c.CLIENTE), count(z.ZONA) FROM CLIENTES c FULL JOIN T_3_zonas z ON true",
+             "SELECT count(*), count(v.NRO) FROM CLIENTES c FULL JOIN VENTAS_2024 v USING (CLIENTE)")
+    for sql in (*CONSULTAS, *extra):
+        esperado = [tuple(map(consultas._plain, f)) for f in con.execute(sql).fetchall()]
+        v = consultas.preview(tablas, sql, limit=10**6)
+        assert orden(v.rows) == orden(esperado), (sql, v.rows[:3], esperado[:3])
+    con.close()
+    # Al exportar, igual. «Todos los archivos a una base» sigue guardando los originales.
+    res = consultas.export(tablas, "SELECT NRO FROM VENTAS_2024", tmp / "f.parquet")
+    assert res.rows == cuenta["VENTAS_2024"] and res.filtered == ["VENTAS_2024"], res
+    assert consultas.export_database(tablas, tmp / "todo.duckdb").rows == sum(t.rows for t in tablas)
+    # Solo se nombran, y se calculan, los filtros de las tablas usadas.
+    v = consultas.preview(tablas, "SELECT count(*) FROM VENTAS_2025")
+    assert v.rows == [(5000,)] and v.filtered == []
+    # Un filtro que no se puede aplicar corta la consulta: nunca se ignora.
+    malas = consultas.make_tables(rutas, {rutas[0]: F((C("NRO", "ge", "abc"),))})
+    try:
+        consultas.preview(malas, "SELECT count(*) FROM VENTAS_2024")
+        raise AssertionError("tenía que fallar")
+    except consultas.QueryError as exc:
+        assert "VENTAS_2024" in str(exc) and "filtro" in str(exc), exc
+    assert consultas.preview(malas, "SELECT count(*) FROM CLIENTES").rows == [(200,)]
+    # Cancelar mientras se aplica el filtro.
+    parar = gui.threading.Event()
+    parar.set()
+    try:
+        consultas.preview(tablas, "SELECT count(*) FROM VENTAS_2024", cancel=parar)
+        raise AssertionError("tenía que cancelarse")
+    except cqvd.ConversionCancelledError:
+        pass
+    for t in tablas:  # los archivos quedan libres
+        t.path.rename(t.path.with_suffix(".movido"))
+
+
+def test_consultar_con_filtros_en_pantalla(tmp: Path, chico: Path, grande: Path) -> None:
+    """El selector elige entre las filas filtradas y las originales, y el resultado dice cuáles usó."""
+    w = ventana(tmp, chico)
+    p = w.query_panel
+    sql = f"SELECT count(*) FROM {consultas.ident(chico.stem)}"
+    w.tabs.setCurrentWidget(p)
+    assert p.tables and p.use_filters() and "filtro" not in p.tree.topLevelItem(0).text(0)
+    p.tree.topLevelItem(0).setExpanded(False)
+
+    def contar() -> int:
+        p.set_sql(sql)
+        w._run_query(sql)
+        esperar(lambda: w._detect_worker is None)
+        assert p.results.rowCount() == 1, p.lbl_status.text()
+        return int(p.results.item(0, 0).text().replace(".", ""))
+
+    assert contar() == FILAS and "filtro" not in p.lbl_status.text()
+    w.tabs.setCurrentWidget(w.tab_fields)
+    w.items[0].row_filter = filtros.RowFilter((filtros.Condition("ORDEN", "lt", "10"),))
+    w.tabs.setCurrentWidget(p)
+    assert "con filtro" in p.tree.topLevelItem(0).text(0) and "ORDEN" in p.tree.topLevelItem(0).toolTip(0)
+    assert not p.tree.topLevelItem(0).isExpanded(), "cambiar un filtro no rearma el árbol"
+    con_filtro = contar()
+    assert 0 < con_filtro < FILAS and "Con el filtro de" in p.lbl_status.text(), p.lbl_status.text()
+    assert p.lbl_status.property("estado") == "ok", "usar un filtro no es un problema"
+    p.cmb_rows.setCurrentIndex(p.cmb_rows.findData(False))
+    assert "con filtro" not in p.tree.topLevelItem(0).text(0) and "todas sus filas" in p.lbl_tables.text()
+    assert contar() == FILAS and "Sin aplicar filtros" in p.lbl_status.text(), p.lbl_status.text()
+
+
+def test_convertir_resultado_de_consulta(tmp: Path, chico: Path, grande: Path) -> None:
+    """Convertir guarda el resultado completo de la consulta vigente. Si algo cambió, no guarda nada."""
+    import pyarrow.parquet as pq
+
+    rutas = tienda(tmp)
+    w = ventana(tmp / "sal", *rutas)
+    (tmp / "sal").mkdir(exist_ok=True)
+    p, page = w.query_panel, w.convert_page
+    F, C = filtros.RowFilter, filtros.Condition
+    listo = lambda: esperar(lambda: w._detect_worker is None and w._estimate_worker is None and not w._estimate_timer.isActive())
+
+    def ejecutar(sql: str) -> None:
+        w.tabs.setCurrentWidget(p)
+        p.set_sql(sql)
+        w._run_query(sql)
+        listo()
+
+    avisos: list[str] = []
+    original = gui.QMessageBox.warning, gui.QMessageBox.question
+    gui.QMessageBox.warning = staticmethod(lambda *a, **k: avisos.append(a[2]))
+    respuesta = [QMessageBox.No]
+    gui.QMessageBox.question = staticmethod(lambda *a, **k: respuesta[0])
+    lotes: list[int] = []
+    lote_original, w.start_batch = w.start_batch, lambda **k: lotes.append(1)
+    try:
+        # Al entrar por la barra se convierten los archivos, como siempre.
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        assert not w._from_query() and w.btn_convert.text() == "Convertir a Parquet" and page.w_name.isHidden()
+        assert p.btn_convert.isHidden(), "sin ejecutar no hay qué convertir"
+        w._set_source("query")
+        assert not w.btn_convert.isEnabled() and "ejecutá una consulta" in page.lbl_plan_empty.text()
+        assert not page.btn_to_query.isHidden() and page.chk_verify.isHidden() and w.side_panel.isHidden()
+
+        sql = "SELECT NRO, CLIENTE FROM VENTAS_2024"
+        ejecutar(sql)
+        assert not p.btn_convert.isHidden()
+        w._set_source("files")
+        p.btn_convert.click()
+        listo()
+        assert w.tabs.currentIndex() == gui.CONVERT and w._from_query() and w.btn_convert.text() == "Convertir resultado"
+        fila = [w.tbl_plan.item(0, c).text() for c in range(5)]
+        assert fila[:3] == ["consulta.parquet", "Más de 1.000", "2"] and fila[4] == "Archivo nuevo", fila
+        w.btn_convert.click()
+        listo()
+        salida = tmp / "sal" / "consulta.parquet"
+        assert pq.read_metadata(salida).num_rows == 5000 and "5.000 filas" in page.lbl_done.text(), page.lbl_done.text()
+        assert w.lbl_header_badge.text() == "Completado" and w.tabs.currentIndex() == gui.CONVERT
+        assert "Ya existe" in w.tbl_plan.item(0, 4).text()
+        # Ya existe: sin confirmar no se toca.
+        antes = salida.stat().st_mtime_ns
+        w.btn_convert.click()
+        listo()
+        assert salida.stat().st_mtime_ns == antes
+        # CSV, con otro nombre, y nombres que no valen.
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+        for malo in ("", "a/b", "que?", "x."):
+            page.txt_name.setText(malo)
+            assert not w.btn_convert.isEnabled() and w.tbl_plan.isHidden() and "nombre" in page.lbl_plan_empty.text(), malo
+        page.txt_name.setText("mías.csv")
+        assert page.w_csv_opts.isVisibleTo(page) and page.lbl_done.text() == "", "lo guardado era otro archivo"
+        w.btn_convert.click()
+        listo()
+        assert len((tmp / "sal" / "mías.csv").read_text(encoding="utf-8-sig").splitlines()) == 5001
+        w.cmb_format.setCurrentIndex(0)
+        page.txt_name.setText("otra")
+
+        # Cada cambio deja el resultado sin efecto: no se guarda ni se convierten los archivos en su lugar.
+        def vencido(texto: str) -> None:
+            w.tabs.setCurrentIndex(gui.CONVERT)
+            listo()
+            assert not w.btn_convert.isEnabled() and w.tbl_plan.isHidden(), texto
+            assert texto in page.lbl_plan_empty.text(), (texto, page.lbl_plan_empty.text())
+            avisos.clear()
+            w._convert()
+            listo()
+            assert avisos and texto in avisos[0] and not (tmp / "sal" / "otra.parquet").exists() and not lotes, texto
+            w.tabs.setCurrentWidget(p)
+
+        w.tabs.setCurrentWidget(p)
+        p.set_sql(sql + " WHERE NRO < 5")
+        assert "Volvé a ejecutarla" in p.lbl_status.text() and p.btn_convert.isHidden()
+        vencido("La consulta cambió")
+        p.set_sql(sql)
+        assert not p.btn_convert.isHidden() and "Volvé" not in p.lbl_status.text(), "volvió a ser la misma"
+        p.cmb_rows.setCurrentIndex(1)
+        vencido("filas filtradas y originales")
+        p.cmb_rows.setCurrentIndex(0)
+        w.items[0].row_filter = F((C("NRO", "lt", "7"),))
+        vencido("Cambiaron los filtros")
+        ejecutar(sql)
+        assert p.results.rowCount() == 7
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        listo()
+        assert w.tbl_plan.item(0, 1).text() == "7"
+        os.utime(rutas[0], (1, 1))
+        w.tabs.setCurrentWidget(p)
+        assert w._query_problem() == ""
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        listo()
+        avisos.clear()
+        w._convert()
+        assert "cambió en el disco" in avisos[0] and not w._is_busy()
+        ejecutar(sql)
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        listo()
+        w.btn_convert.click()
+        listo()
+        assert pq.read_metadata(tmp / "sal" / "otra.parquet").num_rows == 7 and "Con el filtro de VENTAS_2024" in page.lbl_done.text()
+        # Una consulta que falla no deja vigente la anterior.
+        ejecutar("SELECT NADA FROM VENTAS_2024")
+        assert p.btn_convert.isHidden() and "Todavía no hay un resultado" in w._query_problem()
+        # Desde Preparar salida se vuelve a los archivos.
+        w.tabs.setCurrentIndex(gui.PREPARE)
+        w._go_next()
+        assert not w._from_query() and w.btn_convert.isEnabled()
+        w.btn_convert.click()
+        assert lotes == [1]
+    finally:
+        w.start_batch = lote_original
+        gui.QMessageBox.warning, gui.QMessageBox.question = original
+
+
+def test_base_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
+    """El lote va a una sola base. Cada tabla tiene lo mismo que el Parquet, y si algo falla la anterior no se toca."""
+    import base_duckdb
+    import duckdb
+
+    F, C = filtros.RowFilter, filtros.Condition
+    rutas = [*tienda(tmp), raro(tmp)]
+    tablas = consultas.table_names(rutas)
+    assert tablas == [t.name for t in consultas.make_tables(rutas)]
+    opciones = [
+        {"export_cols": ["NRO", "IMPORTE"], "row_filter": F((C("NRO", "ge", "4000"),)), "renames": {"NRO": "NUMERO"},
+         "dual_modes": {"IMPORTE": "ambos"}},
+        {"clean_html_cols": {"NOTA": ("extremos", "mayusculas")}},
+        {}, {"row_filter": F((C("ZONA", "eq", "nada"),))}, {},
+    ]
+    base = tmp / "salida" / "todo.duckdb"
+    falla: set[int] = set()
+    vistos: list[tuple[int, str]] = []
+
+    def convertir(i: int, carpeta: Path, formato: str = "parquet") -> dict:
+        if i in falla:
+            return {"qvd_path": str(rutas[i]), "status": "ERROR", "error": "prueba"}
+        return cqvd.process_qvd_file(
+            rutas[i], carpeta, "snappy", 128, False, False, False, True, 1000, False, output_stem=f"t{i}",
+            verify_full=True, **opciones[i])
+
+    def armar(cancelar=lambda: False) -> list[dict]:
+        vistos.clear()
+        return base_duckdb.build(base, tablas, convertir, lambda i, r: vistos.append((i, r["status"])), cancelar)
+
+    def restos() -> list[str]:
+        return sorted(p.name for p in base.parent.iterdir())
+
+    res = armar()
+    assert [r["status"] for r in res] == ["OK", "OK", "OK", "NO_ROWS", "OK"], res
+    assert restos() == ["todo.duckdb"], restos()
+    assert {r.get("output_path") for r in res} == {str(base), None} and "output_size_bytes" not in res[0]
+    assert res[2]["database_renamed"] == {"nombre": "nombre_2"}
+    con = duckdb.connect(str(base), read_only=True)
+    assert {f[0] for f in con.execute("SHOW TABLES").fetchall()} == set(tablas) - {"T_3_zonas"}
+    for i, nombre in enumerate(tablas):
+        if i == 3:
+            continue
+        convertir(i, tmp / "suelto")
+        pq_ruta = (tmp / "suelto" / f"t{i}.parquet").as_posix()
+        a = con.execute(f'SELECT * FROM "{nombre}"').fetchall()
+        b = duckdb.sql(f"SELECT * FROM read_parquet('{pq_ruta}')").fetchall()
+        assert repr(a) == repr(b) and a, nombre
+    assert [c[0] for c in con.execute("DESCRIBE VENTAS_2024").fetchall()] == ["NUMERO", "IMPORTE", "IMPORTE_NUMERO"]
+    con.close()
+
+    # Un archivo que falla, uno con diferencias o una cancelación: queda la base anterior, sin restos.
+    antes = base.read_bytes()
+    falla.add(4)
+    res = armar()
+    assert [r["status"] for r in res] == [base_duckdb.NOT_SAVED] * 3 + ["NO_ROWS", "ERROR"] and vistos[0] == (0, "OK")
+    assert not any(r.get("output_path") for r in res) and base.read_bytes() == antes and restos() == ["todo.duckdb"]
+    falla.clear()
+    res = armar(lambda: len(vistos) >= 2)
+    assert len(res) == 2 and {r["status"] for r in res} == {base_duckdb.NOT_SAVED}
+    assert base.read_bytes() == antes and restos() == ["todo.duckdb"]
+    escribir = consultas._DuckWriter.write
+    try:
+        consultas._DuckWriter.write = lambda self, n, s, lotes: escribir(self, n, s, list(lotes)[:-1])
+        assert armar()[0]["status"] == "ERROR" and base.read_bytes() == antes
+    finally:
+        consultas._DuckWriter.write = escribir
+    # Todos sin filas: no se crea una base vacía.
+    original, opciones[:] = list(opciones), [{"row_filter": F((C(f, "eq", "987654321"),))} for f in ("NRO", "NRO", "CLIENTE", "ZONA", "N")]
+    opciones[4] = {"row_filter": F((C("N", "eq", "99"),))}
+    assert {r["status"] for r in armar()} == {"NO_ROWS"} and base.read_bytes() == antes
+    opciones[:] = original
+    # Base abierta en otro programa, o con cambios pendientes: se avisa antes de convertir.
+    con = duckdb.connect(str(base))
+    try:
+        res = armar()
+    finally:
+        con.close()
+    assert not vistos and len(res) == 5 and {r["status"] for r in res} == {"ERROR"} and "todo.duckdb" in res[0]["user_message"], res
+    wal = base.with_name("todo.duckdb.wal")
+    wal.write_bytes(b"x")
+    assert "sin terminar" in armar()[0]["user_message"] and not vistos and wal.exists()
+    wal.unlink()
+    # La comprobación nota un solo valor cambiado, aunque la cantidad de filas sea la misma.
+    import pyarrow as pa
+    salida = consultas._DuckWriter(tmp / "x.duckdb")
+    ejecutar = salida.con.execute
+
+    class Falseada:
+        def __getattr__(self, nombre):
+            return getattr(real, nombre)
+
+        def execute(self, sql, *a):
+            r = ejecutar(sql, *a)
+            if sql.startswith("INSERT"):
+                ejecutar("UPDATE T SET B = 'otro' WHERE A = 2")
+            return r
+
+    real, salida.con = salida.con, Falseada()
+    lote = pa.record_batch({"A": [1, 2, 3], "B": ["x", None, "z"]})
+    try:
+        salida.write("T", lote.schema, [lote])
+        raise AssertionError("tenía que notarlo")
+    except consultas.QueryError as exc:
+        assert "no coincide" in str(exc)
+    real.close()
+
+
+def test_convertir_a_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
+    """Desde Convertir: los incluidos con su preparación, o todos los originales, a una sola base."""
+    import duckdb
+
+    rutas = tienda(tmp)
+    w = ventana(tmp / "sal", *rutas)
+    page, F, C = w.convert_page, filtros.RowFilter, filtros.Condition
+    listo = lambda: esperar(lambda: w._worker is None and w._detect_worker is None and w._estimate_worker is None
+                            and not w._estimate_timer.isActive())
+    preguntas: list[str] = []
+    respuesta = [QMessageBox.Yes]
+    original = gui.QMessageBox.question, gui.QMessageBox.warning
+    gui.QMessageBox.question = staticmethod(lambda *a, **k: preguntas.append(a[2]) or respuesta[0])
+    gui.QMessageBox.warning = staticmethod(lambda *a, **k: preguntas.append(a[2]))
+    base = tmp / "sal" / "datos.duckdb"
+
+    def filas() -> dict[str, int]:
+        con = duckdb.connect(str(base), read_only=True)
+        try:
+            return {t: con.execute(f'SELECT count(*) FROM "{t}"').fetchall()[0][0] for t, in con.execute("SHOW TABLES").fetchall()}
+        finally:
+            con.close()
+
+    try:
+        w.items[0].row_filter = F((C("NRO", "lt", "10"),))
+        w.items[0].excluded = {"NOTA"}
+        w.items[1].included = False
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData("duckdb"))
+        w._refresh_files_table()
+        listo()
+        assert page.txt_name.text() == "datos" and w.btn_convert.text() == "Convertir a DuckDB"
+        assert page.w_existing.isHidden() and page.chk_receipt.isHidden() and not page.chk_verify.isHidden()
+        assert w.tbl_plan.horizontalHeaderItem(0).text() == "Tabla en datos.duckdb"
+        assert [w.tbl_plan.item(r, 0).text() for r in range(w.tbl_plan.rowCount())] == ["VENTAS_2024", "CLIENTES", "T_3_zonas"]
+        page.txt_name.setText("a:b")
+        assert not w.btn_convert.isEnabled() and "nombre" in page.lbl_plan_empty.text()
+        page.txt_name.setText("datos")
+        w.btn_convert.click()
+        listo()
+        assert not preguntas and filas() == {"VENTAS_2024": 10, "CLIENTES": 200, "T_3_zonas": 100}, (preguntas, filas())
+        assert w.tabs.currentIndex() == gui.RESULTS and [r["status"] for r in w.results] == ["OK"] * 3
+        assert str(base) in w.lbl_note.text() and w.lbl_header_badge.text() == "Con avisos", w.lbl_note.text()
+        assert "VENTAS_2024" in w.lbl_result_msg.text() and w.btn_open_folder.isEnabled()
+        assert w.kpi_verify.text() == "Correcta" and "DUCKDB" in w.cmb_result_file.itemText(0)
+        assert sorted(p.name for p in base.parent.iterdir()) == ["datos.duckdb"]
+
+        # Falla un archivo: la base queda como estaba y los resultados no dicen que se convirtió.
+        antes = base.read_bytes()
+        proceso = cqvd.process_qvd_file
+
+        def fallar(*a, **k):
+            if k["qvd_path"] == rutas[2]:
+                raise OSError("prueba")
+            return proceso(*a, **k)
+
+        cqvd.process_qvd_file = fallar
+        try:
+            w.tabs.setCurrentIndex(gui.CONVERT)
+            listo()
+            assert "ya existe" in w.tbl_plan.horizontalHeaderItem(0).text()
+            respuesta[0] = QMessageBox.No
+            w.btn_convert.click()
+            assert "datos.duckdb" in preguntas.pop() and not w._is_busy()
+            respuesta[0] = QMessageBox.Yes
+            w.btn_convert.click()
+            listo()
+        finally:
+            cqvd.process_qvd_file = proceso
+        assert base.read_bytes() == antes and [r["status"] for r in w.results] == ["NOT_SAVED", "ERROR", "NOT_SAVED"]
+        assert "Sin guardar" in w.cmb_result_file.itemText(0) and w.lbl_header_badge.text() == "Con errores"
+        assert "no se guardó" in w.lbl_note.text() and not w.btn_open_folder.isEnabled()
+
+        # Todos los originales: también los que no están marcados, sin filtros ni campos elegidos.
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        w._set_source("originals")
+        listo()
+        assert w.cmb_format.isHidden() and w.tbl_plan.rowCount() == 4 and w.tbl_plan.item(0, 1).text() == "5.000"
+        assert w.side_panel.isHidden() and w.btn_inspect.isHidden()
+        w.btn_convert.click()
+        listo()
+        assert filas() == {"VENTAS_2024": 5000, "VENTAS_2025": 5000, "CLIENTES": 200, "T_3_zonas": 100}
+        assert "10.300 filas" in page.lbl_done.text() and w.lbl_stage.text() == "Base guardada."
+
+        # El resultado de una consulta también puede ir a una base.
+        w.tabs.setCurrentWidget(w.query_panel)
+        w.query_panel.set_sql("SELECT 7 AS N")
+        w._run_query("SELECT 7 AS N")
+        listo()
+        w._go_convert_query()
+        listo()
+        assert page.txt_name.text() == "consulta" and w.cmb_format.currentData() == "duckdb"
+        w.btn_convert.click()
+        listo()
+        base = tmp / "sal" / "consulta.duckdb"
+        assert filas() == {consultas.RESULT_TABLE: 1}
+
+        # Las recetas no guardan DuckDB: se avisa en lugar de guardar otra cosa.
+        w._set_source("files")
+        preguntas.clear()
+        w._save_recipe(tmp / "x.receta.json")
+        assert "Parquet o CSV" in preguntas[0] and not (tmp / "x.receta.json").exists()
+        # Al volver a Parquet, todo como siempre.
+        w.cmb_format.setCurrentIndex(0)
+        listo()
+        assert w.tbl_plan.horizontalHeaderItem(0).text() == "Archivo de salida" and not page.w_existing.isHidden()
+        w.btn_convert.click()
+        listo()
+        assert (tmp / "sal" / "CLIENTES.parquet").exists() and [r["status"] for r in w.results] == ["OK"] * 3
+    finally:
+        gui.QMessageBox.question, gui.QMessageBox.warning = original
 
 
 def test_consultas_sin_acceso_y_errores(tmp: Path, chico: Path, grande: Path) -> None:
