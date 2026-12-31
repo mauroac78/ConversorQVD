@@ -6,7 +6,6 @@ import errno
 import os
 import struct
 import time
-import zipfile
 import zlib
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -48,7 +47,12 @@ class ProtectedFileError(OSError):
 def protect_qvd(path: Path) -> None:
     """Frena antes de escribir sobre un QVD. Windows ignora los puntos y espacios del final del nombre."""
     name = Path(path).name
-    if name.split(":")[0].rstrip(" .").lower().endswith(".qvd"):
+    names = [name]
+    try:
+        names.append(Path(path).resolve().name)  # un enlace con otro nombre
+    except (OSError, RuntimeError):
+        pass
+    if any(n.split(":")[0].rstrip(" .").lower().endswith(".qvd") for n in names):
         raise ProtectedFileError(errno.EPERM, f"{name} es un archivo QVD y no se puede reemplazar. Elegí otro nombre.")
 
 
@@ -58,6 +62,7 @@ def saving(path: Path, newline: Optional[str] = None, encoding: str = "utf-8") -
     path = Path(path)
     protect_qvd(path)
     partial = path.with_name(f"{path.name}.parcial")
+    partial.unlink(missing_ok=True)  # si quedó uno, se borra: escribir sobre él podría seguir un enlace
     try:
         with partial.open("w", newline=newline, encoding=encoding) as fp:
             yield fp
@@ -138,7 +143,7 @@ class ParallelZipStream:
                 + extra
             )
         except BaseException:
-            self._abort()
+            self.abort()
             raise
 
     @property
@@ -178,7 +183,8 @@ class ParallelZipStream:
                 self._crc = crc
             self._usize += len(block)
 
-    def _abort(self) -> None:
+    def abort(self) -> None:
+        """Cierra sin comprimir lo que falta: el archivo queda incompleto."""
         self._closed = True
         for fut, _block in self._pending:
             fut.cancel()
@@ -219,7 +225,7 @@ class ParallelZipStream:
             self._fp.write(struct.pack("<IIQI", 0x07064B50, 0, central_end, 1))
             self._fp.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(central), 0xFFFFFFFF, 0))
         finally:
-            self._abort()
+            self.abort()
 
 
 class _CsvWriterBundle:
@@ -245,7 +251,6 @@ class _CsvWriterBundle:
             delimiter=delim,
             quoting_style=quoting,
         )
-        self._zf: Optional[zipfile.ZipFile] = None
         self._stream: Any = None
         try:
             if comp == "none":
@@ -278,11 +283,15 @@ class _CsvWriterBundle:
                 self._stream.close()
             finally:
                 self._stream = None
-        if self._zf is not None:
-            try:
-                self._zf.close()
-            finally:
-                self._zf = None
+
+    def abort(self) -> None:
+        """Cierra una salida que no se va a usar, sin terminar de comprimirla."""
+        if isinstance(self._stream, ParallelZipStream):
+            self._stream.abort()
+        try:
+            self.close()
+        except (OSError, ValueError, pa.ArrowException):  # quedaba algo sin escribir
+            pass
 
 
 def open_writer(
@@ -297,6 +306,7 @@ def open_writer(
     zip_threads: int = 1,
 ) -> Any:
     """Abre la salida. Lo que devuelve tiene `write_batch(lote)` y `close()`."""
+    protect_qvd(path)
     if output_format == "parquet":
         return pq.ParquetWriter(path, schema, compression=None if compression == "none" else compression)
     return _CsvWriterBundle(

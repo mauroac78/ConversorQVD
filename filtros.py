@@ -78,8 +78,8 @@ def parse_formula(text: str, count: int) -> tuple:
     for m in re.finditer(r"\s*(?:(\d+)|([^\W\d_]+)|([()])|(\S))", text):
         number, word, paren, other = m.groups()
         if number:
-            if not 1 <= int(number) <= count:
-                raise FilterError(f"La fórmula menciona la condición {number}, que no existe.")
+            if len(number) > 6 or not 1 <= int(number) <= count:
+                raise FilterError(f"La fórmula menciona la condición {number[:12]}, que no existe.")
             tokens.append(("cond", int(number) - 1))
         elif word:
             if word.upper() not in _WORDS:
@@ -87,6 +87,8 @@ def parse_formula(text: str, count: int) -> tuple:
             tokens.append((_WORDS[word.upper()], word))
         elif paren:
             tokens.append((paren, paren))
+        elif other == "?":
+            raise FilterError("Se quitó una condición que la fórmula usaba: borrá «?» o poné otra en su lugar.")
         else:
             raise FilterError(f"No se entiende «{other}» en la fórmula. Usá números, Y, O, NO y paréntesis.")
     if not tokens:
@@ -149,6 +151,8 @@ def _tree(rf: RowFilter) -> tuple:
         raise FilterError("El filtro no tiene condiciones.")
     if rf.mode == "formula":
         return parse_formula(rf.formula, len(rf.conditions))
+    if rf.mode not in ("all", "any"):
+        raise FilterError(f"No se reconoce la forma de combinar «{rf.mode}»: es all, any o formula.")
     node: tuple = ("cond", 0)
     for i in range(1, len(rf.conditions)):
         node = ("or" if rf.mode == "any" else "and", node, ("cond", i))
@@ -192,7 +196,10 @@ def parse_number(text: str) -> float:
     clean = clean.replace(",", ".")
     if not re.fullmatch(r"[+-]?(\d+(\.\d*)?|\.\d+)", clean):
         raise FilterError(f"«{text.strip()}» no es un número válido.")
-    return float(clean)
+    value = float(clean)
+    if value in (float("inf"), float("-inf")):
+        raise FilterError("El número es demasiado grande.")
+    return value
 
 
 def split_list(text: str) -> list[str]:
@@ -211,6 +218,9 @@ def _numbers_in_list(text: str) -> list[float]:
     one_line = text.strip()
     if ";" not in one_line and "\n" not in one_line and re.search(r",\s", one_line) and re.search(r"\d,\d", one_line):
         raise FilterError("No se sabe qué comas separan y cuáles son decimales. Separá los números con punto y coma: 1,5; 2,5.")
+    # «1,5,2,5» son cuatro enteros o dos decimales. Con espacios, o con una cantidad impar, no hay duda.
+    if ";" not in one_line and not re.search(r"\s", one_line) and one_line.count(",") % 2 and one_line.count(",") > 1:
+        raise FilterError("No se sabe si la coma separa números o es decimal. Separá los números con punto y coma: 1; 5; 2; 5.")
     if ";" not in one_line and not re.search(r"[\r\n\t]", one_line) and not re.fullmatch(r"[\d\s,+-]+,[\d\s,+-]+,[\d\s,+-]+", one_line):
         parts = re.split(r",\s+", one_line) if re.search(r",\s", one_line) else [one_line]
     else:
@@ -296,7 +306,7 @@ _FOLD = str.maketrans({**_BASE, "\xa0": " "})
 def _char_pattern(ch: str, exact: bool) -> str:
     """Un carácter buscado, escrito tal cual o como entidad HTML (`ó`, `&oacute;`, `&#243;`)."""
     if ch.isspace():
-        return r"(?:[\s\x{A0}]|&nbsp;|&#160;)"
+        return r"(?:[\s\x{A0}]|&nbsp;|&#160;|&#[xX][aA]0;)"
     options = [ch]
     if not exact:
         base = _BASE.get(ch.lower(), ch.lower())
@@ -308,14 +318,16 @@ def _char_pattern(ch: str, exact: bool) -> str:
             code = ord(variant[0])
             name = html.entities.codepoint2name.get(code)
             if len(variant) == 1 and name:
-                out += [f"&{name};", f"&#{code};"]
+                hexa = "".join(f"[{h}{h.upper()}]" if h.isalpha() else h for h in f"{code:x}")
+                out += [f"&{name};", f"&#0*{code};", f"&#[xX]0*{hexa};"]
     return out[0] if len(out) == 1 else f"(?:{'|'.join(dict.fromkeys(out))})"
 
 
 def _text_pattern(cond: Condition) -> str:
     body = "".join(_char_pattern(ch, cond.exact) for ch in cond.value.strip())
-    start = r"\A\s*" if cond.op in ("eq", "ne", "starts") else ""
-    end = r"\s*\z" if cond.op in ("eq", "ne", "ends") else ""
+    blank = _char_pattern(" ", True)
+    start = rf"\A{blank}*" if cond.op in ("eq", "ne", "starts") else ""
+    end = rf"{blank}*\z" if cond.op in ("eq", "ne", "ends") else ""
     return f"{start}{body}{end}"
 
 
@@ -326,11 +338,16 @@ def _fold(text: str, exact: bool) -> str:
 
 def _match_texts(texts: pa.Array, cond: Condition, wanted: frozenset[str], longest: int) -> np.ndarray:
     if cond.op in ("empty", "not_empty"):
-        filled = pc.match_substring_regex(texts, r"[^\s\x{A0}]")
-        found = filled if cond.op == "not_empty" else pc.invert(filled)
+        # Los mismos espacios que en Estadísticas y en Limpieza: también los que no son del teclado.
+        blank = pc.or_(pc.equal(pc.utf8_length(texts), 0), pc.utf8_is_space(texts))
+        found = blank if cond.op == "empty" else pc.invert(blank)
     elif cond.op == "in":
         # Los textos mucho más largos que los buscados no pueden coincidir: no hace falta normalizarlos.
-        short = pc.less_equal(pc.utf8_length(pc.utf8_trim_whitespace(texts)), longest)
+        trimmed = texts
+        if pc.any(pc.match_substring(texts, "&")).as_py():  # los espacios de los extremos pueden ser entidades
+            blank = r"(?:\s|&nbsp;|&#160;|&#[xX][aA]0;)+"
+            trimmed = pc.replace_substring_regex(texts, rf"\A{blank}|{blank}\z", "")
+        short = pc.less_equal(pc.utf8_length(pc.utf8_trim_whitespace(trimmed)), longest)
         out = np.zeros(len(texts), dtype=bool)
         where = np.flatnonzero(short.to_numpy(zero_copy_only=False))
         values = pc.take(texts, pa.array(where)).to_pylist()
@@ -518,7 +535,10 @@ def count_rows(
 ) -> Optional[np.ndarray]:
     """Abre el QVD en modo lectura y devuelve las filas que cumplen (None si se canceló). `each`: ver `find_rows`."""
     header = cqvd.parse_qvd_header(Path(qvd_path))
-    validate(rf, {fh.name: _loose_kind(rf, fh.name) for fh in header.fields})
+    try:
+        validate(rf, {fh.name: _loose_kind(rf, fh.name) for fh in header.fields})
+    except FilterError:
+        validate(rf, field_kinds(header))  # el mensaje, según el tipo del campo
     fields = {fh.name: fh for fh in header.fields}
     cols: dict[str, cqvd.PreparedColumn] = {}
 
@@ -569,7 +589,9 @@ _SYMBOLS = {"gt": ">", "ge": ">=", "lt": "<", "le": "<=", "eq": "=", "ne": "!="}
 
 
 def describe_condition(cond: Condition, kind: str = TEXTO, values: bool = True) -> str:
-    labels = {op: text for k in (TEXTO, NUMERO, FECHA, kind) for op, text in OPERATORS[k]}
+    # Si no se sabe el tipo, «mayor que», salvo que el valor sea una fecha.
+    dated = re.search(r"\d[/-]\d", cond.value) is not None
+    labels = {op: text for k in (*((NUMERO, FECHA) if dated else (FECHA, NUMERO)), TEXTO, kind) for op, text in OPERATORS[k]}
     text = f"{cond.field} {labels.get(cond.op, cond.op)}"
     if cond.op in ("empty", "not_empty"):
         return text

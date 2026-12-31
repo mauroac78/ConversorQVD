@@ -51,6 +51,7 @@ def create(folder: Path) -> list[Path]:
     amounts = [round(rnd.uniform(900, 48_000), 2) for _ in range(ROWS)]
     for i in (17, 203, 418):
         amounts[i] = -amounts[i]  # lo encuentra la regla de calidad
+    more = random.Random(16)
     return [
         write_qvd(folder / "VENTAS_EJEMPLO.qvd", "VENTAS_EJEMPLO", {
             "NRO_VENTA": ("INTEGER", list(range(1, ROWS + 1))),
@@ -59,6 +60,10 @@ def create(folder: Path) -> list[Path]:
             "PRODUCTO": ("UNKNOWN", [rnd.choice(products) for _ in range(ROWS)]),
             "IMPORTE": ("REAL", amounts),
             "NOTA": ("UNKNOWN", [rnd.choice(notes) for _ in range(ROWS)]),
+            # Para mostrar la limpieza: con vacíos, con un número que se lee de dos maneras y siempre igual.
+            "DESCUENTO": ("INTEGER", [more.choice([0, 5, 10, 10, 15, None]) for _ in range(ROWS)]),
+            "TASA": ("UNKNOWN", [more.choice(["0.105", "0.210", "0.270"]) for _ in range(ROWS)]),
+            "MONEDA": ("UNKNOWN", ["ARS"] * ROWS),
         }),
         write_qvd(folder / "SUCURSALES_EJEMPLO.qvd", "SUCURSALES_EJEMPLO", {
             "COD_SUCURSAL": ("INTEGER", list(range(1, 7))),

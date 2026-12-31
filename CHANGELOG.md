@@ -1,5 +1,40 @@
 # Cambios de ConversorQVD
 
+## 1.6.0 (31/12/2026)
+
+- **Convertir solo si cambió, sin confusiones:** compara el contenido del QVD y de la salida. Antes miraba el tamaño y la fecha, y podía omitir otro QVD con el mismo nombre, el mismo tamaño y la misma fecha. Ahora lee los dos archivos enteros: en los muy grandes tarda más que antes, pero mucho menos que convertir.
+- **Una constancia por salida:** `VENTAS.parquet.constancia.json` y `VENTAS.csv.constancia.json`. Antes el Parquet y el CSV compartían una, y al alternarlos se convertía de más. Las constancias anteriores siguen sirviendo.
+- **Bases DuckDB programadas:** `--format duckdb -o ventas.duckdb` arma la base sin abrir la ventana, y las recetas también la guardan. Si falta o falla un archivo, la base anterior queda como estaba. Una receta con base se abre con la 1.6.0 o una posterior.
+- **Consultas con filtros desde la línea de comandos:** `--query` admite `--filter`, y con `--recipe` usa los archivos y los filtros de la receta.
+- **Opciones que se contradicen:** `--skip-verify` junto con `--verify-full` ahora avisa y no empieza. Antes no verificaba nada.
+- **Informe de calidad por consola, sin datos:** `--quality` ya no incluye valores de ejemplo, igual que la ventana. Para agregarlos, `--quality-examples`.
+- **Campos nuevos en un QVD regenerado:** si habías elegido qué campos exportar, los que aparecen después no se exportan solos. El archivo queda marcado con **1 campo nuevo**, y **Convertir** dice cuál es.
+- **Números que se pueden leer de dos maneras:** con `0.125` o `1,234`, **Limpieza** muestra las dos lecturas y espera que elijas. Antes sugería la coma decimal, y `0.125` pasaba a ser 125.
+- **«No se pudo convertir», sin falsos avisos:** un `<b>N/A</b>` que queda vacío porque así se pidió ya no cuenta como error. Un importe mal escrito, como `USD ARS 100` o `100 %%`, y un número tan chico que quedaría en cero, sí.
+- **Fechas pegadas:** el campo acepta la fecha entera o deja el texto como vino, marcado como inválido. Antes, `31/12/20245` pasaba a ser 31/12/2024.
+- **Reglas de calidad de un campo que ya no está:** aparecen en la tabla como **Sin campo**, para cambiarles el campo o quitarlas. Antes quedaban ocultas.
+- **Limpieza nueva, para todos los campos:** textos, números y fechas. La tabla muestra un ejemplo, cómo queda, qué se le hace y si hay algo para revisar. A la derecha, las acciones del campo elegido en el orden en que se aplican, y un buscador que ofrece solo las que sirven para su tipo.
+- **Completar los vacíos:** con el promedio, la mediana, el valor más frecuente o uno fijo. Se calcula con todas las filas del archivo, aunque haya un filtro, y el valor usado queda anotado en el registro.
+- **Más acciones:** redondear, vaciar los valores atípicos o llevarlos al límite, quitar la hora de una fecha y dejar solo los dígitos de un texto, como en un CUIT con guiones.
+- **Revisar sugerencias:** una ventana para decidir campo por campo, con el resultado de cada respuesta a la vista. Cada decisión se guarda al aceptarla, y las que no tienen avisos se pueden aceptar juntas. Nada se aplica solo. Reemplaza a **Aplicar sugerencias**.
+- **Columnas que no dicen nada:** propone no exportar las que están vacías o tienen un solo valor.
+- **Antes y después, a lo ancho:** la parte que cambia va marcada, también cuando está al final de un texto largo. Lo que no se puede convertir va primero. Antes de aplicar una sugerencia ya se ve cómo quedaría.
+- **Paneles que se ocultan:** en **Estadísticas**, **Calidad**, **Filtrar** y **Limpieza**, una flecha en el borde del panel de la derecha lo oculta y le da el lugar a la tabla. También con `Ctrl+Mayús+B`. Cada uno se recuerda por separado, y vuelve solo al agregar una regla o una condición, o con doble clic en una fila. La flecha de la lista de archivos ahora es más chica y discreta.
+- **Detectar HTML en este archivo:** el botón deja elegir entre el archivo elegido y todos los incluidos. Antes eran siempre todos.
+- **Espacios y dígitos de otros alfabetos:** **Quitar espacios repetidos** también une los espacios especiales, y un número o una fecha con dígitos que no son 0-9 queda sin convertir.
+- **Ocultar valores tapa más:** también los datos que citan los errores de fuera de rango y de conversión de DuckDB.
+- **Filtros:** al borrar una condición, la fórmula se renumera sola y avisa si usaba la borrada. Una lista como `1,5,2,5`, que se puede leer de dos maneras, pide separar con espacios o punto y coma. Dos condiciones sobre un mismo campo ya no dan error al contar.
+- **Totales muy grandes en Consultar:** una suma que no entra en 64 bits se guarda como decimal de 38 cifras. Antes la consulta fallaba al guardar.
+- **Correcciones de la consulta:** reconoce `TOP` dentro de una subconsulta, y no propone un cambio que la deje peor o sin sentido.
+- **El QVD cambia mientras se convierte:** se avisa siempre y queda la salida anterior. Antes se comprobaba solo al guardar la constancia.
+- **`--dual` mal escrito** y dos columnas de salida con el mismo nombre avisan antes de empezar.
+- **Un reporte que no se puede escribir** ya no hace figurar como fallida una conversión que salió bien.
+- **Archivo tomado por otro programa:** si un QVD de la lista cambió y todavía no se puede leer, se vuelve a intentar al volver a la ventana. Antes quedaban los datos viejos.
+- **Campos ocultos por el buscador:** ya no se pueden editar sin verlos, con **F2** ni con el botón.
+- **Fechas:** **2026-02-31** queda como se escribió, marcada como inválida. Con el calendario abierto, los atajos con **Ctrl** vuelven a ser los de la ventana.
+- **Actualizar, más seguro:** si hay que volver a la versión anterior, también quita lo que la nueva había agregado, y no abre la aplicación si quedaron archivos mezclados.
+- **Detalles:** los paneles conservan el tamaño que les diste al achicar la ventana, la fila elegida se distingue mejor, las tarjetas que solo informan no se iluminan y el recorrido guiado se puede leer con un lector de pantalla.
+
 ## 1.5.0 (31/12/2026)
 
 - **Recorrido guiado:** carteles con flechas que explican cada paso, desde agregar archivos hasta los de salida. En cada paso se resaltan la sección y la vista donde se está. Los verdes explican, los amarillos avisan y los rojos señalan lo que puede perder trabajo. Se avanza, se vuelve y se sale en cualquier momento. Se ofrece la primera vez y queda en **Ayuda**, completo o por sección. Usa una ventana de práctica con archivos inventados: los propios no se tocan, y al terminar se borra todo lo generado.

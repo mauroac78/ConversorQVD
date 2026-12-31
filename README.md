@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 1.5.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.6.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -24,7 +24,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
   - **CSV (`--format csv`):** permite elegir delimitador (`;`, `,`, `TAB`, `|` o personalizado), encierra texto entre comillas dobles RFC-4180 para que los saltos de línea o separadores dentro de un texto **no rompan filas ni columnas**, agrega la marca UTF-8 (BOM) para que Excel muestre bien tildes y eñes al abrirlo con doble clic, y soporta compresión directa a `.zip` (compatible con archivos > 4 GB vía Zip64), `.csv.gz` o `.csv.zst`.
 - **Tipos fieles a los datos reales (sin pérdida silenciosa):** inspecciona las tablas de símbolos binarias además del XML para evitar pérdidas cuando el XML dice `FIX` pero los datos son texto o mixtos.
 - **Limpieza opcional y optimizada de HTML (`--clean-html`):** permite elegir columnas globales (`DETALLE`), por archivo (`NOTAS:DETALLE`) o autodetectar (`auto`) para agregar `<COL>_LIMPIO` sin HTML ni entidades, preservando saltos de párrafo (`\n` / `\n\n`) y acelerando textos repetidos con caché por símbolo.
-- **Otras limpiezas de textos (`--clean`):** quitar espacios, caracteres invisibles o tildes, dejar vacío lo que significa «sin dato», y convertir a número (`$ 1.234,56`, `USD 1,234.56`) o a fecha. Se agrega `<COL>_LIMPIO` con su tipo; el original no cambia. Lo que no se puede convertir queda vacío y se informa.
+- **Otras limpiezas (`--clean`), para textos, números y fechas:** quitar espacios, caracteres invisibles o tildes, dejar vacío lo que significa «sin dato», dejar solo los dígitos, y convertir a número (`$ 1.234,56`, `USD 1,234.56`) o a fecha; completar los vacíos con el promedio, la mediana, el más frecuente o un valor fijo; redondear, y vaciar o limitar los atípicos. Lo que se calcula usa todas las filas del archivo, aunque haya un filtro. Se agrega `<COL>_LIMPIO` con su tipo; el original no cambia. Lo que no se puede convertir queda vacío y se informa.
 - **Usa los núcleos de cada PC:** comprime el ZIP en varios hilos (con zlib-ng) y limpia el HTML en varios procesos desde 4 núcleos lógicos. En una PC con un solo núcleo funciona igual, aunque tarda más. `--workers` limita cuántos usar.
 - **Exportar solo una parte:** elegí campos y filtrá filas con condiciones sobre fechas, números y textos, combinadas con Y, O, NO y paréntesis (`--columns`, `--exclude-columns`, `--filter`, `--filter-combine`). La salida termina en `_filtrado`.
 - **Cambiar campos:** otro nombre en la salida (`--rename`) y, en los campos que guardan número y texto, exportar el texto, el número o los dos (`--dual`).
@@ -32,7 +32,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Base DuckDB (en la aplicación):** todo lo elegido en una sola base, con una tabla por cada elemento. La base anterior se reemplaza solo si nada falló.
 - **Consultar sin convertir:** SQL sobre uno o varios QVD (sección **Consultar** o `--query`), con consultas de ejemplo, cruces sugeridos y unión de archivos con los mismos campos. En la aplicación, cada tabla respeta los filtros de filas de **Preparar salida**, salvo que se elija **Originales completos**. El resultado se convierte desde **Convertir** a Parquet, CSV o una base DuckDB, y **Resultados** muestra la consulta y los filtros aplicados. Las consultas no tienen acceso a otros archivos.
 - **Recetas y automatización:** una receta (`.receta.json`) guarda los archivos, los campos, los filtros y las opciones de salida. Se repite desde la ventana o con `--recipe`, también desde una tarea programada. Si a un QVD le falta un campo de la receta, no se convierte y se avisa.
-- **Solo lo que cambió y constancia:** `--only-changed` omite los QVD que siguen iguales; `--receipt` deja una constancia con SHA-256, filas, filtros y nivel de verificación.
+- **Solo lo que cambió y constancia:** `--only-changed` omite los QVD que siguen iguales; `--receipt` deja una constancia por salida, con SHA-256, filas, filtros y nivel de verificación.
 - **Reglas de calidad:** qué tiene que cumplir cada campo (no está vacío, no se repite, está entre dos valores, está en una lista, tiene cierto largo…), con cuántas filas no cumplen, ejemplos e informe HTML. Distingue errores de avisos, y las reglas se guardan en la receta.
 - **Gráficos, comparación e información técnica:** distribución y valores más frecuentes de cada campo, diferencias de estadísticas entre dos archivos, y origen y peso de cada campo del QVD.
 - **Estadísticas y vista previa sin convertir:** distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada campo, con exportación a CSV o HTML, y las primeras 100 filas del original o de la salida, con los campos, nombres y filtros elegidos. También estima el tamaño de la salida y avisa si puede no entrar en el disco.
@@ -73,8 +73,9 @@ ConversorQVD/
 ├── navegacion.py              # Barra de secciones
 ├── seccion_archivos.py        # Sección «Archivos» y lista lateral
 ├── seccion_convertir.py       # Sección «Convertir»: opciones y qué se va a escribir
-├── limpieza.py                # Limpiezas de textos: operaciones, conversión y sugerencias
+├── limpieza.py                # Limpiezas de textos, números y fechas: operaciones, conversión y sugerencias
 ├── seccion_limpieza.py        # Vista «Limpieza» de «Preparar salida»
+├── revision_limpieza.py       # Ventana «Revisar sugerencias» de Limpieza
 ├── recetas.py                 # Recetas: guardar, leer y aplicar una configuración
 ├── constancia.py              # Constancia de conversión y detección de cambios
 ├── consola.py                 # Entrada de ConversorQVD-consola.exe
@@ -144,7 +145,16 @@ La receta se guarda desde la ventana (**Recetas → Guardar como receta…**) y 
 
 Código de salida: `0` si todo salió bien o no había cambios, `1` si algún archivo falló, falta o no tiene un campo de la receta, y `2` si no pudo empezar.
 
-`--only-changed` compara el tamaño y la fecha del QVD, las opciones, el nivel de verificación y el tamaño de la salida con los de la constancia. Si se borra la constancia, el archivo se vuelve a convertir.
+`--only-changed` compara las opciones, el nivel de verificación y el contenido del QVD y de la salida (con su huella SHA-256) con los de la constancia. Lee los dos archivos enteros: tarda más que mirar la fecha, pero no confunde dos QVD distintos con el mismo nombre. Si se borra la constancia, el archivo se vuelve a convertir.
+
+### Todo a una base DuckDB
+
+```powershell
+# Una sola base, con una tabla por QVD
+.\ConversorQVD-consola.exe C:\datos --format duckdb -o C:\salida\ventas.duckdb
+```
+
+También se puede guardar una receta con ese formato y ejecutarla con `--recipe`. La base se arma de nuevo cada vez y reemplaza a la anterior solo si todos los archivos salieron bien. No se combina con `--only-changed`, `--skip-existing`, `--receipt` ni `--save-report`.
 
 ### Control de calidad
 
@@ -153,7 +163,7 @@ Código de salida: `0` si todo salió bien o no había cambios, `1` si algún ar
 .\ConversorQVD-consola.exe --recipe C:\recetas\ventas.receta.json --quality C:\informes\ventas.html
 ```
 
-Las reglas se arman en **Explorar → Calidad** y se guardan con la receta. Termina con `0` si no hay errores, aunque haya avisos, y con `1` si hay algún error, una regla que no se pudo comprobar o un archivo que falta. El informe incluye ejemplos de los valores que no cumplen: tenelo en cuenta antes de compartirlo. Una conversión con `--recipe` no comprueba las reglas.
+Las reglas se arman en **Explorar → Calidad** y se guardan con la receta. Termina con `0` si no hay errores, aunque haya avisos, y con `1` si hay algún error, una regla que no se pudo comprobar o un archivo que falta. El informe no incluye valores de los datos; con `--quality-examples` agrega algunos de los que no cumplen. Los nombres de los campos y los valores escritos en las reglas aparecen siempre. Una conversión con `--recipe` no comprueba las reglas.
 
 ### Consultas SQL
 
@@ -163,7 +173,12 @@ Las reglas se arman en **Explorar → Calidad** y se guardan con la receta. Term
 
 # Guardar todo el resultado de una consulta escrita en un archivo
 .\ConversorQVD-consola.exe C:\datos\VENTAS.qvd C:\datos\CLIENTES.qvd --query cruce.sql -o C:\salida\cruce.parquet
+
+# Consultar solo las filas que cumplen un filtro
+.\ConversorQVD-consola.exe C:\datos\VENTAS.qvd --query "SELECT count(*) AS N FROM VENTAS" --filter "IMPORTE > 1000"
 ```
+
+`--filter` se aplica a todos los archivos indicados. Para un filtro distinto en cada uno, usá `--recipe`: toma los archivos y los filtros de la receta, pero no sus campos ni sus limpiezas.
 
 Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del nombre pasan a `_`, y si empieza con un número se le antepone `T_`: `VENTAS 2024.qvd` es `VENTAS_2024`. El formato sale de la extensión: `.parquet`, `.csv`, `.zip`, `.csv.gz`, `.csv.zst` o `.duckdb`. Las consultas usan la sintaxis de DuckDB. Solo se admite una consulta de lectura por vez, sin acceso a otros archivos.
 
@@ -172,14 +187,14 @@ Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del no
 | Flag | Descripción | Default |
 |---|---|---|
 | `inputs` | Carpeta(s), archivo `.qvd` o lista de `.qvd` (si se omite, pide por consola). | Interactivo |
-| `-o`, `--output-dir` | Carpeta destino para los archivos generados. | Misma carpeta de cada `.qvd` |
-| `--format` | Formato de salida: `parquet` o `csv`. | `parquet` |
+| `-o`, `--output-dir` | Carpeta destino para los archivos generados. Con `--format duckdb`, la base. | Misma carpeta de cada `.qvd` |
+| `--format` | Formato de salida: `parquet`, `csv` o `duckdb` (una sola base). | `parquet` |
 | `--compression` | Compresión Parquet: `zstd`, `snappy`, `gzip`, `none`. | `zstd` |
 | `--csv-sep` | Separador CSV: un símbolo o `TAB`. No admite letras, números, espacios, comillas ni `.` `+` `-` `:`. | `;` |
 | `--csv-compression` | Compresión CSV: `none` (`.csv`), `zip` (`.zip`), `gzip` (`.csv.gz`), `zstd` (`.csv.zst`). | `none` |
 | `--csv-quoting` | Comillas CSV: `needed` (texto/saltos de línea) o `all_valid` (todos los valores). | `needed` |
 | `--clean-html` | Genera `<COL>_LIMPIO` sin HTML: `auto`, `COL` o `ARCHIVO:COL`. | Desactivado |
-| `--clean` | `CAMPO=LIMPIEZA+LIMPIEZA`, se puede repetir. Limpiezas: `html`, `invisibles`, `saltos`, `extremos`, `repetidos`, `vacios`, `mayusculas`, `minusculas`, `titulo`, `tildes`, `numero_coma`, `numero_punto`, `fecha`. | Desactivado |
+| `--clean` | `CAMPO=LIMPIEZA+LIMPIEZA`, se puede repetir. Limpiezas: `html`, `invisibles`, `saltos`, `extremos`, `repetidos`, `vacios`, `mayusculas`, `minusculas`, `titulo`, `tildes`, `digitos`, `numero_coma`, `numero_punto`, `fecha`, `sin_hora`, `atipicos_vacios`, `atipicos_limite`, `redondear_0`, `redondear_2`, `completar_media`, `completar_mediana`, `completar_moda`, `completar=VALOR`. | Desactivado |
 | `--columns` | Campos a exportar, separados por coma. | todos |
 | `--exclude-columns` | Campos que no se exportan. Se pueden usar igual en `--filter`. | — |
 | `--filter` | Condición para filtrar filas; se puede repetir. Formas: `CAMPO > valor` (también `>=`, `<`, `<=`, `=`, `!=`), `CAMPO contiene texto`, `empieza`, `termina`, `CAMPO entre A y B`, `CAMPO lista A;B;C`, `CAMPO vacio`, `CAMPO no vacio`. | — |
@@ -189,8 +204,9 @@ Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del no
 | `--query` | Consulta SQL o archivo `.sql` sobre los QVD indicados. Con `-o`, guarda el resultado en ese archivo. | — |
 | `--recipe` | Receta a ejecutar. No se combina con las opciones que ya guarda la receta. | — |
 | `--quality` | Con `--recipe`: comprueba las reglas de calidad y guarda el informe `.html`, sin convertir. | — |
-| `--only-changed` | Omitir los QVD que no cambiaron. | Desactivado |
-| `--receipt` | Guardar `<nombre>.constancia.json` junto a cada salida. | Desactivado |
+| `--quality-examples` | Con `--quality`: agrega al informe algunos valores que no cumplen. | Desactivado |
+| `--only-changed` | Omitir los QVD que no cambiaron. Compara el contenido. | Desactivado |
+| `--receipt` | Guardar `<salida>.constancia.json` junto a cada salida. | Desactivado |
 | `--log` | Agregar todo lo que se muestra a un archivo de texto. | — |
 | `--workers` | Núcleos a usar: `0` todos, `1` uno solo, `N` como máximo N. | `0` (todos) |
 | `-r`, `--recursive` | Buscar `.qvd` recursivamente en subcarpetas. | Desactivado |

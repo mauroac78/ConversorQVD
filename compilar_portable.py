@@ -96,6 +96,7 @@ def controlar_peso(carpeta: Path, aviso: float = PESO_AVISO_MB, maximo: float = 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Genera la versión portable de ConversorQVD.")
     parser.add_argument("--prueba", type=Path, help="QVD chico para probar el ejecutable al terminar (solo se lee).")
+    parser.add_argument("--destino", type=Path, help="Otra carpeta para el resultado, por si la habitual está en uso.")
     args = parser.parse_args()
 
     fuente = (RAIZ / "conversor_qvd.py").read_text(encoding="utf-8")
@@ -106,6 +107,7 @@ def main() -> int:
     numeros = tuple(int(x) for x in version.groups())
 
     base = Path(tempfile.gettempdir()) / "cqvd_build"
+    destino = args.destino.resolve() if args.destino else base / "dist"
     py = base / "venv" / "Scripts" / "python.exe"
     if not py.exists():
         venv.create(base / "venv", with_pip=True)
@@ -131,11 +133,11 @@ def main() -> int:
     subprocess.run(
         [
             py, "-m", "PyInstaller", "--noconfirm", "--clean", "--log-level", "WARN",
-            "--distpath", base / "dist", "--workpath", base / "work", receta,
+            "--distpath", destino, "--workpath", base / "work", receta,
         ],
         check=True,
     )
-    exe = base / "dist" / "ConversorQVD" / "ConversorQVD.exe"
+    exe = destino / "ConversorQVD" / "ConversorQVD.exe"
     # La guía de uso acompaña siempre al .exe: sin ella no se entrega el portable.
     guia = RAIZ / "Guia_de_uso_ConversorQVD.html"
     if not guia.is_file():

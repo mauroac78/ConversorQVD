@@ -101,7 +101,7 @@ class QualityPanel(piezas.DetailPanel):
         side.body.addStretch(1)
         table = piezas.list_table("Reglas de calidad", self.COLUMNS, stretch=2, pill=0, optional=4)
         rows = piezas.RowsView("Ver más filas…", "Filas que no cumplen la regla elegida")
-        super().__init__(list(self.cards.values()), table, side, rows)
+        super().__init__(list(self.cards.values()), table, side, rows, "el editor de reglas")
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("Buscar campo o regla…")
         self.txt_search.setClearButtonEnabled(True)
@@ -125,7 +125,7 @@ class QualityPanel(piezas.DetailPanel):
         """Muestra las reglas de un archivo, sin emitir `changed`."""
         self.blockSignals(True)
         row = self.current()
-        self._kinds, self._rules = dict(kinds), [r for r in rules if r.field in kinds]
+        self._kinds, self._rules = dict(kinds), list(rules)
         self._report, self._problems = None, []
         self._rebuild(min(max(row, 0), len(self._rules) - 1))
         self.blockSignals(False)
@@ -262,6 +262,8 @@ class QualityPanel(piezas.DetailPanel):
             problem = (self._problems[r] if r < len(self._problems) else "") or (res.problem if res is not None else "")
             if problem:
                 pill, tone = "! Incompleta" if res is None else "? Sin comprobar", piezas.CAUTION
+                if rule.field not in self._kinds:
+                    pill = "! Sin campo"
             text = _capital(calidad.describe(rule, self._kinds.get(rule.field, filtros.TEXTO)))
             for c, value in enumerate((pill, rule.field, text, failed, share)):
                 self.table.item(r, c).setText(value)

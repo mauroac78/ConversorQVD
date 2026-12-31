@@ -22,7 +22,7 @@ import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 import numpy as np
 import pyarrow as pa
@@ -265,6 +265,9 @@ def _number_bars(values: np.ndarray, counts: np.ndarray) -> list[Bar]:
     step = next(m * power for m in (1, 2, 5, 10) if m * power >= raw * 0.999)
     if whole:
         step = max(1.0, round(step))
+    # Fuera de estos límites, las etiquetas saldrían todas iguales o con cientos de cifras.
+    if step < 1e-9 or max(abs(lo), abs(hi)) >= 1e18:
+        return []
     first, last = int(np.floor(lo / step + 1e-9)), int(np.floor(hi / step + 1e-9))
     # Con números enormes y casi iguales, los tramos no se distinguen.
     if last - first > 3 * _BARS or first * step + step == first * step:
@@ -501,6 +504,7 @@ def compute_field_stats(
                     nulls[i] += _count_values(cqvd.unpack_field_indices(rec, fh), fh, counts[i])
                 tick(rec.size, "Contando valores y nulos")
                 del rec
+            names = {fh.name.casefold() for fh in hdr.fields}
             for i, fh in enumerate(hdr.fields):
                 if cancelled():
                     return None
@@ -509,7 +513,10 @@ def compute_field_stats(
                 cnt, counts[i] = counts[i], np.empty(0, dtype=dtype)
                 st = FieldStats(fh.name, "vacio", hdr.no_of_records, nulls[i], int(np.count_nonzero(cnt)))
                 out.append(st)
-                if st.distinct == 0:
+                ops = specs.get(fh.name)
+                if f"{fh.name}{limpieza.SUFFIX}".casefold() in names:  # el motor también la omite
+                    ops = None
+                if st.distinct == 0 and not ops:
                     tick(fh.length, fh.name)
                     continue
                 col = cqvd.prepare_symbol_column(mm, hdr, fh)
@@ -522,10 +529,10 @@ def compute_field_stats(
                         st.distinct = int(np.count_nonzero(cnt))
                     cnt = merge_counts(cnt, same_values(col))
                     st.distinct = int(np.count_nonzero(cnt))
-                    _fill_stats(st, col, cnt, cancelled, lambda n, name=fh.name: tick(n, f"Analizando {name}"))
-                    ops = specs.get(fh.name)
-                    if ops and pa.types.is_string(col.arrow_type) and (
-                        limpieza.result_type(ops) != "string" or fh.length <= _CLEAN_MAX_BYTES
+                    if st.distinct:
+                        _fill_stats(st, col, cnt, cancelled, lambda n, name=fh.name: tick(n, f"Analizando {name}"))
+                    if ops and not limpieza.problem(ops, col.arrow_type) and (
+                        limpieza.result_type(ops, col.arrow_type) != "string" or fh.length <= _CLEAN_MAX_BYTES
                     ):
                         cleaned = _clean_stats(st, col, cnt, ops, cancelled)
                         if cleaned is not None:
@@ -544,8 +551,12 @@ def _clean_stats(
 ) -> Optional[FieldStats]:
     """Estadísticas de la columna limpia: valores distintos del original pueden pasar a ser el mismo."""
     found: dict[Any, int] = {}
-    nulls = st.nulls
+    nulls, user_ops = st.nulls, ops
     used = np.flatnonzero(cnt)
+    ops = _resolved(col, cnt, ops)
+    fill = limpieza.fill_value(ops)
+    if fill is not None and nulls:
+        found[fill], nulls = nulls, 0
     for start in range(0, used.size, 50_000):
         if cancelled():
             return None
@@ -556,17 +567,17 @@ def _clean_stats(
                 nulls += times
             else:
                 found[value] = found.get(value, 0) + times
-    out = FieldStats(f"{st.name}{limpieza.SUFFIX}", "vacio", st.rows, nulls, len(found), source=st.name, clean=ops)
+    out = FieldStats(f"{st.name}{limpieza.SUFFIX}", "vacio", st.rows, nulls, len(found), source=st.name, clean=user_ops)
     if not found:
         return out
     pairs = list(found.items())
     counts = np.array([c for _, c in pairs], dtype=np.int64)
-    kind = limpieza.result_type(ops)
+    kind = limpieza.result_type(ops, col.arrow_type)
     if kind == "string":
         out.kind = "texto"
         blank = _blank_texts(pa.array([v for v, _ in pairs], pa.string()))
         _length_stats(out, [(np.array([len(v) for v, _ in pairs]), counts, blank)])
-    elif kind == "date32":
+    elif kind in ("date32", "timestamp"):
         out.kind = "fecha"
         _date_stats(out, pairs)
     else:
@@ -576,6 +587,69 @@ def _clean_stats(
         out.top = [(pairs[i][0], int(counts[i])) for i in top_indices(counts, TOP_VALUES)]
         out.top_value, out.top_count = out.top[0]
     return out
+
+
+def _resolved(col: cqvd.PreparedColumn, cnt: np.ndarray, ops: tuple[str, ...]) -> tuple[str, ...]:
+    """Las operaciones con lo que depende de todo el campo ya calculado. `cnt`: en cuántas filas está cada símbolo."""
+    if not limpieza.CALCULATED & set(ops):
+        return limpieza.resolve(ops, col.arrow_type)
+    used = np.flatnonzero(cnt)
+    values = (
+        v for start in range(0, used.size, 50_000)
+        for v in cqvd.materialize_column_chunk(col, used[start : start + 50_000].astype(np.int64)).to_pylist()
+    )
+    return limpieza.resolve(ops, col.arrow_type, values, cnt[used].tolist())
+
+
+def resolve_cleaning(
+    mm: mmap.mmap, hdr: cqvd.QvdHeader, specs: limpieza.Specs, check: Callable[[], None] = lambda: None
+) -> limpieza.Specs:
+    """Las limpiezas de cada campo, con el promedio, la moda o los límites calculados sobre todas las filas del archivo.
+
+    `check` puede lanzar una excepción para cancelar.
+    """
+    fields = {fh.name: fh for fh in hdr.fields}
+    counted = [name for name, ops in specs.items() if limpieza.CALCULATED & set(ops)]
+    counts = {name: np.zeros(max(fields[name].no_of_symbols, 0), dtype=np.int64) for name in counted}
+    if counted:
+        for rec in _index_blocks(mm, hdr):
+            check()
+            for name in counted:
+                _count_values(cqvd.unpack_field_indices(rec, fields[name]), fields[name], counts[name])
+            del rec
+    out: limpieza.Specs = {}
+    for name, ops in specs.items():
+        check()
+        if name not in counts and not any(op.startswith("completar=") for op in ops):
+            out[name] = ops
+            continue
+        col = cqvd.prepare_symbol_column(mm, hdr, fields[name])
+        try:
+            out[name] = _resolved(col, counts.get(name, np.empty(0, dtype=np.int64)), ops)
+        finally:
+            cqvd.release_prepared_columns([col])
+            del col
+    return out
+
+
+def resolve_file(qvd_path: Path, specs: limpieza.Specs, cancel_event: Optional[threading.Event] = None) -> Optional[limpieza.Specs]:
+    """`resolve_cleaning` de un archivo. None si se canceló."""
+
+    def check() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError
+
+    hdr = cqvd.parse_qvd_header(Path(qvd_path))
+    types = lector.guess_types(hdr)
+    fits = {name: ops for name, ops in specs.items() if not limpieza.problem(ops, types[name])}
+    with Path(qvd_path).open("rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            return {**specs, **resolve_cleaning(mm, hdr, fits, check)}
+        except InterruptedError:
+            return None
+        finally:
+            _close_map(mm)
 
 
 def _date_stats(st: FieldStats, pairs: list[tuple[Any, int]]) -> None:
@@ -643,6 +717,8 @@ class FieldDiff:
 def _relative_change(a: Optional[float], b: Optional[float]) -> float:
     if a is None or b is None or a == b:
         return 0.0
+    if not (np.isfinite(a) and np.isfinite(b)):
+        return 1.0
     return abs(b - a) / max(abs(a), abs(b))
 
 
@@ -862,8 +938,8 @@ def output_columns(
         mode = "texto" if name in excluded else duals.get(name, "texto")
         if name not in excluded and mode != "numero":
             out.append((new, values, kind))
-        if name in clean:
-            out.append((f"{new}_LIMPIO", limpieza.clean_batch(values, clean[name]), limpieza.result_type(clean[name])))
+        if name in clean and not limpieza.problem(clean[name], kind):
+            out.append((f"{new}_LIMPIO", limpieza.clean_batch(values, clean[name]), limpieza.result_type(clean[name], kind)))
         if mode != "texto":
             out.append((new if mode == "numero" else f"{new}{cqvd.NUMBER_SUFFIX}", *prev.numbers[name]))
     return out
@@ -911,6 +987,55 @@ def _sample_big_text(
     for row, u in zip(np.flatnonzero(ix >= 0), inverse.ravel()):
         out[int(row)] = texts[int(u) % len(texts)]
     return pa.array(out, pa.string())
+
+
+@dataclass
+class Sample:
+    """Algunos valores distintos de un campo, para mostrar qué le hace una limpieza."""
+
+    values: list[Any]  # si puede haber filas vacías, el primero es None
+    kind: str = "string"  # tipo de Arrow
+    html: bool = False
+    alone: str = ""  # «vacía» si la columna no tiene datos, «única» si tiene un solo valor
+
+
+def sample_values(qvd_path: Path, limit: int = 400, cancel_event: Optional[threading.Event] = None) -> Optional[dict[str, Sample]]:
+    """Hasta `limit` valores distintos de cada campo. None si se canceló.
+
+    No recorre las filas: si puede haber vacíos, y si la columna tiene un solo valor, sale de la cabecera.
+    """
+    texts = sample_texts(qvd_path, limit, cancel_event)
+    if texts is None:
+        return None
+    hdr = cqvd.parse_qvd_header(Path(qvd_path))
+    types = lector.guess_types(hdr)
+    out: dict[str, Sample] = {}
+    if hdr.file_size == 0:
+        return out
+    with Path(qvd_path).open("rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            for fh in hdr.fields:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                gaps = [None] if fh.bias < 0 else []
+                if fh.no_of_symbols <= 0:
+                    out[fh.name] = Sample([None], types[fh.name], alone="vacía")
+                    continue
+                if fh.name in texts:
+                    values, html = texts[fh.name]
+                    out[fh.name] = Sample([*gaps, *values], html=html)
+                    if len(values) == fh.no_of_symbols and not any(v and v.strip() for v in values):
+                        out[fh.name].alone = "vacía"
+                else:
+                    ix = np.arange(min(limit, fh.no_of_symbols), dtype=np.int64)
+                    found = _materialize_rows(mm, hdr, _prefix_header(mm, hdr, fh, ix.size) if fh.length > _BIG_TABLE_BYTES else fh, ix)
+                    out[fh.name] = Sample([*gaps, *(v for v in dict.fromkeys(found.to_pylist()) if v is not None)], str(found.type))
+                if fh.no_of_symbols == 1 and not out[fh.name].alone and hdr.no_of_records > 1:
+                    out[fh.name].alone = "única"
+            return out
+        finally:
+            _close_map(mm)
 
 
 def sample_texts(
@@ -999,7 +1124,7 @@ def _sample_table(
             arrays.append(number)
         if fh.name in clean:
             names.append(f"{fh.name}_LIMPIO")
-            arrays.append(pa.array(limpieza.clean_batch(arr.to_pylist(), clean[fh.name]), cqvd.clean_arrow_type(clean[fh.name])))
+            arrays.append(pa.array(limpieza.clean_batch(arr.to_pylist(), clean[fh.name]), cqvd.clean_arrow_type(clean[fh.name], arr.type)))
     return pa.table(arrays, names=names)
 
 
@@ -1024,6 +1149,9 @@ def estimate_output_size(
     def cancelled() -> bool:
         return cancel_event is not None and cancel_event.is_set()
 
+    if not isinstance(clean_cols, Mapping):
+        clean_cols = list(clean_cols)
+    export_cols = None if export_cols is None else list(export_cols)
     hdr = cqvd.parse_qvd_header(Path(qvd_path))
     total = hdr.no_of_records if row_numbers is None else len(row_numbers)
     if total == 0 or (export_cols is not None and not list(export_cols) and not list(clean_cols)):

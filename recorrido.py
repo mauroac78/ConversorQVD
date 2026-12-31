@@ -6,7 +6,9 @@ se borra todo lo que generó el recorrido.
 
 from __future__ import annotations
 
+import html
 import logging
+import re
 import shutil
 import tempfile
 import time
@@ -165,9 +167,27 @@ def _clean(tour: "Tour") -> Iterator[Condition]:
         w._change_clean({"NOTA": ("html", "extremos")})
     table = w.clean_panel.table
     yield lambda: w._sample_worker is None and table.rowCount() > 0  # la muestra se lee aparte
-    for row in range(table.rowCount()):
-        if table.item(row, 0).text() == "NOTA":
-            table.selectRow(row)
+    w.clean_panel.select(w.clean_panel.row_of("NOTA"))
+
+
+def _clean_field(name: str, op: str = "") -> Callable[["Tour"], Iterator[Condition]]:
+    """Limpieza con ese campo elegido y, si hace falta, con una acción."""
+    def prepare(tour: "Tour") -> Iterator[Condition]:
+        yield from _clean(tour)
+        w = tour.window
+        if op and name not in w._current_item().clean_cols:
+            w._change_clean({name: (op,)})
+        yield lambda: w._values_worker is None and not w._values_wanted  # el promedio y los demás se calculan aparte
+        panel = w.clean_panel
+        panel.select(panel.row_of(name))
+        panel.table.scrollToItem(panel.table.item(panel.row_of(name), 0))
+
+    return prepare
+
+
+def _clean_row(w: Any, name: str) -> Cells:
+    table = w.clean_panel.table
+    return Cells(table, 0, table.columnCount() - 1, w.clean_panel.row_of(name))
 
 
 def _filter(tour: "Tour") -> Iterator[Condition]:
@@ -268,6 +288,11 @@ STEPS = (
          "<b>Calcular</b> revisa todas las filas: distintos, vacíos, mínimo, máximo y el valor más frecuente. Al costado se "
          "dibuja el campo elegido.",
          lambda w: (w.btn_calc_stats, w.btn_compare, w.btn_export_stats), _stats),
+    Step("Explorar", TIP, "Más lugar para la tabla",
+         "Esta flecha <b>oculta el panel de la derecha</b>, y con otro clic vuelve. También con <b>Ctrl+Mayús+B</b>. La tienen "
+         "Estadísticas, Calidad, Filtrar y Limpieza, y cada una recuerda cómo la dejaste.<br>La lista de archivos se oculta igual, "
+         "con la flecha de la izquierda o <b>Ctrl+B</b>.",
+         lambda w: (w.stats_pane.button,), _stats),
     Step("Explorar", TIP, "Calidad",
          "Escribís qué tiene que cumplir cada campo y <b>Comprobar</b> cuenta las filas que fallan. Acá encontró 3 importes "
          "negativos: abajo se ven cuáles son.",
@@ -281,15 +306,35 @@ STEPS = (
          "la salida</b>. También podés elegir el campo y apretar <b>F2</b> o <b>Cambiar campo…</b><br>2. Escribí FECHA_VENTA y "
          "aceptá.<br>El nombre nuevo queda en verde. Para volver al original, borralo.",
          lambda w: (Cells(w.tbl_fields, 2, 6, _row(w, "FECHA")),), _rename, lambda w: (w.btn_rename, Cells(w.tbl_fields, 6, 6, _row(w, "FECHA")))),
-    Step("Preparar salida", TIP, "Limpieza: elegí qué quitar",
-         "1. Elegí el campo en la tabla. Acá, <b>NOTA</b>.<br>2. Tildá al costado lo que querés quitar: etiquetas HTML, espacios, "
-         "tildes… También se puede convertir un texto en número o fecha.",
-         lambda w: (w.clean_panel.widget(1),), _clean),
+    Step("Preparar salida", TIP, "Limpieza: todos los campos, de un vistazo",
+         "Cada renglón muestra un valor y cómo queda. <b>Revisión</b> dice qué falta:<br>• <b>Listo:</b> tiene acciones y no hay "
+         "problemas.<br>• <b>Sugerido</b>, en gris: una propuesta. No se aplica sola.<br>• <b>Elegir</b> o <b>1 aviso:</b> hay algo "
+         "para mirar. <b>Con avisos</b>, arriba, muestra solo esos.",
+         lambda w: (w.clean_panel.table,), _clean, lambda w: (w.clean_panel.scope,)),
+    Step("Preparar salida", TIP, "Limpieza: elegí qué hacer",
+         "1. Elegí el campo en la tabla. Acá, <b>NOTA</b>.<br>2. <b>Agregar acción…</b> abre un buscador con lo que sirve para ese "
+         "campo: en un texto, quitar HTML o espacios y convertir en número o fecha; en un número, redondear o completar los "
+         "vacíos.<br>3. Las acciones quedan numeradas, en el orden en que se hacen. Con la <b>✕</b> se quitan.",
+         lambda w: (w.clean_panel.side,), _clean),
     Step("Preparar salida", TIP, "Limpieza: qué se genera",
          "Se agrega una columna con el mismo nombre terminado en <b>_LIMPIO</b>. Si limpiás <b>NOTA</b>, se crea "
          "<b>NOTA_LIMPIO</b>:<br>• NOTA: &lt;p&gt;Pedido repetido&lt;/p&gt;<br>• NOTA_LIMPIO: Pedido repetido<br>NOTA también sale, "
-         "salvo que destildes <b>Exportar también el campo original</b>.",
-         lambda w: (w.clean_panel.table,), _clean),
+         "salvo que elijas <b>Solo copia</b>.",
+         lambda w: (_clean_row(w, "NOTA"),), _clean),
+    Step("Preparar salida", WARN, "Completar los vacíos",
+         "<b>DESCUENTO</b> tiene filas sin dato. Se pueden completar con el <b>promedio</b>, la <b>mediana</b> (el valor del medio), "
+         "el <b>más frecuente</b> o uno fijo, como 0. Acá se usó la mediana, calculada con todas las filas del archivo.<br>Es un dato "
+         "que no estaba: dejá también la columna original, para distinguirlo.",
+         lambda w: (_clean_row(w, "DESCUENTO"),), _clean_field("DESCUENTO", "completar_mediana")),
+    Step("Preparar salida", TIP, "Columnas que no dicen nada",
+         "<b>MONEDA</b> vale siempre ARS. Si una columna está vacía o tiene un solo valor, se propone <b>no exportarla</b>. El botón "
+         "<b>No exportar la columna</b> la saca de la salida. El QVD no cambia.",
+         lambda w: (_clean_row(w, "MONEDA"),), _clean_field("MONEDA")),
+    Step("Preparar salida", TIP, "Revisar sugerencias",
+         "Abre una ventana para decidir campo por campo, viendo cómo quedaría:<br>• <b>Aceptar y seguir</b> guarda la decisión y pasa "
+         "al siguiente.<br>• <b>Posponer</b> deja el campo como estaba.<br>• <b>Aceptar los … sin avisos</b> resuelve juntos los que no "
+         "tienen dudas.<br>En <b>TASA</b>, <code>0.105</code> puede ser 105 o 0,105: eso lo elegís vos.",
+         lambda w: (w.btn_review_clean,), _clean_field("TASA"), lambda w: (_clean_row(w, "TASA"),)),
     Step("Preparar salida", TIP, "Filtrar",
          "Cada condición es un renglón, y <b>Contar filas</b> dice cuántas cumplen. Acá quedan las ventas posteriores a 2024 "
          "con importe positivo.",
@@ -395,7 +440,7 @@ class Bubble(QFrame):
         self.lbl_title, self.lbl_text = QLabel(), QLabel()
         self.lbl_title.setObjectName("TourTitle")
         self.lbl_text.setTextFormat(Qt.RichText)
-        for label in (self.lbl_title, self.lbl_text):
+        for label in (self.lbl_place, self.lbl_title, self.lbl_text):
             label.setWordWrap(True)
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
@@ -433,7 +478,9 @@ class Bubble(QFrame):
         self.lbl_title.setText(step.title)
         self.lbl_text.setText(text)
         self.setAccessibleName(f"{word}: {step.title}. {place}")
-        self.btn_next.setAccessibleDescription(f"{word}. {step.title}")
+        plain = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", text)).split())
+        self.setAccessibleDescription(plain)
+        self.btn_next.setAccessibleDescription(f"{word}. {step.title}. {plain}")  # es lo que lee un lector de pantalla
         # Con renglones que se parten, la altura depende del ancho: `adjustSize` se queda corto.
         self.ensurePolished()
         self.setFixedHeight(self.layout().totalHeightForWidth(self.WIDTH))
@@ -476,6 +523,9 @@ class Overlay(QWidget):
 
     def wheelEvent(self, event) -> None:
         event.accept()
+
+    def keyPressEvent(self, event) -> None:
+        event.accept()  # Ctrl+Tab cambiaría de sección detrás del cartel
 
     def target_rect(self) -> QRectF:
         """El recuadro que encierra lo que se explica, recortado a lo que está a la vista."""

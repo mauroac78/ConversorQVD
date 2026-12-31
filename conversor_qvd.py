@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 import argparse
 import csv
@@ -77,6 +77,7 @@ from lector import (  # noqa: F401 - también se usan desde afuera como converso
 )
 
 VALID_FORMATS = ("parquet", "csv")
+DATABASE = "duckdb"  # una sola base con una tabla por archivo: la arma `base_duckdb.py`
 VALID_COMPRESSIONS = ("zstd", "snappy", "gzip", "none")
 VALID_CSV_COMPRESSIONS = ("none", "zip", "gzip", "zstd")
 DUAL_MODES = ("texto", "numero", "ambos")  # qué exportar de un campo que guarda número y texto
@@ -284,8 +285,10 @@ class HtmlCleanPool:
             pool.shutdown(wait=True, cancel_futures=True)
 
 
-def clean_arrow_type(ops: Iterable[str]) -> pa.DataType:
-    return {"double": pa.float64(), "date32": pa.date32()}.get(limpieza.result_type(ops), pa.string())
+def clean_arrow_type(ops: Iterable[str], source: Any = "string") -> pa.DataType:
+    """Tipo de la columna limpia de un campo de tipo `source`."""
+    types = {"double": pa.float64(), "date32": pa.date32(), "int64": pa.int64(), "timestamp": pa.timestamp("us")}
+    return types.get(limpieza.result_type(ops, source), pa.string())
 
 
 def clean_html_arrow_array(arr: pa.Array) -> pa.Array:
@@ -307,7 +310,8 @@ def clean_html_chunk_from_indices(
     Con `cleaner`, los textos nuevos del lote se limpian en varios procesos; el resultado es el mismo. En `failed` se
     anotan los símbolos que no se pudieron convertir al tipo pedido.
     """
-    out_type = clean_arrow_type(ops)
+    out_type = clean_arrow_type(ops, arr.type)
+    fill = limpieza.fill_value(ops)
     n_rows = int(idx.shape[0])
     if n_rows == 0:
         return pa.array([], type=out_type)
@@ -315,7 +319,7 @@ def clean_html_chunk_from_indices(
     neg_mask = idx < 0
     has_nulls = bool(np.any(neg_mask))
     if has_nulls and bool(np.all(neg_mask)):
-        return pa.nulls(n_rows, type=out_type)
+        return pa.nulls(n_rows, type=out_type) if fill is None else pa.repeat(pa.scalar(fill, out_type), n_rows)
 
     valid_positions = np.flatnonzero(~neg_mask) if has_nulls else None
     valid_syms = idx[valid_positions] if valid_positions is not None else idx
@@ -366,7 +370,8 @@ def clean_html_chunk_from_indices(
         pa_inv = pa.array(full_inv, mask=neg_mask, type=pa.int64())
     else:
         pa_inv = pa.array(inv, type=pa.int64())
-    return pc.take(uniq_pa, pa_inv)
+    out = pc.take(uniq_pa, pa_inv)
+    return out if fill is None or not out.null_count else pc.fill_null(out, pa.scalar(fill, out_type))
 
 
 def _parse_clean_html_spec(raw: Optional[str]) -> tuple[bool, list[str], dict[str, list[str]]]:
@@ -513,8 +518,9 @@ def resolve_clean_html_columns(
     auto_detect: bool,
     explicit_cols: list[str],
     file_label: str,
+    ops: Optional[limpieza.Specs] = None,
 ) -> list[str]:
-    """Resuelve las columnas origen a limpiar validando tipo string y ausencia de colisiones."""
+    """Las columnas que se pueden limpiar. `ops`: las operaciones de cada una, en minúsculas; sin ellas, quitar el HTML."""
     if not auto_detect and not explicit_cols:
         return []
 
@@ -539,11 +545,9 @@ def resolve_clean_html_columns(
         name = col.header.name
         if name.lower() not in selected_lower:
             continue
-        if not pa.types.is_string(col.arrow_type):
-            print(
-                f"[AVISO] {file_label}: columna '{name}' es {col.arrow_type} (no string); "
-                "no se limpia."
-            )
+        wrong = limpieza.problem((ops or {}).get(name.lower(), limpieza.HTML), col.arrow_type)
+        if wrong:
+            print(f"[AVISO] {file_label}: no se limpia '{name}'. {wrong}.")
             continue
         clean_name = f"{name}_LIMPIO"
         if clean_name.lower() in existing_lower:
@@ -1544,7 +1548,7 @@ def profile_parquet_types(
                 if src_name not in clean_set:
                     return
                 clean_name = f"{src_name}_LIMPIO"
-                kind = limpieza.result_type(clean_set[src_name])
+                kind = limpieza.result_type(clean_set[src_name], by_name[src_name].arrow_type)
                 about = f"columna generada: {limpieza.describe(clean_set[src_name])}"
                 if total_rows == 0:
                     profiles.append(
@@ -1892,7 +1896,7 @@ def build_profiles_from_symbols_and_nulls(
         if p.name not in hidden:
             out_profiles.append(p)
         if p.name in clean_set:
-            clean_name, kind = f"{p.name}_LIMPIO", limpieza.result_type(clean_set[p.name])
+            clean_name, kind = f"{p.name}_LIMPIO", limpieza.result_type(clean_set[p.name], p.parquet_type)
             out_profiles.append(
                 ColumnProfile(
                     name=clean_name,
@@ -2051,7 +2055,7 @@ def output_field_names(
         if name in renames and (not new.strip() or new != new.strip() or any(ord(ch) < 32 for ch in new)):
             raise SelectionError(f"El nombre nuevo de «{name}» no es válido.")
         cleaned, mode = name.lower() in clean, dual_modes.get(name, "texto")
-        if cleaned and mode == "numero" and name in chosen:
+        if cleaned and mode == "numero":
             raise SelectionError(f"De «{name}» se exporta solo el número: no se puede limpiar su texto.")
         out[name] = [new] if name in chosen else []
         if name in chosen and mode == "ambos":
@@ -2078,7 +2082,7 @@ def describe_only_text(counts: dict[str, int]) -> str:
 def describe_not_converted(counts: dict[str, int]) -> str:
     """Aviso para las limpiezas a número o a fecha con valores que no se pudieron convertir."""
     detail = ", ".join(f"{name}{limpieza.SUFFIX} ({format_number(n)})" for name, n in counts.items())
-    return f"Hay valores que no se pudieron convertir y quedan vacíos en: {detail}. Entre paréntesis, cuántos distintos."
+    return f"Hay valores que no se pudieron convertir en: {detail}. Quedan vacíos, salvo que hayas elegido completarlos. Entre paréntesis, cuántos distintos."
 
 
 def describe_bad_dates(counts: dict[str, int]) -> str:
@@ -2175,6 +2179,7 @@ def process_qvd_file(
     `dual_modes` indica, para los campos que guardan número y texto, si exportar "texto", "numero" o "ambos".
     `save_receipt` deja una constancia junto a la salida (ver `constancia.py`). `only_changed` omite el archivo si su
     constancia dice que la salida ya corresponde a este QVD y a estas opciones (`SKIPPED`, `skip_reason="unchanged"`).
+    Lo comprueba con las huellas: lee enteros el QVD y la salida.
 
     Si `inspect_only=True`, analiza únicamente cabeceras y símbolos sin escribir archivo de salida.
     Al escribir, usa un archivo temporal `.tmp` y lo renombra con `os.replace` recién después de
@@ -2231,11 +2236,10 @@ def process_qvd_file(
 
     renames, dual_modes = dict(renames or {}), {k: v for k, v in (dual_modes or {}).items() if v != "texto"}
     if not set(dual_modes.values()) <= set(DUAL_MODES):
-        raise ValueError(f"Los valores posibles de dual_modes son: {', '.join(DUAL_MODES)}.")
+        raise SelectionError(f"Un campo con texto y número se puede exportar como {', '.join(DUAL_MODES)}.")
     clean_ops = {name.lower(): ops for name, ops in limpieza.specs(clean_html_cols).items()}
     clean_html_cols = list(limpieza.specs(clean_html_cols))
     source_stat = qvd_path.stat()
-    receipt_path = constancia.path_for(out_base, final_stem)
     # Lo que define la salida: si algo de esto cambia, hay que volver a convertir.
     request: dict[str, Any] = {
         "formato": fmt,
@@ -2265,6 +2269,12 @@ def process_qvd_file(
     hidden: frozenset[str] = frozenset()
     rows: Optional[np.ndarray] = None  # filas del QVD a exportar; None: todas
 
+    def _hashing(message: str, start: float) -> Callable[[float], None]:
+        def on_block(frac: float) -> None:
+            _check_cancel()
+            _emit("receipt", start + 0.004 * frac, message)
+        return on_block
+
     try:
         if not inspect_only and skip_existing and output_path.exists():
             print(f"[OMITIDO] {qvd_path.name} -> {output_path.name} ya existe (--skip-existing).")
@@ -2274,7 +2284,8 @@ def process_qvd_file(
             return report
 
         if not inspect_only and only_changed and constancia.is_current(
-            receipt_path, source_stat, output_path, request, [VERIFY_NONE, VERIFY_SAMPLE, VERIFY_ALL], wanted_level
+            constancia.find(output_path, final_stem), qvd_path, output_path, request,
+            [VERIFY_NONE, VERIFY_SAMPLE, VERIFY_ALL], wanted_level, _hashing("Comprobando si el QVD cambió", 0.0),
         ):
             print(f"[SIN CAMBIOS] {qvd_path.name}: {output_path.name} ya corresponde a este QVD y a estas opciones.")
             report["status"], report["skip_reason"] = "SKIPPED", "unchanged"
@@ -2319,7 +2330,7 @@ def process_qvd_file(
             report["excluded_columns"] = [n for n in names if n not in wanted]
             if report["excluded_columns"]:
                 print(f"Campos que no se exportan: {', '.join(report['excluded_columns'])}")
-        if not inspect_only and (renames or dual_modes):
+        if not inspect_only and (renames or dual_modes or clean_html_cols):
             names = [fh.name for fh in header.fields]
             unknown = [c for c in (*renames, *dual_modes) if c not in names]
             if unknown:
@@ -2383,18 +2394,21 @@ def process_qvd_file(
                     auto_detect=clean_html_auto,
                     explicit_cols=clean_html_cols or [],
                     file_label=qvd_path.name,
+                    ops=clean_ops,
                 )
                 active_ops = [clean_ops.get(c.lower(), limpieza.HTML) for c in active_clean_cols]
+                source_names = list(active_clean_cols)
                 resolved_lower = {c.lower() for c in active_clean_cols}
                 report["clean_html_skipped"] = [
                     c for c in clean_html_cols or [] if c.lower() not in resolved_lower
                 ]
-                if (renames or dual_modes) and not inspect_only:
+                if (renames or dual_modes or active_clean_cols) and not inspect_only:
                     # Con la detección automática, recién acá se sabe qué campos se limpian.
                     output_field_names(
                         [c.header.name for c in cols], renames, dual_modes, active_clean_cols,
                         [c.header.name for c in cols if c.header.name not in hidden],
                     )
+                if (renames or dual_modes) and not inspect_only:
                     cols = _apply_field_changes(reader, renames, dual_modes, hidden)
                     active_clean_cols = [renames.get(c, c) for c in active_clean_cols]
                     hidden = frozenset(renames.get(c, c) for c in hidden)
@@ -2408,9 +2422,19 @@ def process_qvd_file(
                     if report.get("dual_only_text"):
                         print(f"[AVISO] {describe_only_text(report['dual_only_text'])}")
                 clean_set = dict(zip(active_clean_cols, active_ops))
+                report["clean_operations"] = {name: list(ops) for name, ops in clean_set.items()}
+                if not inspect_only and any(set(ops) & limpieza.CALCULATED or limpieza.base(ops[-1]) == "completar" for ops in active_ops):
+                    import analisis
+
+                    _emit("symbols", 0.14, "Calculando con qué completar los vacíos...")
+                    done_ops = analisis.resolve_cleaning(mm, header, dict(zip(source_names, active_ops)), _check_cancel)
+                    clean_set = {name: done_ops[source] for name, source in zip(active_clean_cols, source_names)}
+                    for name, ops in clean_set.items():
+                        if ops != tuple(report["clean_operations"][name]):
+                            print(f"Limpieza de {name}: {limpieza.describe(ops)}")
+                            report.setdefault("clean_values", {})[name] = limpieza.describe(ops)
                 clean_caches = {name: {} for name in active_clean_cols}
                 report["clean_html_columns"] = active_clean_cols
-                report["clean_operations"] = {name: list(ops) for name, ops in clean_set.items()}
                 prep_secs = time.perf_counter() - t_prep
 
                 report["dual_text_columns"] = [c.header.name for c in cols if c.loses_number and c.header.name not in hidden]
@@ -2438,7 +2462,7 @@ def process_qvd_file(
                     if c.header.name not in hidden:
                         schema_fields.append(pa.field(c.header.name, c.arrow_type, nullable=True))
                     if c.header.name in clean_set:
-                        schema_fields.append(pa.field(f"{c.header.name}_LIMPIO", clean_arrow_type(clean_set[c.header.name]), nullable=True))
+                        schema_fields.append(pa.field(f"{c.header.name}_LIMPIO", clean_arrow_type(clean_set[c.header.name], c.arrow_type), nullable=True))
                 if not schema_fields:
                     raise SelectionError("No hay ningún campo para exportar.")
                 schema = pa.schema(schema_fields)
@@ -2521,7 +2545,7 @@ def process_qvd_file(
                             )
                             _check_cancel()
                 except BaseException:
-                    writer.close()
+                    getattr(writer, "abort", writer.close)()
                     raise
                 writer.close()
                 clean_caches.clear()
@@ -2663,29 +2687,22 @@ def process_qvd_file(
             )
             report["output_path"] = report["parquet_path"] = str(output_path)
             print(f"La salida tiene diferencias con el QVD: se guarda aparte, como {output_path.name}.")
-        write_receipt = save_receipt or only_changed or constancia.path_for(out_base, final_stem).exists()
+        write_receipt = save_receipt or only_changed or constancia.find(output_path, final_stem) is not None
         if write_receipt:
-            def _hashing(label: str, start: float) -> Callable[[float], None]:
-                def on_block(frac: float) -> None:
-                    _check_cancel()
-                    _emit("receipt", start + 0.004 * frac, f"Constancia: calculando la huella {label}")
-                return on_block
-
             # Antes de publicar la salida: si se cancela o el QVD cambió, la anterior queda intacta.
-            source_hash = constancia.sha256(qvd_path, _hashing("del QVD", 0.99))
-            output_hash = constancia.sha256(tmp_output_path, _hashing("de la salida", 0.995))
-            after = qvd_path.stat()
-            if (after.st_size, after.st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
-                raise SelectionError("El QVD cambió mientras se convertía. Esperá a que termine de copiarse y volvé a convertirlo.")
+            source_hash = constancia.sha256(qvd_path, _hashing("Constancia: calculando la huella del QVD", 0.99))
+            output_hash = constancia.sha256(tmp_output_path, _hashing("Constancia: calculando la huella de la salida", 0.995))
+        after = qvd_path.stat()
+        if (after.st_size, after.st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
+            raise SelectionError("El QVD cambió mientras se convertía. Esperá a que termine de copiarse y volvé a convertirlo.")
 
         # Renombrado atómico: la salida definitiva aparece solo si todas las etapas terminaron.
         escritores.replace_file(tmp_output_path, output_path)
         tmp_pending = False
         if write_receipt:
-            receipt_path = constancia.path_for(out_base, final_stem)
             ver = report.get("verification") or {}
             try:
-                constancia.write(receipt_path, {
+                receipt_path = constancia.write(output_path, final_stem, {
                     "programa": f"ConversorQVD {__version__}",
                     "receta": recipe_name,
                     "origen": {
@@ -2724,9 +2741,13 @@ def process_qvd_file(
         report["elapsed_seconds"] = round(time.perf_counter() - t_start, 3)
         if save_report:
             rep_path = out_base / f"{final_stem}.report.json"
-            with escritores.saving(rep_path) as fp:
-                fp.write(json.dumps(report, indent=2, ensure_ascii=False))
-            print(f"Reporte JSON guardado en: {rep_path}")
+            try:
+                with escritores.saving(rep_path) as fp:
+                    fp.write(json.dumps(report, indent=2, ensure_ascii=False))
+                print(f"Reporte JSON guardado en: {rep_path}")
+            except OSError as exc:  # la salida ya está guardada
+                report["report_error"] = str(exc)
+                print(f"[AVISO] La salida se guardó, pero no se pudo escribir el reporte: {exc.strerror or exc}.")
 
         _emit("done", 1.0, "Completado")
         return report
@@ -2887,13 +2908,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--output-dir",
         type=Path,
         default=None,
-        help="Carpeta destino para los archivos generados (por defecto: junto a cada .qvd).",
+        help="Carpeta destino para los archivos generados (por defecto: junto a cada .qvd). Con --format duckdb, la base.",
     )
     parser.add_argument(
         "--format",
-        choices=VALID_FORMATS,
+        choices=(*VALID_FORMATS, DATABASE),
         default="parquet",
-        help="Formato de salida: parquet o csv (default: parquet).",
+        help=(
+            "Formato de salida: parquet, csv o duckdb, que guarda todos los archivos en una sola base, con una tabla por "
+            "cada uno. Con duckdb, -o es el archivo .duckdb (default: parquet)."
+        ),
     )
     parser.add_argument(
         "--compression",
@@ -2975,7 +2999,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--clean", action="append", default=None, metavar="CAMPO=LIMPIEZA+LIMPIEZA",
         help=(
             "Agrega <CAMPO>_LIMPIO con el texto limpio o convertido a número o fecha. Limpiezas: "
-            + ", ".join(limpieza.BY_KEY) + ". Se puede repetir."
+            + ", ".join("completar=VALOR" if key == "completar" else key for key in limpieza.BY_KEY) + ". Se puede repetir."
         ),
     )
     parser.add_argument(
@@ -3026,7 +3050,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="CONSULTA",
         help=(
             "Consulta SQL, o archivo .sql, sobre los QVD indicados: cada uno es una tabla con su nombre. Sin -o muestra las "
-            "primeras filas. Con -o guarda el resultado en un archivo .parquet, .csv, .zip, .csv.gz, .csv.zst o .duckdb."
+            "primeras filas. Con -o guarda el resultado en un archivo .parquet, .csv, .zip, .csv.gz, .csv.zst o .duckdb. "
+            "Con --filter usa solo las filas que cumplen; con --recipe, los archivos y los filtros de la receta."
         ),
     )
     parser.add_argument(
@@ -3040,14 +3065,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--quality-examples",
+        action="store_true",
+        help="Con --quality: agrega al informe algunos valores que no cumplen. Sin esto, el informe no muestra datos.",
+    )
+    parser.add_argument(
         "--only-changed",
         action="store_true",
-        help="Omitir los QVD que no cambiaron desde la última conversión con las mismas opciones. Usa la constancia.",
+        help=(
+            "Omitir los QVD que no cambiaron desde la última conversión con las mismas opciones. Usa la constancia: compara "
+            "el contenido del QVD y de la salida, así que los lee enteros."
+        ),
     )
     parser.add_argument(
         "--receipt",
         action="store_true",
-        help="Guardar una constancia (<nombre>.constancia.json) con SHA-256, filas, filtros y nivel de verificación.",
+        help="Guardar una constancia (<salida>.constancia.json) con SHA-256, filas, filtros y nivel de verificación.",
     )
     parser.add_argument(
         "--log", type=Path, default=None, metavar="ARCHIVO", help="Agregar todo lo que se muestra a este archivo de texto.",
@@ -3081,15 +3114,30 @@ def main(argv: Optional[list[str]] = None) -> int:
         repeated = [n for n in _RECIPE_OWNED if getattr(args, n) != parser.get_default(n)]
         if repeated:
             parser.error("con --recipe no se usa " + ", ".join("--" + n.replace("_", "-") for n in repeated) + ": ya lo indica la receta")
+    if args.skip_verify and args.verify_full:
+        parser.error("--skip-verify y --verify-full se contradicen: elegí una")
+    if args.filter_combine and not args.filter:
+        parser.error("--filter-combine necesita al menos un --filter")
+    if args.quality_examples and args.quality is None:
+        parser.error("--quality-examples necesita --quality")
+    if args.format == DATABASE and args.query is None:
+        no_base = ("skip_existing", "only_changed", "receipt", "save_report", "inspect_only", "compression", "csv_sep",
+                   "csv_compression", "csv_quoting")
+        extra = [n for n in no_base if getattr(args, n) != parser.get_default(n)]
+        if extra:
+            parser.error("con --format duckdb no se usa " + ", ".join("--" + n.replace("_", "-") for n in extra))
+        if not args.inputs or args.output_dir is None or args.output_dir.suffix.lower() != ".duckdb":
+            parser.error("con --format duckdb hay que indicar los archivos .qvd y, en -o, la base: por ejemplo, -o ventas.duckdb")
     if args.query is not None:
-        used = ("output_dir", "csv_sep", "csv_quoting", "compression", "recursive", "query", "log", "inputs")
+        used = ("output_dir", "csv_sep", "csv_quoting", "compression", "recursive", "query", "log", "inputs", "recipe",
+                "filter", "filter_combine")
         extra = [n for n, v in vars(args).items() if n not in used and v != parser.get_default(n)]
         if extra:
             parser.error("con --query no se usa " + ", ".join("--" + n.replace("_", "-") for n in extra))
-        if not args.inputs:
-            parser.error("con --query hay que indicar los archivos .qvd o su carpeta")
+        if not args.inputs and args.recipe is None:
+            parser.error("con --query hay que indicar los archivos .qvd o su carpeta, o una receta")
     if args.quality is not None:
-        used = ("recipe", "quality", "log", "inputs", "recursive")
+        used = ("recipe", "quality", "quality_examples", "log", "inputs", "recursive")
         extra = [n for n, v in vars(args).items() if n not in used and v != parser.get_default(n)]
         if args.recipe is None:
             parser.error("--quality necesita --recipe: las reglas de calidad se guardan en la receta")
@@ -3102,6 +3150,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         escritores.protect_qvd(args.log)
         args.log.parent.mkdir(parents=True, exist_ok=True)
+        if args.log.exists() and args.log.stat().st_nlink > 1:
+            raise OSError("comparte su contenido con otro archivo; elegí otro nombre")
         log = args.log.open("a", encoding="utf-8")
     except OSError as exc:
         print(f"[ERROR] No se pudo abrir el registro {args.log}: {exc.strerror or exc}.", file=sys.stderr)
@@ -3118,7 +3168,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     return code
 
 
-def _run_quality(recipe: Any, qvd_files: list[Path], out_path: Path, incomplete: bool) -> int:
+def _run_quality(recipe: Any, qvd_files: list[Path], out_path: Path, incomplete: bool, examples: bool) -> int:
     """Comprueba las reglas de calidad de la receta y guarda el informe."""
     import calidad
 
@@ -3147,12 +3197,33 @@ def _run_quality(recipe: Any, qvd_files: list[Path], out_path: Path, incomplete:
         return 1
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        calidad.export_html(reports, out_path)
+        calidad.export_html(reports, out_path, examples=examples)
     except OSError as exc:
         print(f"[ERROR] No se pudo guardar el informe: {describe_error(exc)}", file=sys.stderr)
         return 1
     print(f"\nInforme: {out_path}")
     return 1 if failed else 0
+
+
+def _build_database(path: Path, qvd_files: list[Path], convert: Callable[..., dict[str, Any]]) -> list[dict[str, Any]]:
+    """Todos los archivos a una sola base, con una tabla por cada uno."""
+    import base_duckdb
+    import consultas
+
+    options = {
+        "output_format": "parquet", "compression": "snappy", "skip_existing": False, "only_changed": False,
+        "save_receipt": False, "save_report": False,
+    }
+    results = base_duckdb.build(
+        path, consultas.table_names(qvd_files),
+        lambda i, folder: {
+            **convert(qvd_files[i], qvd_files[i].stem, output_dir=folder, **options), "qvd_path": str(qvd_files[i]),
+        },
+        lambda _i, _res: None, lambda: False,
+    )
+    for qvd_path, res in zip(qvd_files, results):
+        res.setdefault("qvd_path", str(qvd_path))
+    return results
 
 
 def _run_cli(args: argparse.Namespace) -> int:
@@ -3182,6 +3253,10 @@ def _run_cli(args: argparse.Namespace) -> int:
         args.receipt = args.receipt or recipe.receipt
         if args.output_dir is None and recipe.output_dir:
             args.output_dir = Path(recipe.output_dir)
+        if args.format == DATABASE and args.quality is None:
+            unused = [n for n in ("skip_existing", "only_changed", "receipt", "save_report") if getattr(args, n)]
+            if unused:
+                print(f"[AVISO] En una base DuckDB no se usa {', '.join('--' + n.replace('_', '-') for n in unused)}: se arma de nuevo cada vez.")
         print(f"Receta: {recipe.name} ({args.recipe})")
 
     raw_inputs = list(args.inputs)
@@ -3253,7 +3328,7 @@ def _run_cli(args: argparse.Namespace) -> int:
         print(f"  - {f}")
 
     if args.quality is not None:
-        return _run_quality(recipe, qvd_files, args.quality, bool(recipe_missing))
+        return _run_quality(recipe, qvd_files, args.quality, bool(recipe_missing), args.quality_examples)
 
     interactive_per_file_auto: set[str] = set()
     clean_html_auto, clean_global_cols, clean_per_file_cols = _parse_clean_html_spec(clean_html_raw)
@@ -3289,14 +3364,9 @@ def _run_cli(args: argparse.Namespace) -> int:
     results: list[dict[str, Any]] = []
     has_errors = bool(recipe_missing)
     results += [{"qvd_path": name, "status": "ERROR", "error": "No se encontró el archivo."} for name in recipe_missing]
-    partial = bool(args.columns or args.exclude_columns or args.filter) and not args.inspect_only
-    output_stems = assign_output_stems(
-        qvd_files, output_dir, [recipe.match(p).is_partial if recipe is not None else partial for p in qvd_files]
-    )
-    for qvd_path, output_stem in zip(qvd_files, output_stems):
-        if output_stem not in (qvd_path.stem, qvd_path.stem + PARTIAL_SUFFIX):
-            print(f"[AVISO] Nombre repetido en el lote: {qvd_path} se guardará como '{output_stem}'.")
-        # Aislamos errores por archivo (ej. un QVD bloqueado o copiándose) para no abortar el resto del lote.
+
+    def convert(qvd_path: Path, output_stem: str, **changes: Any) -> dict[str, Any]:
+        """Convierte un archivo. Un error queda en el resultado (ej. un QVD bloqueado), para no abortar el resto del lote."""
         file_auto = clean_html_auto or (qvd_path.stem.lower() in interactive_per_file_auto)
         file_explicit = get_explicit_clean_cols_for_file(
             qvd_path, clean_global_cols, clean_per_file_cols
@@ -3318,7 +3388,7 @@ def _run_cli(args: argparse.Namespace) -> int:
                     names = [fh.name for fh in parse_qvd_header(qvd_path).fields]
                     wanted = _pairs_from_args(args.clean, "--clean", names)
                     try:
-                        extra = {name: limpieza.normalize(ops.replace(" ", "").split("+")) for name, ops in wanted.items()}
+                        extra = {name: limpieza.normalize(op.strip() for op in ops.split("+")) for name, ops in wanted.items()}
                     except ValueError as exc:
                         raise SelectionError(str(exc)) from None
                     selection["clean_html_cols"] = {**limpieza.specs(file_explicit), **extra}
@@ -3326,45 +3396,58 @@ def _run_cli(args: argparse.Namespace) -> int:
                     names = [fh.name for fh in parse_qvd_header(qvd_path).fields]
                     selection["renames"] = _pairs_from_args(args.rename or [], "--rename", names)
                     selection["dual_modes"] = _pairs_from_args(args.dual or [], "--dual", names)
-            res = process_qvd_file(
+            options: dict[str, Any] = {
+                "output_dir": output_dir, "compression": args.compression, "output_format": output_format,
+                "skip_existing": args.skip_existing, "only_changed": args.only_changed, "save_receipt": args.receipt,
+                "save_report": args.save_report, **changes,
+            }
+            return process_qvd_file(
                 qvd_path=qvd_path,
-                output_dir=output_dir,
-                compression=args.compression,
                 target_chunk_mb=args.target_chunk_mb,
                 inspect_only=args.inspect_only,
-                skip_existing=args.skip_existing,
                 skip_verify=args.skip_verify,
                 verify_full=args.verify_full,
                 skip_profile=args.skip_profile,
                 verify_samples=args.verify_samples,
-                save_report=args.save_report,
                 clean_html_auto=file_auto,
-                output_format=output_format,
                 csv_sep=csv_sep,
                 csv_compression=csv_compression,
                 csv_quoting=csv_quoting,
                 output_stem=output_stem,
                 workers=args.workers,
-                only_changed=args.only_changed,
-                save_receipt=args.receipt,
                 recipe_name=recipe.name if recipe is not None else "",
+                **options,
                 **selection,
             )
-            results.append(res)
-            if res["status"] not in ("OK", "SKIPPED", "NO_ROWS"):
-                has_errors = True
         except SelectionError as exc:
-            has_errors = True
             print(f"\n[ERROR] {qvd_path.name}: {exc}", file=sys.stderr)
-            results.append({"qvd_path": str(qvd_path), "status": "ERROR", "error": str(exc)})
+            return {"qvd_path": str(qvd_path), "status": "ERROR", "error": str(exc)}
         except PermissionError as exc:
-            has_errors = True
             print(f"\n[ERROR PERMISOS] No se puede leer {qvd_path.name}: {exc}", file=sys.stderr)
-            results.append({"qvd_path": str(qvd_path), "status": "PERMISSION_ERROR", "error": str(exc)})
+            return {"qvd_path": str(qvd_path), "status": "PERMISSION_ERROR", "error": str(exc)}
         except Exception as exc:
-            has_errors = True
             print(f"\n[ERROR] Falló {qvd_path.name}: {type(exc).__name__}: {exc}", file=sys.stderr)
-            results.append({"qvd_path": str(qvd_path), "status": "ERROR", "error": f"{type(exc).__name__}: {exc}"})
+            return {"qvd_path": str(qvd_path), "status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}
+
+    database: Optional[Path] = None
+    if output_format == DATABASE:
+        database = output_dir
+        if recipe is not None and (database is None or database.suffix.lower() != ".duckdb"):
+            database = (database or qvd_files[0].parent) / recipe.database
+        if recipe_missing:  # a una base sin una de sus tablas no se le nota lo que falta
+            print("[ERROR] No se armó la base: faltan archivos de la receta.", file=sys.stderr)
+        else:
+            results += _build_database(database, qvd_files, convert)
+    else:
+        partial = bool(args.columns or args.exclude_columns or args.filter) and not args.inspect_only
+        output_stems = assign_output_stems(
+            qvd_files, output_dir, [recipe.match(p).is_partial if recipe is not None else partial for p in qvd_files]
+        )
+        for qvd_path, output_stem in zip(qvd_files, output_stems):
+            if output_stem not in (qvd_path.stem, qvd_path.stem + PARTIAL_SUFFIX):
+                print(f"[AVISO] Nombre repetido en el lote: {qvd_path} se guardará como '{output_stem}'.")
+            results.append(convert(qvd_path, output_stem))
+    has_errors = has_errors or any(r["status"] not in ("OK", "SKIPPED", "NO_ROWS") for r in results)
 
     print(f"\n{'=' * 78}")
     print("RESUMEN DEL LOTE:")
@@ -3374,7 +3457,15 @@ def _run_cli(args: argparse.Namespace) -> int:
         dur_txt = _format_duration(float(r.get("elapsed_seconds", 0.0)))
         clean_cols = r.get("clean_html_columns") or []
         clean_tag = f" | limpieza={[f'{c}_LIMPIO' for c in clean_cols]}" if clean_cols else ""
-        if status == "OK" and not r.get("inspect_only"):
+        if r.get("database_table"):
+            ver = r.get("verification") or {}
+            print(
+                f"  - {name}: OK [TABLA {r['database_table']}] ({format_number(r.get('no_of_records', 0))} "
+                f"filas, {dur_txt} | verify={ver.get('status', VERIFY_NONE)}{clean_tag})"
+            )
+        elif status == "NOT_SAVED":
+            print(f"  - {name}: SIN GUARDAR (la base no se guardó porque falló otro archivo)")
+        elif status == "OK" and not r.get("inspect_only"):
             ver = r.get("verification")
             ver_txt = (
                 f" | verify={ver['status']} ({ver['mismatches']} diff, {ver['level']})" if ver else f" | {VERIFY_NONE}"
@@ -3397,7 +3488,12 @@ def _run_cli(args: argparse.Namespace) -> int:
         elif status == "SKIPPED":
             print(f"  - {name}: {'SIN CAMBIOS' if r.get('skip_reason') == 'unchanged' else 'OMITIDO (la salida ya existe)'}")
         else:
-            print(f"  - {name}: {status} {r.get('error', '')}".rstrip())
+            print(f"  - {name}: {status} {r.get('user_message') or r.get('error', '')}".rstrip())
+    if database is not None:
+        if any(r.get("database_table") for r in results):
+            print(f"Base guardada: {database} ({_format_size(database.stat().st_size)})")
+        else:
+            print(f"No se guardó la base{': la anterior quedó como estaba' if database.exists() else ''}.")
 
     total_secs = time.perf_counter() - t_total_start
     print(f"Tiempo total de ejecución: {_format_duration(total_secs)}")

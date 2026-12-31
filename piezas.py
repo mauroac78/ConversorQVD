@@ -1,14 +1,14 @@
-"""Piezas que comparten Calidad y Filtrar: tarjetas con un número, etiquetas de estado y filas de ejemplo."""
+"""Piezas que comparten Calidad, Filtrar y Limpieza: tarjetas con un número, etiquetas de estado y filas de ejemplo."""
 
 from __future__ import annotations
 
 from typing import Optional
 
-from PyQt5.QtCore import QRectF, QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QPainter
+from PyQt5.QtCore import QItemSelectionModel, QRectF, QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter
 from PyQt5.QtWidgets import (
     QAbstractItemView, QDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStyle,
-    QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 import iconos
@@ -45,6 +45,7 @@ class IndicatorCard(QPushButton):
         self.setCheckable(clickable)
         self.setToolTip(tip)
         if not clickable:
+            self.setProperty("fija", True)  # solo informa: no se ilumina como un botón
             self.setFocusPolicy(Qt.NoFocus)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         lay, texts = QHBoxLayout(self), QVBoxLayout()
@@ -75,7 +76,7 @@ class IndicatorCard(QPushButton):
     def resizeEvent(self, event) -> None:
         """En una tarjeta angosta queda el texto, que es lo que dice qué se cuenta."""
         super().resizeEvent(event)
-        self.lbl_icon.setVisible(self.width() >= self.lbl_title.sizeHint().width() + 24 + 8 + 8)
+        self.lbl_icon.setVisible(self.width() >= max(l.sizeHint().width() for l in (self.lbl_title, self.lbl_value)) + 24 + 8 + 8)
 
     def set_value(self, text: str) -> None:
         self.lbl_value.setText(text)
@@ -115,19 +116,31 @@ class ListTable(QTableWidget):
     def __init__(self, columns: int, stretch: int, optional: int) -> None:
         super().__init__(0, columns)
         self._stretch, self._optional = stretch, optional
+        self._shared: tuple[int, ...] = (stretch,)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self.fit()
+
+    def share_width(self, columns: tuple[int, ...]) -> None:
+        """Esas columnas llevan textos largos: se reparten por igual lo que sobra."""
+        self._shared = columns
+        for c in columns:
+            self.horizontalHeader().setSectionResizeMode(c, QHeaderView.Fixed)
         self.fit()
 
     def fit(self) -> None:
         """Reparte el ancho según el contenido."""
         width = self.viewport().width()
         self.setColumnHidden(self._optional, width < 520)
-        others = sum(
-            self.columnWidth(c) for c in range(self.columnCount()) if c != self._stretch and not self.isColumnHidden(c)
-        )
-        self.setColumnWidth(self._stretch, max(self.LEAST, width - others))
+        flexible = [c for c in self._shared if not self.isColumnHidden(c)]
+        others = sum(self.columnWidth(c) for c in range(self.columnCount()) if c not in flexible and not self.isColumnHidden(c))
+        least = self.LEAST if len(flexible) == 1 else 90
+        for c in flexible:
+            if c != self._stretch:
+                self.setColumnWidth(c, max(least, (width - others) // len(flexible)))
+        taken = others + sum(self.columnWidth(c) for c in flexible if c != self._stretch)
+        self.setColumnWidth(self._stretch, max(least, width - taken))
 
 
 def list_table(
@@ -155,7 +168,8 @@ def list_table(
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
     table.horizontalHeader().setSectionResizeMode(stretch, QHeaderView.Fixed)
     table.horizontalHeader().setSectionResizeMode(pill, QHeaderView.Fixed)
-    table.setColumnWidth(pill, 104)
+    longest = QFontMetrics(font(QFont.DemiBold, tema.PT_SMALL)).horizontalAdvance("? Sin comprobar")
+    table.setColumnWidth(pill, max(104, longest + 20))
     table.setItemDelegateForColumn(pill, PillDelegate(table))
     return table
 
@@ -170,18 +184,75 @@ def card_title(text: str, icon: str, ratio: float) -> tuple[QHBoxLayout, ElidedL
     return head, label
 
 
+class Segment(QWidget):
+    """Opciones pegadas de las que se elige una. `chosen` avisa solo lo que elige la persona."""
+
+    chosen = pyqtSignal(object)
+
+    def __init__(self, options: tuple[tuple[object, str], ...], name: str) -> None:
+        super().__init__()
+        self.setAccessibleName(name)
+        self.setObjectName("FilterPanel")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.buttons: dict[object, QPushButton] = {}
+        for i, (key, text) in enumerate(options):
+            button = QPushButton(text)
+            button.setObjectName("SegmentBtn")
+            button.setProperty("lugar", "primero" if i == 0 else "ultimo" if i == len(options) - 1 else "medio")
+            button.setCheckable(True)
+            button.clicked.connect(lambda _on, k=key: self._click(k))
+            lay.addWidget(button, 1)
+            self.buttons[key] = button
+            self.set_text(key, text)
+
+    def _click(self, key: object) -> None:
+        self.set(key)
+        self.chosen.emit(key)
+
+    def set(self, key: object) -> None:
+        """Marca una opción. None: ninguna."""
+        for k, button in self.buttons.items():
+            button.setChecked(key is not None and k == key)
+
+    def set_text(self, key: object, text: str) -> None:
+        button = self.buttons[key]
+        button.setText(text)
+        # La elegida va en negrita: se reserva ese ancho para que no se corte ni se mueva.
+        button.setMinimumWidth(QFontMetrics(font(QFont.DemiBold)).horizontalAdvance(text) + 26)
+
+
+_TYPE_NAMES = {"texto": "Texto", "numero": "Número", "fecha": "Fecha"}
+
+
+def type_pill() -> QLabel:
+    label = QLabel("")
+    label.setAlignment(Qt.AlignCenter)
+    label.setMinimumWidth(64)
+    label.setObjectName("TypePill")
+    return label
+
+
+def set_type(label: QLabel, kind: str) -> None:
+    """La clase de dato, con su color: texto, numero o fecha. '' la oculta."""
+    label.setText(_TYPE_NAMES.get(kind, ""))
+    label.setVisible(bool(kind))
+    set_state(label, "clase", kind)
+
+
 class SideCard(QFrame):
     """Tarjeta de la derecha, para editar lo elegido en la tabla. En ventanas bajas se desplaza."""
 
-    def __init__(self, title: str) -> None:
+    def __init__(self, title: str, icon: str = "ajustes") -> None:
         super().__init__()
         self.setProperty("class", "Card")
         self.setMinimumWidth(228)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 10, 6, 8)
         outer.setSpacing(6)
-        head, self.lbl_title = card_title(title, "ajustes", self.devicePixelRatioF())
-        outer.addLayout(head)
+        self.head, self.lbl_title = card_title(title, icon, self.devicePixelRatioF())
+        outer.addLayout(self.head)
         page = QWidget()
         page.setObjectName("ChartPage")
         self.body = QVBoxLayout(page)
@@ -204,6 +275,70 @@ class SideCard(QFrame):
         self.body.addWidget(line)
         self.body.addSpacing(4)
         self.body.addLayout(card_title(title, icon, self.devicePixelRatioF())[0])
+
+
+class EdgeToggle(QToolButton):
+    """Flecha chica, al borde de un panel, para ocultarlo o volver a mostrarlo."""
+
+    WIDTH = 14
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("SideToggle")
+        self.setFixedSize(self.WIDTH, 44)
+        self.setIconSize(QSize(14, 14))
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def describe(self, to_left: bool, name: str, tip: str) -> None:
+        self.setIcon(QIcon(iconos.pixmap("plegar" if to_left else "desplegar", tema.MUTED, 14, self.devicePixelRatioF())))
+        self.setAccessibleName(name)
+        self.setToolTip(tip)
+
+
+class SidePane(QWidget):
+    """Lo que va a la derecha de un `QSplitter`, con una flecha para ocultarlo y darle el lugar al contenido principal."""
+
+    def __init__(self, side: QWidget, what: str) -> None:
+        super().__init__()
+        self.setObjectName("FilterPanel")
+        self.side, self._what, self._width, self.hidden_side = side, what, 0, False
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        self.button = EdgeToggle()
+        self.button.clicked.connect(self.toggle)
+        lay.addWidget(self.button, 0, Qt.AlignVCenter)
+        lay.addWidget(side, 1)
+        self._describe()
+
+    def _describe(self) -> None:
+        verb, tip = ("Mostrar", "Vuelve a mostrar") if self.hidden_side else ("Ocultar", "Oculta")
+        self.button.describe(self.hidden_side, f"{verb} {self._what}",
+                             f"{tip} {self._what}{'' if self.hidden_side else ', para ganar lugar'} (Ctrl+Mayús+B)")
+
+    def toggle(self) -> None:
+        self.set_hidden(not self.hidden_side)
+
+    def set_hidden(self, hidden: bool) -> None:
+        if hidden == self.hidden_side:
+            return
+        self.hidden_side = hidden
+        focused = self.window().focusWidget()
+        if hidden:
+            self._width = self.width()
+            if focused is not None and self.side.isAncestorOf(focused):
+                self.button.setFocus()  # el control que tenía el foco deja de verse
+        self.side.setVisible(not hidden)
+        self.setMaximumWidth(EdgeToggle.WIDTH if hidden else 16777215)
+        self._describe()
+        split = self.parentWidget()
+        if isinstance(split, QSplitter):
+            split.handle(split.indexOf(self)).setEnabled(not hidden)
+            total = sum(split.sizes())
+            width = EdgeToggle.WIDTH if hidden else self._width
+            if total and width:
+                split.setSizes([total - width, width])
 
 
 class RowsView(QWidget):
@@ -257,11 +392,13 @@ class DetailPanel(QWidget):
     chosen = pyqtSignal()  # se eligió otra fila de la tabla
     LOW, LOWEST = 400, 290  # con menos alto se ocultan las filas de ejemplo y, después, las tarjetas
 
-    def __init__(self, cards: list[IndicatorCard], table: QTableWidget, side: SideCard, rows: RowsView) -> None:
+    def __init__(self, cards: list[IndicatorCard], table: QTableWidget, side: SideCard, rows: RowsView, what: str) -> None:
+        """`what`: cómo se nombra el panel de la derecha en su flecha."""
         super().__init__()
         self.setObjectName("FilterPanel")
         self.setMinimumSize(320, 120)
         self._short = False
+        self._sizes = [260, 200]  # cómo estaba repartido el alto antes de achicar la ventana
         self.table, self.side, self.rows_view = table, side, rows
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -274,6 +411,8 @@ class DetailPanel(QWidget):
         for card in cards:
             c_lay.addWidget(card, 1)
         lay.addWidget(self.cards_box)
+        self._has_cards = bool(cards)
+        self.cards_box.setVisible(self._has_cards)
         self.toolbar = QHBoxLayout()
         self.toolbar.setSpacing(6)
         lay.addLayout(self.toolbar)
@@ -293,9 +432,10 @@ class DetailPanel(QWidget):
         QVBoxLayout(table.viewport()).addWidget(self.lbl_empty, 0, Qt.AlignTop)
         self.left_split = QSplitter(Qt.Vertical)
         self.split = QSplitter(Qt.Horizontal)
-        for split, parts, sizes in ((self.left_split, (top, rows), (260, 200)), (self.split, (self.left_split, side), (560, 240))):
+        self.pane = SidePane(side, what)
+        for split, parts, sizes in ((self.left_split, (top, rows), (260, 200)), (self.split, (self.left_split, self.pane), (560, 254))):
             split.setObjectName("FilterPanel")
-            split.setHandleWidth(8)
+            split.setHandleWidth(8 if split is self.left_split else 4)
             split.setChildrenCollapsible(False)
             for part in parts:
                 split.addWidget(part)
@@ -303,16 +443,19 @@ class DetailPanel(QWidget):
             split.setSizes(list(sizes))
         lay.addWidget(self.split, 1)
         table.itemSelectionChanged.connect(self.chosen)
+        table.itemDoubleClicked.connect(lambda _item: self.pane.set_hidden(False))  # doble clic: se quiere editar esa fila
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.cards_box.setVisible(self.height() >= self.LOWEST)
+        self.cards_box.setVisible(self._has_cards and self.height() >= self.LOWEST)
         self.set_low(self.height() < self.LOWEST)
         short = self.height() < self.LOW
         if short != self._short:
             self._short = short
+            if short and self.left_split.sizes()[1] > 60:
+                self._sizes = self.left_split.sizes()
             self.rows_view.collapse(short)
-            self.left_split.setSizes([10000, 1] if short else [260, 200])
+            self.left_split.setSizes([10000, 1] if short else self._sizes)
 
     def set_low(self, low: bool) -> None:
         """La ventana es muy baja: el panel puede ocultar lo que no sea imprescindible."""
@@ -325,7 +468,9 @@ class DetailPanel(QWidget):
     def select(self, row: int) -> None:
         if 0 <= row < self.table.rowCount():
             self.table.setRowHidden(row, False)
-            self.table.selectRow(row)
+            # `selectRow` suma o saca la fila si Ctrl está apretado.
+            self.table.selectionModel().setCurrentIndex(
+                self.table.model().index(row, 0), QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
             self.table.scrollToItem(self.table.item(row, 0))
         else:
             self.table.clearSelection()

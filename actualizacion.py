@@ -346,6 +346,7 @@ function Copy-Part([string]$name, [string]$from, [string]$to) {
 $backup = "$AppDir.anterior"
 $fresh = "$AppDir.respaldo"
 $closed = $false
+$broken = $false  # quedó una mezcla de versiones: no se abre
 try {
     Write-Log "Esperando que se cierre ConversorQVD (proceso $ProcessId)."
     $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
@@ -354,7 +355,7 @@ try {
     Start-Sleep -Milliseconds 500
     # Solo se toca lo que es del programa: en su carpeta puede haber archivos de la persona.
     $new = @(Get-ChildItem -LiteralPath $NewDir -Force | ForEach-Object { $_.Name })
-    $parts = @(@($Own -split '\|') + $new | Select-Object -Unique | Where-Object { Test-Path -LiteralPath (Join-Path $AppDir $_) })
+    $parts = @(@($Own -split '\|') + $new | Sort-Object -Unique | Where-Object { Test-Path -LiteralPath (Join-Path $AppDir $_) })
     Write-Log "Copia de seguridad en $backup."
     # La copia que ya había se reemplaza recién cuando la nueva está completa.
     if (Test-Path -LiteralPath $fresh) { Remove-Item -LiteralPath $fresh -Recurse -Force }
@@ -373,8 +374,14 @@ try {
     foreach ($name in $new) {
         if (Copy-Part $name $NewDir $AppDir) { continue }
         Write-Log "No se pudo copiar $name. Restaurando la versión anterior."
+        # Lo que esta versión agregó y la anterior no tenía.
+        foreach ($extra in $new) {
+            $added = Join-Path $AppDir $extra
+            if (($parts -notcontains $extra) -and (Test-Path -LiteralPath $added)) { Remove-Item -LiteralPath $added -Recurse -Force -ErrorAction SilentlyContinue }
+        }
         $bad = @($parts | Where-Object { -not (Copy-Part $_ $backup $AppDir) })
         if ($bad.Count) {
+            $broken = $true
             throw "No se pudo copiar $name, y tampoco restaurar $($bad -join ', '). La versión anterior está completa en $backup."
         }
         throw "No se pudo copiar $name. Se restauró la versión anterior."
@@ -386,7 +393,7 @@ try {
     Write-Log "Error: $($_.Exception.Message)"
     Save-Result 'error' $_.Exception.Message
 }
-if ($closed -and -not $NoRelaunch) { Start-Process -FilePath (Join-Path $AppDir 'ConversorQVD.exe') -WorkingDirectory $AppDir }
+if ($closed -and -not $broken -and -not $NoRelaunch) { Start-Process -FilePath (Join-Path $AppDir 'ConversorQVD.exe') -WorkingDirectory $AppDir }
 """
 
 

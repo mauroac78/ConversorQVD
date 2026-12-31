@@ -32,6 +32,9 @@ def file_marks(it: Any) -> list[Mark]:
             marks.append(("Con filtro", tema.TYPE_COLORS["fecha"]))
         except filtros.FilterError:
             marks.append(("Filtro incompleto", (tema.CAUTION_SOFT, tema.CAUTION)))
+    if it.new_fields:
+        n = len(it.new_fields)
+        marks.append((f"{n} campo{'' if n == 1 else 's'} nuevo{'' if n == 1 else 's'}", (tema.CAUTION_SOFT, tema.CAUTION)))
     if it.excluded:
         marks.append((f"{len(it.excluded)} sin exportar", tema.NEUTRAL))
     if it.renames or it.duals:
@@ -269,7 +272,7 @@ class FilesPage(QFrame):
         """Dice cómo agregar archivos según esté a la vista o no la lista lateral, que tiene los botones."""
         self.lbl_how.setText(
             "También podés elegirlos con «Archivos…» y «Carpeta…», a la izquierda, o repetir una receta guardada." if visible
-            else "Para elegirlos, usá Ctrl+O o mostrá la lista con el triángulo de la izquierda. También podés repetir una receta guardada."
+            else "Para elegirlos, usá Ctrl+O o mostrá la lista con la flecha de la izquierda. También podés repetir una receta guardada."
         )
 
     def select(self, row: int) -> None:

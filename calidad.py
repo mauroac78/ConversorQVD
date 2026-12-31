@@ -104,7 +104,7 @@ class Report:
 
 def _length_limit(rule: Rule) -> int:
     clean = rule.value.strip()
-    if not clean.isdigit():
+    if not (clean.isascii() and clean.isdigit()) or len(clean) > 9:
         raise FilterError("Escribí el largo en caracteres, con un número entero.")
     return int(clean)
 
@@ -113,7 +113,7 @@ def validate_rule(rule: Rule, kinds: dict[str, str]) -> None:
     """Lanza FilterError si la regla no se puede comprobar."""
     kind = kinds.get(rule.field)
     if kind is None:
-        raise FilterError(f"El campo «{rule.field}» no existe en el archivo.")
+        raise FilterError(f"El campo «{rule.field}» no está en el archivo. Elegí otro campo o quitá la regla.")
     _check_rule(rule, kind)
 
 
@@ -124,6 +124,10 @@ def _check_rule(rule: Rule, kind: str) -> None:
         _length_limit(rule)
     elif rule.check not in NO_VALUE:
         filtros._check_value(rule.condition(kind), kind)
+
+
+# El tipo que el QVD declara para un campo aunque hoy no tenga datos.
+_DECLARED = {**dict.fromkeys(("DATE", "TIMESTAMP"), FECHA), **dict.fromkeys(("FIX", "REAL", "MONEY", "TIME", "INTERVAL"), NUMERO)}
 
 
 def _check_without_data(rule: Rule, kind: str) -> None:
@@ -330,7 +334,8 @@ def _check_field(
         res.kind = kind
         if no_data:  # sin valores, solo puede fallar «no está vacío»
             try:
-                _check_without_data(res.rule, kind)
+                declared = _DECLARED.get(col.header.number_format_type)
+                _check_rule(res.rule, declared) if declared else _check_without_data(res.rule, kind)
             except FilterError as exc:
                 res.problem = str(exc)
                 continue
@@ -380,6 +385,8 @@ def suggest_rules(stats: Iterable[analisis.FieldStats]) -> list[Rule]:
             out.append(Rule(s.name, NOT_EMPTY, severity=WARNING))
         whole_or_short = s.kind == "texto" and (s.len_max or 0) <= 40 or s.kind == "numero" and isinstance(s.minimum, int)
         used = s.rows - s.nulls
+        if used <= 0:
+            continue
         if used > 1 and whole_or_short and s.distinct >= 0.99 * used:
             out.append(Rule(s.name, UNIQUE, severity=ERROR if s.distinct == used else WARNING))
         if s.kind == "numero" and s.negatives is not None and s.minimum is not None and s.negatives <= 0.01 * used:
@@ -482,14 +489,14 @@ def to_dict(rule: Rule) -> dict[str, Any]:
 
 def from_dict(data: Any) -> Rule:
     """Lanza ValueError, con un mensaje para la persona, si no es una regla."""
-    if not isinstance(data, dict) or not isinstance(data.get("campo"), str):
+    if not isinstance(data, dict) or not isinstance(data.get("campo"), str) or not data["campo"].strip():
         raise ValueError("Hay una regla de calidad sin el nombre del campo.")
     unknown = set(data) - {"campo", "regla", "gravedad", "valor", "valor2", "exacta"}
     if unknown:
         raise ValueError(f"No se reconoce «{sorted(unknown)[0]}» en una regla de {data['campo']}.")
-    if data.get("regla") not in {op for ops in CHECKS.values() for op, _ in ops}:
+    if str(data.get("regla")) not in {op for ops in CHECKS.values() for op, _ in ops}:
         raise ValueError(f"No se reconoce la regla «{data.get('regla')}» de {data['campo']}.")
-    if data.get("gravedad", ERROR) not in SEVERITIES:
+    if str(data.get("gravedad", ERROR)) not in SEVERITIES:
         raise ValueError(f"«gravedad» admite {', '.join(SEVERITIES)}.")
     if not all(isinstance(data.get(k, ""), str) for k in ("valor", "valor2")) or not isinstance(data.get("exacta", False), bool):
         raise ValueError(f"Una regla de {data['campo']} no tiene el formato esperado.")

@@ -381,7 +381,7 @@ class ConvertPage(ColumnsPage):
         self.chk_only_changed = QCheckBox("Convertir solo si cambió")
         self.chk_only_changed.setToolTip(
             "Omite los QVD que no cambiaron desde la última conversión con las mismas opciones.\n"
-            "Lo sabe por la constancia que queda junto a la salida."
+            "Compara el contenido del QVD y de la salida con la constancia que queda al lado: los lee enteros."
         )
         self.chk_receipt = QCheckBox("Guardar constancia")
         self.chk_receipt.setToolTip(

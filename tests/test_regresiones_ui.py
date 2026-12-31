@@ -285,7 +285,7 @@ def test_ui06_cancelar_no_reemplaza(tmp: Path, chico: Path, grande: Path) -> Non
 
 def test_ui12_deshabilitados(tmp: Path, chico: Path, grande: Path) -> None:
     w = ventana(tmp, chico)
-    for boton in (w.btn_cancel, w.btn_autodetect):
+    for boton in (w.btn_cancel, w.btn_clean_more):
         boton.setEnabled(True)
         app.processEvents()
         activo = boton.grab().toImage()
@@ -388,9 +388,10 @@ def test_ui13_limpieza_no_disponible(tmp: Path, chico: Path, grande: Path) -> No
     q = tmp / "html.qvd"
     con_html(chico, q, renombrar=True)
     w = ventana(tmp / "out", q)
-    for campo, motivo in (("DESCRIPCION", "(ya existe)"), ("COD_CATEGORIA", "(no es texto)"), ("FECHA_ALTA", "(no es texto)")):
+    for campo, motivo in (("DESCRIPCION", "(ya existe)"),):
         casilla, texto = fila_campo(w, campo)
         assert not casilla.flags() & Qt.ItemIsUserCheckable and texto == motivo, (campo, texto)
+    assert all(fila_campo(w, campo)[1] == "—" for campo in ("COD_CATEGORIA", "FECHA_ALTA")), "los números y las fechas también se limpian"
     assert fila_campo(w, "VIGENTE")[0].flags() & Qt.ItemIsUserCheckable
     w.items[0].clean_cols = {"DESCRIPCION"}  # si igual llegara al motor, Resultados lo informa
     convertir(w)
@@ -640,9 +641,9 @@ def test_secciones(tmp: Path, chico: Path, grande: Path) -> None:
     w.view_buttons[gui.QUALITY_VIEW].click()
     w.tabs.setCurrentIndex(gui.PREPARE)
     assert visibles() == {"Campos", "Limpieza", "Filtrar", "Vista de salida"} and w.tbl_fields.isVisible()
-    assert not w.btn_autodetect.isVisible()
+    assert not w.btn_clean_more.isVisible()
     w.view_buttons[gui.CLEAN_VIEW].click()
-    assert w.btn_autodetect.isVisible() and w.clean_panel.isVisible() and not w.btn_more.isVisible()
+    assert w.btn_clean_more.isVisible() and w.clean_panel.isVisible() and not w.btn_more.isVisible()
     w.view_buttons[gui.FILTER_VIEW].click()
     w.tabs.setCurrentIndex(gui.EXPLORE)
     assert w.quality_panel.isVisible(), "vuelve a la última vista de Explorar"
@@ -1323,7 +1324,7 @@ def test_buscador_y_limpieza(tmp: Path, chico: Path, grande: Path) -> None:
     nombre = p.lbl_name.text()
     assert p.page.isEnabled() and nombre == p._rows[0].name
     w.txt_field_filter.setText("zzz")
-    assert not p.page.isEnabled() and p.lbl_name.text() == "Limpiezas"
+    assert not p.page.isEnabled() and p.lbl_name.text() == "Limpieza"
     w.txt_field_filter.setText("")
     assert p.page.isEnabled() and p.lbl_name.text() == nombre
     w.items[0].row_filter = filtros.RowFilter((filtros.Condition("NRO", "gt", "5"),))
@@ -1644,7 +1645,7 @@ def test_recorrido_completo(tmp: Path, chico: Path, grande: Path) -> None:
     for i, paso in enumerate(o.steps):
         _listo(o)
         app.processEvents()
-        assert o.index == i and burbuja.lbl_count.text() == f"{i + 1} de {len(o.steps)}" and burbuja.btn_next.hasFocus()
+        assert o.index == i and burbuja.lbl_count.text() == f"{i + 1} de {len(o.steps)}" and burbuja.btn_next.hasFocus(), (i, o.index, paso.title, burbuja.lbl_count.text(), app.focusWidget(), app.activePopupWidget())
         assert o.overlay.rect().contains(burbuja.geometry()), (paso.title, burbuja.geometry())
         assert burbuja.height() >= burbuja.layout().totalHeightForWidth(burbuja.width()), paso.title
         assert bool(paso.target(v)) != o.overlay.spot.isEmpty(), ("no se ve lo que se explica", paso.title)
@@ -1780,7 +1781,7 @@ def test_preguntar_antes_de_perder(tmp: Path, chico: Path, grande: Path) -> None
     w._set_fields_view(gui.FILTER_VIEW)
     w.btn_clear_filter.click()
     w._set_fields_view(gui.CLEAN_VIEW)
-    w.btn_clear_clean.click()
+    w.act_clear_clean.trigger()
     assert len(preguntas) == 5 and len(it.row_filter.conditions) == 2 and len(it.clean_cols) == 2
     respuesta[0] = True
     w.btn_clear_files.click()
@@ -2350,7 +2351,7 @@ def test_vistas_del_panel(tmp: Path, chico: Path, grande: Path) -> None:
     w.tbl_files.selectRow(0)
     w.view_buttons[1].click()
     assert w.lbl_stats_msg.isVisible() and w.btn_calc_stats.isVisible() and not w.btn_export_stats.isEnabled()
-    assert not w.btn_autodetect.isVisible()
+    assert not w.btn_clean_more.isVisible()
     w.btn_calc_stats.click()
     assert w._is_busy() and w.btn_cancel.isEnabled() and not w.btn_convert.isEnabled()
     esperar(lambda: w._detect_worker is None)
@@ -2379,8 +2380,7 @@ def test_vistas_del_panel(tmp: Path, chico: Path, grande: Path) -> None:
     esperar(lambda: w._preview_worker is None)
     assert cab.sorted_by is None
     w.tbl_files.selectRow(1)
-    texto = next(f.name for f in w.items[1].header.fields if not w.items[1].clean_blocker(f))
-    w.items[1].clean_cols.add(texto)
+    w.items[1].clean_cols.add("DESCRIPCION")
     w._refresh_fields_table(w.items[1])
     assert w.tbl_preview.columnCount() == campos, "la vista previa de Explorar no cambia con lo que se exporta"
     w.view_buttons[gui.OUTPUT_VIEW].click()
@@ -2475,7 +2475,7 @@ def test_registro_conversion(tmp: Path, chico: Path, grande: Path) -> None:
     assert t.state == "aviso" and [e for e, n in t.notes if "número de: DUAL" in n] == ["aviso"], t.notes
     assert sum(s.secs for s in t.steps) <= t.secs + 0.5
     texto = w.txt_log.toPlainText()
-    for parte in ("✓ Limpieza de textos", "✓ Escritura del CSV y compresión ZIP", "sin diferencias", "Tiempo total:", "TXT_LIMPIO"):
+    for parte in ("✓ Limpieza", "✓ Escritura del CSV y compresión ZIP", "sin diferencias", "Tiempo total:", "TXT_LIMPIO"):
         assert parte in texto, (parte, texto)
     assert "RecordByteSize" not in texto and "RecordByteSize" in w.log.technical_text()
     antes = len(w.log.tasks)
@@ -3247,7 +3247,7 @@ def test_constancia_y_solo_cambios(tmp: Path, chico: Path, grande: Path) -> None
 
     q, out = con_duales(tmp / "VENTAS.qvd"), tmp / "s"
     res = procesar(q, out, only_changed=True)
-    ficha = constancia.read(out / "VENTAS.constancia.json")
+    ficha = constancia.read(out / "VENTAS.parquet.constancia.json")
     salida = out / "VENTAS.parquet"
     assert res["receipt_path"] and ficha["origen"]["sha256"] == hashlib.sha256(q.read_bytes()).hexdigest()
     assert ficha["salida"]["sha256"] == hashlib.sha256(salida.read_bytes()).hexdigest()
@@ -3268,11 +3268,11 @@ def test_constancia_y_solo_cambios(tmp: Path, chico: Path, grande: Path) -> None
     assert otra() == "OK"
     salida.write_bytes(b"x")
     assert otra() == "OK"
-    (out / "VENTAS.constancia.json").write_text("{", encoding="utf-8")
+    (out / "VENTAS.parquet.constancia.json").write_text("{", encoding="utf-8")
     assert otra() == "OK"
     # Sin pedirla, una constancia que ya existe se actualiza: no puede describir una salida anterior.
     procesar(q, out, export_cols=["ID"], output_stem="VENTAS")
-    ficha = constancia.read(out / "VENTAS.constancia.json")
+    ficha = constancia.read(out / "VENTAS.parquet.constancia.json")
     assert ficha["salida"]["columnas"] == ["ID"] and ficha["salida"]["sha256"] == constancia.sha256(salida)
     procesar(q, tmp / "sin")
     assert [p.name for p in (tmp / "sin").iterdir()] == ["VENTAS.parquet"]
@@ -3300,6 +3300,384 @@ def test_constancia_y_solo_cambios(tmp: Path, chico: Path, grande: Path) -> None
     finally:
         constancia.sha256 = original
     assert salida.read_bytes() == antes and not list(out.glob("*.tmp"))
+
+
+def test_solo_cambios_compara_el_contenido(tmp: Path, chico: Path, grande: Path) -> None:
+    """Dos QVD distintos con el mismo nombre, tamaño y fecha no se confunden."""
+    import constancia
+
+    out = tmp / "s"
+    q1, q2 = tmp / "uno" / "MISMO.qvd", tmp / "dos" / "MISMO.qvd"
+    for q, ids in ((q1, [1, 2]), (q2, [8, 9])):
+        q.parent.mkdir()
+        crear_qvd(q, {"ID": ("FIX", ids)})
+        os.utime(q, ns=(10**18, 10**18))
+    assert q1.stat().st_size == q2.stat().st_size
+    ids = lambda: pq_ids(out / "MISMO.parquet")  # noqa: E731
+    assert procesar(q1, out, only_changed=True)["status"] == "OK" and ids() == [1, 2]
+    assert procesar(q1, out, only_changed=True).get("skip_reason") == "unchanged"
+    assert procesar(q2, out, only_changed=True)["status"] == "OK" and ids() == [8, 9]
+    # La salida, cambiada por otra del mismo tamaño.
+    salida = out / "MISMO.parquet"
+    datos = bytearray(salida.read_bytes())
+    datos[len(datos) // 2] ^= 1
+    salida.write_bytes(datos)
+    assert procesar(q2, out, only_changed=True)["status"] == "OK" and ids() == [8, 9]
+    # Una constancia por formato: convertir a CSV no obliga a rehacer el Parquet.
+    assert procesar(q2, out, "csv", only_changed=True)["status"] == "OK"
+    for fmt in ("parquet", "csv"):
+        assert procesar(q2, out, fmt, only_changed=True).get("skip_reason") == "unchanged", fmt
+    # La de una versión anterior sirve si es de esta salida, y al convertir de nuevo se reemplaza.
+    vieja = out / "MISMO.constancia.json"
+    (out / "MISMO.parquet.constancia.json").rename(vieja)
+    assert constancia.find(out / "MISMO.parquet", "MISMO") == vieja and constancia.find(out / "MISMO.zip", "MISMO") is None
+    assert procesar(q2, out, only_changed=True).get("skip_reason") == "unchanged"
+    assert procesar(q1, out, only_changed=True)["status"] == "OK" and not vieja.exists()
+    assert (out / "MISMO.parquet.constancia.json").exists() and (out / "MISMO.csv.constancia.json").exists()
+
+
+def pq_ids(path: Path) -> list:
+    import pyarrow.parquet as pq
+
+    return pq.read_table(path)["ID"].to_pylist()
+
+
+def test_consola_base_y_consulta_con_filtro(tmp: Path, chico: Path, grande: Path) -> None:
+    import duckdb
+
+    import recetas
+
+    a = crear_qvd(tmp / "VENTAS.qvd", {"ID": ("FIX", [1, 2, 3, 4]), "IMPORTE": ("FIX", [10, 20, 30, 40])})
+    b = crear_qvd(tmp / "CLIENTES.qvd", {"ID": ("FIX", [1, 2])})
+    base = tmp / "nueva" / "todo.duckdb"
+
+    def tablas() -> dict:
+        with duckdb.connect(str(base), read_only=True) as con:
+            return {t: con.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for (t,) in con.execute("SHOW TABLES").fetchall()}
+
+    code, text = cli(a, b, "--format", "duckdb", "-o", base)
+    assert code == 0 and "Base guardada" in text and tablas() == {"VENTAS": 4, "CLIENTES": 2}, text
+    # Si un archivo falla, la base anterior queda como estaba.
+    antes = base.read_bytes()
+    code, text = cli(a, b, "--format", "duckdb", "-o", base, "--filter", "IMPORTE > 15")
+    assert code == 1 and "quedó como estaba" in text and base.read_bytes() == antes, text
+    assert [p.name for p in base.parent.iterdir()] == ["todo.duckdb"]
+    for extra in (["-o", tmp / "s"], [], ["-o", base, "--only-changed"], ["-o", base, "--csv-sep", ","]):
+        assert cli(a, "--format", "duckdb", *extra)[0] == 2, extra
+    # Una receta puede armar la base, y sus filtros valen también en una consulta.
+    filtro = filtros.RowFilter((filtros.Condition("IMPORTE", "gt", "15"),))
+    partes = [recetas.FileRecipe("VENTAS.qvd", str(a), ["ID", "IMPORTE"], row_filter=filtro), recetas.FileRecipe("CLIENTES.qvd", str(b), ["ID"])]
+    receta = tmp / "r.receta.json"
+    recetas.save(recetas.Recipe("r", partes, str(base.parent), "duckdb", database="todo.duckdb"), receta)
+    assert recetas.load(receta).database == "todo.duckdb"
+    code, text = cli("--recipe", receta)
+    assert code == 0 and tablas() == {"VENTAS": 3, "CLIENTES": 2}, text
+    code, text = cli("--recipe", receta, "--query", "SELECT count(*) AS n FROM VENTAS JOIN CLIENTES USING (ID)", "-o", tmp / "n.csv")
+    assert code == 0 and "Filtro de VENTAS" in text and (tmp / "n.csv").read_text("utf-8-sig").replace('"', "").split() == ["n", "1"], text
+    b.unlink()  # a una base sin una tabla no se le nota lo que falta
+    antes = base.read_bytes()
+    code, text = cli("--recipe", receta)
+    assert code == 1 and "No se armó la base" in text and base.read_bytes() == antes, text
+    assert cli("--recipe", receta, "--query", "SELECT 1 FROM VENTAS")[0] == 2
+    sql = "SELECT count(*) AS n FROM VENTAS"
+    code, text = cli(a, "--query", sql, "--filter", "IMPORTE > 15", "--filter", "ID = 1", "--filter-combine", "1 OR 2")
+    assert code == 0 and "\n4\n" in text.replace("\r", ""), text
+    assert cli(a, "--query", sql, "--filter", "NO_ESTA > 15")[0] == 2
+    for extra in (["--skip-verify", "--verify-full"], ["--filter-combine", "1"], ["--quality-examples"]):
+        assert cli(a, *extra)[0] == 2, extra
+    datos = json.loads(receta.read_text("utf-8"))
+    for base_mala in ("", "x.txt", "../x.duckdb"):
+        datos["salida"]["base"] = base_mala
+        try:
+            recetas.from_dict(datos)
+            raise SystemError(base_mala)
+        except recetas.RecipeError:
+            pass
+    assert "base" not in recetas.to_dict(recetas.Recipe("p", partes))["salida"], "la abre también una versión anterior"
+
+
+def test_informe_de_calidad_por_consola_sin_datos(tmp: Path, chico: Path, grande: Path) -> None:
+    import calidad
+    import recetas
+
+    q = crear_qvd(tmp / "T.qvd", {"ETIQUETA": ("ASCII", ["EJEMPLO_RESERVADO", "EJEMPLO_RESERVADO", "otro"])})
+    receta, informe = tmp / "r.receta.json", tmp / "qa.html"
+    recetas.save(recetas.Recipe("r", [recetas.FileRecipe("T.qvd", str(q), rules=[calidad.Rule("ETIQUETA", "unique")])]), receta)
+    assert cli("--recipe", receta, "--quality", informe)[0] == 1 and "EJEMPLO_RESERVADO" not in informe.read_text("utf-8")
+    cli("--recipe", receta, "--quality", informe, "--quality-examples")
+    assert "EJEMPLO_RESERVADO" in informe.read_text("utf-8")
+
+
+def test_limpieza_numeros_dudosos_y_vacios(tmp: Path, chico: Path, grande: Path) -> None:
+    import limpieza
+
+    for textos in (["0.125", "0.250"], ["1,234", "2,345"], ["$ 1.234", "$ 5"]):
+        s = limpieza.suggest(textos)
+        assert not s.ops and s.doubt == textos[0], (textos, s)
+    assert limpieza.suggest(["0.125", "0.250"]).readings == (125.0, 0.125)
+    assert limpieza.suggest(["1.234,50", "0.250"]).ops == ("numero_coma",) and limpieza.suggest(["$ 5", "$ 7"]).ops == ("numero_coma",)
+    assert not limpieza.suggest(["01.002.003", "01.002.004"]).ops
+    num = lambda t: limpieza.to_number(t, "numero_coma")  # noqa: E731
+    assert num("0," + "0" * 350 + "1") is None and num("0,000") == 0 and num("0," + "0" * 20 + "1") == 1e-21
+    assert num("100%%") is None and num("USD ARS 100") is None and num("$ 100 USD") == 100 and num("15 %") == 15
+    assert limpieza.limpiar("Pe\u0301rez", ("titulo",)) == "P\u00e9rez"
+    ops = limpieza.normalize(("html", "vacios", "numero_coma"))
+    casos = ["<b>N/A</b>", "N/A", "USD 5", "<p>S/D</p>", "<p>3,25</p>", "1,2"]
+    perdidos = lambda c: sum(limpieza.not_converted(t, limpieza.limpiar(t, ops), ops) for t in c)  # noqa: E731
+    assert perdidos(casos) == 0 and perdidos([*casos, "a convenir"]) == 1
+    q = crear_qvd(tmp / "V.qvd", {"VALOR": ("ASCII", [*casos, "a convenir"])})
+    assert procesar(q, tmp / "s", clean_html_cols={"VALOR": ops})["clean_not_converted"] == {"VALOR": 1}
+
+
+def abrir_limpieza(w: "gui.MainWindow"):
+    """Muestra Limpieza del primer archivo y espera la muestra."""
+    w.tbl_files.selectRow(0)
+    w.tabs.setCurrentIndex(gui.PREPARE)
+    w._set_fields_view(gui.CLEAN_VIEW)
+    esperar(lambda: w._sample_worker is None and w.clean_panel.table.rowCount())
+    return w.clean_panel
+
+
+def test_limpieza_sugerencias_a_la_vista(tmp: Path, chico: Path, grande: Path) -> None:
+    """Las sugerencias se ven, pero ninguna se aplica sola, y el número dudoso lo decide la persona."""
+    import seccion_limpieza as sl
+
+    q = crear_qvd(tmp / "F.qvd", {
+        "CLIENTE": ("ASCII", ["  Ana", "Luis "]), "ALTA": ("ASCII", ["1/1/2022", "2/1/2022"]), "TASA": ("ASCII", ["0.125", "0.250"]),
+        "PAIS": ("ASCII", ["AR", "AR"]), "OBS": ("ASCII", [None, None]), "ID": ("FIX", [1, 2]),
+    })
+    w = ventana(tmp / "s", q)
+    p, it = abrir_limpieza(w), w.items[0]
+    texto = lambda campo, col: p.table.item(p.row_of(campo), col).text()  # noqa: E731
+    assert not it.clean_cols and not it.excluded, "nada se aplica solo"
+    assert w.btn_review_clean.text() == "Revisar sugerencias (5)…"
+    assert texto("TASA", sl.STATE) == "Elegir" and texto("ID", sl.STATE) == "Original" and texto("OBS", sl.DOES) == "No exportar: sin datos"
+    assert texto("PAIS", sl.DOES) == "No exportar: un solo valor"
+    p.select(p.row_of("TASA"))
+    assert "0,125 con punto decimal" in p.banner.text() and p.format.isVisibleTo(p) and not p.btn_apply.isVisibleTo(p)
+    p.format.buttons["numero_punto"].click()
+    assert it.clean_specs == {"TASA": ("numero_punto",)} and texto("TASA", sl.LOOKS) == "0,125", texto("TASA", sl.LOOKS)
+    # La columna vacía o con un solo valor se puede sacar de la salida.
+    p.select(p.row_of("OBS"))
+    p.btn_apply.click()
+    assert it.excluded == {"OBS"} and texto("OBS", sl.STATE) == "No sale" and "OBS" not in it.clean_cols
+    p.select(p.row_of("CLIENTE"))
+    p.btn_apply.click()
+    assert it.clean_specs["CLIENTE"] == ("extremos",) and w.btn_review_clean.text() == "Revisar sugerencias (2)…"
+
+
+def test_limpieza_revision(tmp: Path, chico: Path, grande: Path) -> None:
+    """La ventana de revisión: una decisión por campo, que se guarda al aceptarla."""
+    import revision_limpieza as rl
+
+    q = crear_qvd(tmp / "F.qvd", {
+        "CLIENTE": ("ASCII", ["  Ana", "Luis ", "Eva"]), "TASA": ("ASCII", ["0.125", "0.250", "0.500"]), "PAIS": ("ASCII", ["AR"] * 3),
+        "NOTA": ("ASCII", ["<p>uno</p>", "<p>dos</p>", "tres"]), "NRO": ("FIX", [1, None, 5]), "RUBRO": ("ASCII", ["a", "b", "c"]),
+    })
+    w = ventana(tmp / "s", q)
+    p, it = abrir_limpieza(w), w.items[0]
+    d = rl.ReviewDialog(p, "F.qvd")
+    assert [names for _t, names in d._groups] == [["TASA"], ["CLIENTE", "PAIS", "NOTA"], ["NRO", "RUBRO"]], d._groups
+    # Un número que se lee de dos maneras no viene elegido; las respuestas muestran el resultado de cada una.
+    assert d._name == "TASA" and d._option() is None and not d.btn_accept.isEnabled()
+    assert [c.accessibleName() for c in d.cards] == [
+        "Coma decimal: 0.125 → 125", "Punto decimal: 0.125 → 0,125", "Dejar como texto: Sin conversión"]
+    d.cards[1].click()
+    assert d.table.item(0, 1).text() == "0,125" and d.btn_accept.isEnabled() and not it.clean_specs, "todavía no se aceptó"
+    d.original.buttons[False].click()
+    d.btn_accept.click()
+    assert it.clean_specs == {"TASA": ("numero_punto",)} and it.excluded == {"TASA"} and d.decided == {"TASA": rl.DONE}
+    # Otra acción se suma a lo sugerido; posponer no cambia nada.
+    assert d._name == "CLIENTE" and d._option().ops == ("extremos",)
+    d._add("mayusculas")
+    assert d._option().ops == ("extremos", "mayusculas") and d.table.item(0, 1).text() in ("ANA", "LUIS")
+    d.btn_later.click()
+    assert "CLIENTE" not in it.clean_specs and d._name == "PAIS"
+    # Dejarla como está se recuerda: no vuelve a sugerirse.
+    d.cards[1].click()
+    d.btn_accept.click()
+    assert "PAIS" not in it.excluded and "PAIS" not in [r.name for r in p.to_review()]
+    assert d.btn_rest.text() == "Aceptar el que no tiene avisos"
+    d.btn_rest.click()
+    assert it.clean_specs["NOTA"] == ("html",) and "2 de 4" not in d.lbl_progress.text() and "3 de 4" in d.lbl_progress.text()
+    # A un campo sin sugerencias se le puede agregar una, con lo calculado sobre todas las filas.
+    d._go("NRO")
+    d._add("completar_media")
+    assert not d.btn_accept.isEnabled(), "falta el promedio"
+    esperar(lambda: w._values_worker is None and not w._values_wanted)
+    app.processEvents()
+    assert d.table.item(0, 1).text() == "3" and d.btn_accept.isEnabled(), d.table.item(0, 1).text()
+    d.btn_accept.click()
+    assert it.clean_specs["NRO"] == ("completar_media",)
+    d.txt_find.setText("html")
+    assert [d.list.item(i).data(rl.ROW_ROLE) for i in range(d.list.count()) if not d.list.item(i).isHidden()] == [None, "NOTA"]
+    d.close()
+
+
+def test_limpieza_numeros_y_fechas(tmp: Path, chico: Path, grande: Path) -> None:
+    """Completar, redondear, atípicos y fechas: lo mismo en Parquet, en CSV, en las estadísticas y por consola."""
+    import datetime
+    import subprocess
+
+    import limpieza as lz
+    import pyarrow.csv as pacsv
+    import pyarrow.parquet as pq
+
+    q = crear_qvd(tmp / "N.qvd", {
+        "E": ("INTEGER", [1, 2, 2, None, 5, None, 3, 100]), "R": ("REAL", [1.255, None, 3.5, 3.5, 2.0, 1000.0, 2.5, None]),
+        "T": ("ASCII", ["a", "a", None, " ", "b", "a", "c", None]), "F": ("DATE", [45000, None, 45000, 45001, 45002, 45000, 45003, 45000]),
+        "H": ("TIMESTAMP", [45000.5, None, 45001.25, 45001.25, 45002.0, 45003.0, 45004.0, 45005.5]),
+        "C": ("ASCII", ["20-1-3", "27-2", "x", None, "1", "2", "3", "4"]), "M": ("INTEGER", [7, None, 7, 7, None, 1, 1, 9]),
+        "Q": ("INTEGER", [10, 11, 12, 13, 14, 15, 900, None]), "V": ("ASCII", [None] * 8),
+    })
+    dia = lambda d: datetime.date(2023, 3, d)  # noqa: E731
+    casos = {
+        "E": (("completar_media",), [1, 2, 2, 113 / 6, 5, 113 / 6, 3, 100]),
+        "R": (("atipicos_vacios", "redondear_2", "completar_mediana"), [1.26, 2.5, 3.5, 3.5, 2.0, 2.5, 2.5, 2.5]),
+        "T": (("completar_moda",), ["a", "a", "a", "a", "b", "a", "c", "a"]),
+        "F": (("completar=1/2/2024",), [dia(15), datetime.date(2024, 2, 1), dia(15), dia(16), dia(17), dia(15), dia(18), dia(15)]),
+        "H": (("sin_hora", "completar_moda"), [dia(15), dia(16), dia(16), dia(16), dia(17), dia(18), dia(19), dia(20)]),
+        "C": (("digitos",), ["2013", "272", None, None, "1", "2", "3", "4"]),
+        "M": (("completar_moda",), [7, 7, 7, 7, 7, 1, 1, 9]),
+        "Q": (("atipicos_limite", "completar=0"), [10, 11, 12, 13, 14, 15, 19, 0]),
+        "V": (("completar=Sin dato",), ["Sin dato"] * 8),
+    }
+    pedido = {campo: ops for campo, (ops, _r) in casos.items()}
+    for formato in ("parquet", "csv"):
+        res = cqvd.process_qvd_file(q, tmp / formato, "zstd", 128, False, False, False, False, 1000, False, output_format=formato,
+                                    csv_compression="none", clean_html_cols=pedido, verify_full=True)
+        assert res["status"] == "OK", res
+        assert res["clean_operations"]["E"] == ["completar_media"] and "18,8333" in res["clean_values"]["E"], res["clean_values"]
+        salida = res["output_path"]
+        tabla = pq.read_table(salida) if formato == "parquet" else pacsv.read_csv(
+            salida, parse_options=pacsv.ParseOptions(delimiter=";"),
+            convert_options=pacsv.ConvertOptions(column_types={"C_LIMPIO": "string"}, strings_can_be_null=True))
+        for campo, (_ops, esperado) in casos.items():
+            assert tabla[f"{campo}_LIMPIO"].to_pylist() == esperado, (formato, campo, tabla[f"{campo}_LIMPIO"].to_pylist())
+    tipos = {f.name: str(f.type) for f in pq.read_schema(tmp / "parquet" / "N.parquet")}
+    assert (tipos["E_LIMPIO"], tipos["M_LIMPIO"], tipos["H_LIMPIO"]) == ("double", "int64", "date32[day]"), tipos
+    # Las estadísticas de la columna limpia no tienen vacíos y salen de los mismos valores.
+    stats = {s.name: s for s in analisis.compute_field_stats(q, clean=pedido) if s.source}
+    assert stats["E_LIMPIO"].nulls == 0 and abs(stats["E_LIMPIO"].mean - 113 / 6) < 1e-9 and stats["V_LIMPIO"].distinct == 1
+    # Lo que no sirve para el tipo se avisa y no se aplica.
+    res = cqvd.process_qvd_file(q, tmp / "mal", "zstd", 128, False, False, False, False, 1000, False,
+                                clean_html_cols={"E": ("tildes",), "T": ("redondear_0",)})
+    assert sorted(res["clean_html_skipped"]) == ["E", "T"] and res["status"] == "OK", res["clean_html_skipped"]
+    for ops, tipo in ((("completar=x",), "int64"), (("completar_media",), "string"), (("redondear_0",), "date32[day]")):
+        assert lz.problem(ops, tipo), (ops, tipo)
+    assert not lz.problem(("numero_coma", "completar_media", "redondear_2"), "string")
+    try:
+        lz.normalize(["completar"])
+        raise AssertionError("falta el valor")
+    except ValueError as exc:
+        assert "completar=0" in str(exc)
+    # Si la mitad de las filas vale lo mismo no hay con qué decidir qué es atípico.
+    assert lz.resolve(("atipicos_vacios",), "int64", [5, 900], [9, 1]) == ()
+    # Por consola.
+    muestras = analisis.sample_values(q)
+    assert muestras["V"].alone == "vacía" and muestras["E"].alone == "" and muestras["E"].values[0] is None
+    con = subprocess.run([sys.executable, "-B", str(Path(cqvd.__file__)), str(q), "--output-dir", str(tmp / "cli"),
+                          "--clean", "E=completar_mediana", "--clean", "T=completar=Sin dato"], capture_output=True, text=True, encoding="utf-8")
+    assert con.returncode == 0, con.stderr or con.stdout
+    tabla = pq.read_table(next((tmp / "cli").glob("*.parquet")))
+    assert tabla["E_LIMPIO"].to_pylist()[3] == 2.5 and tabla["T_LIMPIO"].to_pylist()[2] == "Sin dato"
+
+
+def test_fecha_pegada_entera(tmp: Path, chico: Path, grande: Path) -> None:
+    from PyQt5.QtTest import QTest
+
+    import fechas
+
+    campo = fechas.DateLineEdit()
+    campo.use_calendar(True)
+    _ventanas.append(campo)
+    campo.show()
+    for pegado, queda in (
+        ("31/12/2024", "31/12/2024"), ("2024-08-05", "05/08/2024"), ("2024-08-05 00:00:00", "05/08/2024"), (" 05/08/2024\t", "05/08/2024"),
+        ("05082024", "05/08/2024"), ("29/02/2024", "29/02/2024"),
+        ("31/12/20245", None), ("12/12/20 10:15", None), ("01/02/2025 y 10/02/2025", None), ("2025-01-02T14:15:00", None),
+        ("29/02/2023", None), ("12/12/20", None),
+    ):
+        for antes in ("", "31/12/2024"):  # también encima de una fecha: solo cambia un carácter
+            campo.setText(antes)
+            campo.selectAll()
+            app.clipboard().setText(pegado)
+            QTest.keyClick(campo, Qt.Key_V, Qt.ControlModifier)
+            assert campo.text().strip() == (queda or pegado), (pegado, antes, campo.text())
+            assert (fechas.read_date(campo.text()) is None) == (queda is None), pegado
+            if queda is None:
+                QTest.keyClick(campo, Qt.Key_Backspace)
+                assert campo.text() == pegado[:-1], "corregirlo a mano no lo rearma"
+    campo.setText("")
+    QTest.keyClicks(campo, "05122024")
+    assert campo.text() == "05/12/2024"
+    campo.close_calendar()
+
+
+def test_campos_nuevos_al_recargar(tmp: Path, chico: Path, grande: Path) -> None:
+    q = tmp / "R.qvd"
+    crear_qvd(q, {"ID": ("FIX", [1, 2]), "NOMBRE": ("ASCII", ["a", "b"])})
+    w = ventana(tmp / "s")
+    w._add_input_paths([str(q)])
+    it = w.items[0]
+
+    def regenerar(**campos) -> None:
+        crear_qvd(q, campos)
+        os.utime(q, ns=(1, q.stat().st_mtime_ns + 10**9))
+        w._reload_changed()
+
+    marcas = lambda: [t for t, _c in seccion_archivos.file_marks(it)]  # noqa: E731
+    it.set_exported({"NOMBRE"}, False)
+    regenerar(ID=("FIX", [1, 2]), NOMBRE=("ASCII", ["a", "b"]), NUEVO=("FIX", [5, 6]))
+    assert it.export_cols == ["ID"] and it.new_fields == ["NUEVO"] and "1 campo nuevo" in marcas()
+    assert "no se exporta: NUEVO" in w.lbl_stage.text() and "sin exportar: NUEVO" in it.new_fields_note()
+    it.set_exported({"NUEVO"}, True)
+    assert it.export_cols == ["ID", "NUEVO"] and "1 campo nuevo" not in marcas()
+    # Con todos los campos, los nuevos entran y se avisa.
+    it.set_exported({"NOMBRE"}, True)
+    regenerar(ID=("FIX", [1, 2]), OTRO=("FIX", [5, 6]))
+    assert it.export_cols is None and it.new_fields == ["OTRO"] and "que se exportan: OTRO" in it.new_fields_note()
+    assert "ya no están NOMBRE, NUEVO" in w.lbl_stage.text(), w.lbl_stage.text()
+
+
+def test_regla_de_un_campo_que_ya_no_esta(tmp: Path, chico: Path, grande: Path) -> None:
+    import calidad
+
+    q = crear_qvd(tmp / "V.qvd", {"ID": ("FIX", [1, 2]), "OTRO": ("ASCII", ["a", "b"])})
+    w = ventana(tmp / "s")
+    w._add_input_paths([str(q)])
+    w.tbl_files.selectRow(0)
+    it = w.items[0]
+    it.rules = [calidad.Rule("NOMBRE", calidad.NOT_EMPTY), calidad.Rule("ID", "unique")]
+    w._set_fields_view(gui.QUALITY_VIEW)
+    panel = w.quality_panel
+    assert panel.table.rowCount() == 2 and "Sin campo" in panel.table.item(0, 0).text()
+    assert panel.cards[""].lbl_value.text() == "2" and w.btn_check.isEnabled(), "no impide comprobar las demás"
+    editor = panel.edit(0)
+    assert editor.cmb_field.currentIndex() == -1 and editor.rule().field == "NOMBRE"
+    editor.cmb_field.setCurrentIndex(editor.cmb_field.findText("OTRO"))
+    assert [r.field for r in it.rules] == ["OTRO", "ID"] and "Sin campo" not in panel.table.item(0, 0).text()
+    it.rules = [calidad.Rule("NOMBRE", calidad.NOT_EMPTY)]
+    w._load_quality_panel()
+    panel.edit(0).btn_remove.click()
+    assert it.rules == []
+
+
+def test_receta_con_base_desde_la_ventana(tmp: Path, chico: Path, grande: Path) -> None:
+    import recetas
+
+    w = ventana(tmp / "s")
+    w._add_input_paths([str(chico)])
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("duckdb"))
+    w.convert_page.txt_name.setText("mensual")
+    w.txt_out_dir.setText(str(tmp))
+    w._save_recipe(tmp / "m.receta.json")
+    receta = recetas.load(tmp / "m.receta.json")
+    assert (receta.output_format, receta.database, receta.only_changed) == ("duckdb", "mensual.duckdb", False)
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+    w.convert_page.txt_name.setText("otro")
+    w._open_recipe(tmp / "m.receta.json")
+    assert w.convert_page.is_base() and w._single_target()[0] == tmp / "mensual.duckdb"
 
 
 def cli(*args) -> "tuple[int, str]":
@@ -3444,47 +3822,52 @@ def test_limpieza_receta_y_consola(tmp: Path, chico: Path, grande: Path) -> None
 def test_limpieza_pantalla(tmp: Path, chico: Path, grande: Path) -> None:
     from PyQt5.QtCore import QItemSelectionModel
 
+    import seccion_limpieza as sl
+
     q = crear_qvd(tmp / "SUCIO.qvd", SUCIOS)
     w = ventana(tmp / "s", q)
-    p, it = w.clean_panel, w.items[0]
-    w.tabs.setCurrentIndex(gui.PREPARE)
-    w.view_buttons[gui.CLEAN_VIEW].click()
-    esperar(lambda: p.table.rowCount())
-    nombres = [p.table.item(r, 0).text() for r in range(p.table.rowCount())]
-    assert nombres == ["NOMBRE", "IMPORTE", "PUNTO", "ALTA", "HTML", "CODIGO"], nombres
+    p, it = abrir_limpieza(w), w.items[0]
+    texto = lambda campo, col: p.table.item(p.row_of(campo), col).text()  # noqa: E731
+    assert [r.name for r in p.rows()] == list(SUCIOS), "están todos los campos, no solo los de texto"
     assert not it.clean_cols, "las sugerencias no se aplican solas"
-    fila = nombres.index
-    assert p.table.item(fila("CODIGO"), 2).text() == ""
-    # Una limpieza en dos campos a la vez.
-    p.table.selectRow(fila("NOMBRE"))
+    assert texto("CODIGO", sl.DOES) == "Sin cambios" and texto("CODIGO", sl.STATE) == "Original"
+    # Una acción en dos campos a la vez.
+    p.select(p.row_of("NOMBRE"))
     p.table.selectionModel().select(
-        p.table.model().index(fila("CODIGO"), 0), QItemSelectionModel.Select | QItemSelectionModel.Rows
+        p.table.model().index(p.row_of("CODIGO"), 0), QItemSelectionModel.Select | QItemSelectionModel.Rows
     )
-    p.checks["extremos"].click()
-    assert it.clean_specs == {"NOMBRE": ("extremos",), "CODIGO": ("extremos",)} and len(p.chosen()) == 2, it.clean_specs
-    p.checks["extremos"].click()
+    p.add_action("extremos")
+    assert it.clean_specs == {"NOMBRE": ("extremos",), "CODIGO": ("extremos",)} and len(p.chosen_rows()) == 2, it.clean_specs
+    p.step_cards["extremos"].remove.click()
     assert not it.clean_specs and not it.clean_ops
     # Tipo de salida, sin el original, y ejemplos con lo que no se puede convertir primero.
-    p.table.selectRow(fila("IMPORTE"))
-    combo = p.combos["tipo"]
-    combo.setCurrentIndex(combo.findData("numero_coma"))
-    combo.activated.emit(combo.currentIndex())
-    assert it.clean_specs == {"IMPORTE": ("numero_coma",)} and "1 no se puede convertir" in p.lbl_effect.text(), p.lbl_effect.text()
-    assert p.examples.item(0, 0).text() == "sin precio" and p.examples.item(0, 1).text() == "vacío"
-    p.chk_original.click()
-    assert it.excluded == {"IMPORTE"}
-    w.btn_apply_clean.click()
-    assert it.clean_specs["ALTA"] == ("vacios",) and "html" in it.clean_specs["HTML"], it.clean_specs
-    assert it.clean_specs["IMPORTE"] == ("vacios", "numero_coma") and not w.btn_apply_clean.isEnabled()
+    p.select(p.row_of("IMPORTE"))
+    p.add_action("numero_coma")
+    assert it.clean_specs == {"IMPORTE": ("numero_coma",)} and texto("IMPORTE", sl.STATE) == "1 aviso"
+    assert "«sin precio» no se puede convertir: quedará vacío en IMPORTE_LIMPIO. El original se conserva." == p.banner.text(), p.banner.text()
+    assert [p.examples.item(0, c).text() for c in range(3)] == ["sin precio", "Vacío", "Revisar"]
+    assert p.btn_only.text() == "Ver solo el aviso"
+    p.btn_only.click()
+    assert p.examples.rowCount() == 1 and p.btn_only.text() == "Ver todos"
+    p.original.buttons[False].click()
+    assert it.excluded == {"IMPORTE"} and p.columns(p.chosen_rows()[0]) == [("IMPORTE_LIMPIO", "numero")]
+    p.add_action("completar=0")
+    assert "se va a completar" in p.banner.text() and p.examples.item(0, 1).text().startswith("0"), p.banner.text()
+    # Sin la conversión, lo que dependía de ella tiene que servir para un texto o irse.
+    p.add_action("redondear_2")
+    p.remove_action("numero_coma")
+    assert it.clean_specs == {"IMPORTE": ("completar=0",)} or not it.clean_specs, it.clean_specs
+    p.edited.emit({"IMPORTE": ("vacios", "numero_coma"), "ALTA": ("vacios",)})
     # La receta lleva y trae las limpiezas.
     receta, antes = it.to_recipe(), it.clean_specs
-    w.btn_clear_clean.click()
+    w.act_clear_clean.trigger() if len(antes) < 2 else w._clear_current_file_clean_cols()
     assert not it.clean_specs
     it.apply_recipe(receta)
     assert it.clean_specs == antes
     # Vista de salida: dice lo aplicado y muestra los valores limpios.
-    w.view_buttons[gui.OUTPUT_VIEW].click()
-    assert "IMPORTE_LIMPIO: número, coma decimal" in w.lbl_out_clean.text() and "ninguno" in w.lbl_out_filter.text()
+    p.btn_output.click()
+    assert w.fields_stack.currentIndex() == gui.OUTPUT_VIEW
+    assert "IMPORTE_LIMPIO: " in w.lbl_out_clean.text() and "número, coma decimal" in w.lbl_out_clean.text() and "ninguno" in w.lbl_out_filter.text()
     esperar(lambda: w.tbl_output.rowCount() == 8)
     # Estadísticas de la columna limpia: se descartan si cambia la limpieza.
     w._set_fields_view(gui.STATS_VIEW)
@@ -3521,7 +3904,7 @@ def test_recetas(tmp: Path, chico: Path, grande: Path) -> None:
     assert codigo == 0, texto
     t = pq.read_table(out / "VENTAS_filtrado.parquet")
     assert t.schema.names == ["NÚMERO", "IMPORTE", "IMPORTE_NUMERO", "NOTA", "NOTA_LIMPIO"] and t.num_rows == 10
-    assert json.loads((out / "VENTAS_filtrado.constancia.json").read_text(encoding="utf-8"))["receta"] == "Ventas del mes"
+    assert json.loads((out / "VENTAS_filtrado.parquet.constancia.json").read_text(encoding="utf-8"))["receta"] == "Ventas del mes"
     codigo, texto = cli("--recipe", ruta, "--log", log)
     assert codigo == 0 and "SIN CAMBIOS" in texto, texto
     assert log.read_text(encoding="utf-8").count("Código de salida: 0") == 2 and "SIN CAMBIOS" in log.read_text(encoding="utf-8")
@@ -3573,7 +3956,7 @@ def test_cli_renombrar_y_dual(tmp: Path, chico: Path, grande: Path) -> None:
     codigo, texto = cli(q, "-o", tmp / "s", "--rename", "id=CLAVE", "--dual", "IMPORTE=numero", "--columns", "ID,IMPORTE", "--receipt")
     assert codigo == 0, texto
     assert pq.read_schema(tmp / "s" / "VENTAS_filtrado.parquet").names == ["CLAVE", "IMPORTE"]
-    assert (tmp / "s" / "VENTAS_filtrado.constancia.json").exists()
+    assert (tmp / "s" / "VENTAS_filtrado.parquet.constancia.json").exists()
     for args in (("--rename", "ID"), ("--rename", "NADA=X"), ("--dual", "ID=otro")):
         codigo, texto = cli(q, "-o", tmp / "s", *args)
         assert codigo == 1 and "ERROR" in texto, texto
@@ -3625,12 +4008,12 @@ def test_vista_cambiar_campo(tmp: Path, chico: Path, grande: Path) -> None:
     assert res["status"] == "OK", res
     assert pq.read_schema(out / "VENTAS_filtrado.parquet").names == [
         "CLAVE", "IMPORTE", "IMPORTE_NUMERO", "MES", "MIXTO", "REVUELTO", "FECHA", "OBS_LIMPIO"]
-    assert (out / "VENTAS_filtrado.constancia.json").exists()
+    assert (out / "VENTAS_filtrado.parquet.constancia.json").exists()
     assert "solo texto" in w.lbl_result_msg.text() and "MIXTO" in w.lbl_result_msg.text()
     texto = w._log_full_text()
     assert "Constancia" in texto and "ID → CLAVE" in texto, texto
     # Volver al original deja el campo como estaba.
-    assert editar_campo(w, 0, "") == "" and "ID" not in it.renames and w.tbl_fields.item(0, 5).text() == "(no es texto)"
+    assert editar_campo(w, 0, "") == "" and "ID" not in it.renames and w.tbl_fields.item(0, 5).text() == "—"
 
 
 def test_nombre_en_la_tabla(tmp: Path, chico: Path, grande: Path) -> None:
@@ -3936,7 +4319,7 @@ def test_vista_solo_cambios(tmp: Path, chico: Path, grande: Path) -> None:
     convertir(w)
     assert w.results[0]["status"] == "OK" and "skip_reason" not in w.results[0] and preguntas == []
     # Una salida sin constancia pudo hacerla otro programa: se pregunta.
-    (out / "VENTAS.constancia.json").unlink()
+    (out / "VENTAS.parquet.constancia.json").unlink()
     convertir(w)
     assert len(preguntas) == 1
 
@@ -4542,11 +4925,10 @@ def test_convertir_a_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
         base = tmp / "sal" / "consulta.duckdb"
         assert filas() == {consultas.RESULT_TABLE: 1}
 
-        # Las recetas no guardan DuckDB: se avisa en lugar de guardar otra cosa.
+        # Una receta también guarda la base, con su nombre.
         w._set_source("files")
-        preguntas.clear()
         w._save_recipe(tmp / "x.receta.json")
-        assert "Parquet o CSV" in preguntas[0] and not (tmp / "x.receta.json").exists()
+        assert gui.recetas.load(tmp / "x.receta.json").database == w._single_target()[0].name
         # Al volver a Parquet, todo como siempre.
         w.tabs.setCurrentIndex(gui.CONVERT)
         w.cmb_format.setCurrentIndex(0)
@@ -5420,8 +5802,8 @@ def test_vista_calidad(tmp: Path, chico: Path, grande: Path) -> None:
     # Una regla sobre un campo que no está se conserva y se avisa.
     w.items[0].rules = [calidad.Rule("OTRO", "unique"), calidad.Rule("ID", "not_empty")]
     w._refresh_extra_views()
-    assert len(panel.rules()) == 1 and "OTRO" in panel.lbl_status.text()
-    panel.edit(0).cmb_severity.setCurrentIndex(1)
+    assert len(panel.rules()) == 2 and "OTRO" in panel.lbl_status.text()
+    panel.edit(1).cmb_severity.setCurrentIndex(1)
     assert {r.field for r in w.items[0].rules} == {"OTRO", "ID"}
 
 
@@ -5509,7 +5891,7 @@ def test_ventanas_sin_boton_de_ayuda(tmp: Path, chico: Path, grande: Path) -> No
     w.tabs.setCurrentWidget(w.query_panel)  # carga la lista de tablas
     stats = analisis.compute_field_stats(chico)
     ventanas = [
-        gui.HelpDialog(w), gui.FieldDialog(w, "A", "A", None, lambda _n, _m: ""), gui.FieldExplorer(w, "x", stats),
+        gui.ReviewDialog(w.clean_panel, "x"), gui.HelpDialog(w), gui.FieldDialog(w, "A", "A", None, lambda _n, _m: ""), gui.FieldExplorer(w, "x", stats),
         gui.CompareDialog(w, ("a", stats), ("b", stats), None),
         panel_consulta.PickDialog(w, "x", w.query_panel.tables, True), gui.SuggestDialog(w, "x", [], {}),
         gui.RowsDialog(w, "x", "y"), QProgressDialog(w), QInputDialog(w), QMessageBox(w),
@@ -5665,6 +6047,53 @@ def test_pantalla_chica(tmp: Path, chico: Path, grande: Path) -> None:
     assert w.cmb_format.currentData() == "csv"
 
 
+def test_panel_derecho_contraible(tmp: Path, chico: Path, grande: Path) -> None:
+    """El panel de la derecha se oculta en cada vista por separado, se recuerda y vuelve solo si hace falta para editar."""
+    from PyQt5.QtTest import QTest
+
+    w = ventana(tmp / "s", chico)
+    w.resize(1300, 800)
+    w.activateWindow()
+    w.tbl_files.selectRow(0)
+    for vista, tabla in ((gui.STATS_VIEW, w.tbl_stats), (gui.FILTER_VIEW, w.filter_panel.table), (gui.QUALITY_VIEW, w.quality_panel.table),
+                         (gui.CLEAN_VIEW, w.clean_panel.table)):
+        w._set_fields_view(vista)
+        app.processEvents()
+        panel, antes = w._panes()[vista], tabla.width()
+        ancho = panel.width()
+        assert panel.side.isVisible() and panel.button.accessibleName().startswith("Ocultar "), vista
+        panel.button.click()
+        app.processEvents()
+        assert not panel.side.isVisible() and tabla.width() > antes + 180 and panel.width() == panel.button.width(), (vista, antes, tabla.width())
+        assert panel.button.isVisible() and panel.button.accessibleName().startswith("Mostrar ")
+        QTest.keyClick(w, Qt.Key_B, Qt.ControlModifier | Qt.ShiftModifier)
+        app.processEvents()
+        assert panel.side.isVisible() and abs(panel.width() - ancho) <= 2, (vista, ancho, panel.width())
+    # El foco no queda en un control oculto, y los otros paneles no cambian.
+    esperar(lambda: w.clean_panel.btn_output.isEnabled())  # hasta que se lee la muestra no puede tener el foco
+    w.clean_panel.btn_output.setFocus()
+    w.clean_panel.pane.toggle()
+    assert w.focusWidget() is w.clean_panel.pane.button and not w.filter_panel.pane.hidden_side
+    w.resize(911, 460)
+    app.processEvents()
+    w.resize(1300, 800)
+    app.processEvents()
+    assert w.clean_panel.pane.width() == w.clean_panel.pane.button.width(), "sigue oculto al cambiar el tamaño de la ventana"
+    # Para completar una condición nueva hace falta el editor.
+    w._set_fields_view(gui.FILTER_VIEW)
+    w.filter_panel.pane.set_hidden(True)
+    w.btn_add_condition.click()
+    assert not w.filter_panel.pane.hidden_side
+    w._settings = QSettings(str(tmp / "p.ini"), QSettings.IniFormat)
+    w._save_settings()
+    w._settings = None
+    otra = gui.MainWindow(settings=QSettings(str(tmp / "p.ini"), QSettings.IniFormat))
+    _ventanas.append(otra)
+    otra.show()
+    assert [v for v, p in otra._panes().items() if p.hidden_side] == [gui.CLEAN_VIEW]
+    otra._settings = None
+
+
 def test_lista_contraible(tmp: Path, chico: Path, grande: Path) -> None:
     """La lista de archivos se oculta y se muestra sin perder nada; se recuerdan su estado y su ancho."""
     from PyQt5.QtTest import QTest
@@ -5693,7 +6122,7 @@ def test_lista_contraible(tmp: Path, chico: Path, grande: Path) -> None:
         QTest.keyClick(w, Qt.Key_O, Qt.ControlModifier)
     finally:
         gui.QFileDialog.getOpenFileNames = original
-    assert pedidos and "triángulo" in w.files_page.lbl_how.text()
+    assert pedidos and "flecha" in w.files_page.lbl_how.text()
     w.btn_side.click()
     app.processEvents()
     assert w.side_panel.isVisible() and w.tbl_files.currentRow() == 1 and w.btn_side.accessibleName() == "Ocultar lista"
@@ -6123,6 +6552,314 @@ def test_iconos(tmp: Path, chico: Path, grande: Path) -> None:
         assert not b.icon().isNull() and b.text()[0].isalpha(), b.text()
     fuente = "".join(p.read_text(encoding="utf-8") for p in Path(gui.__file__).parent.glob("*.py"))
     assert not [n for n in nombres if f'"{n}"' not in fuente], "hay íconos sin usar"
+
+
+def test_espacios_raros_iguales_en_todos_lados(tmp: Path, chico: Path, grande: Path) -> None:
+    """Un texto que solo tiene espacios está vacío en Estadísticas, Limpieza, Filtrar y Calidad por igual."""
+    import calidad, filtros, limpieza
+    raros = ["\x0b", "\x1c", "\x85", "\u1680", "\u2000", "\u200a", "\u2028", "\u202f", "\u205f", "\u3000", "\xa0", " \t"]
+    q = crear_qvd(tmp / "R.qvd", {"T": ("ASCII", ["dato", *raros])})
+    vacias = filtros.count_rows(q, filtros.RowFilter((filtros.Condition("T", "empty"),)))
+    assert list(vacias) == list(range(1, len(raros) + 1))
+    assert gui.analisis.compute_field_stats(q)[0].empties == len(raros)
+    assert calidad.check_file(q, [calidad.Rule("T", calidad.NOT_EMPTY)]).results[0].failed == len(raros)
+    assert limpieza.suggest(["\u200bN/A", "hola"]).ops == ("invisibles", "vacios")
+    assert limpieza.suggest(["\u200b1,5", "\u200b2,5"]).ops == ("invisibles", "numero_coma")
+    assert limpieza.to_number("\u0661\u0662", "numero_coma") is None and not limpieza.not_converted("\ufeff", None, ("numero_coma",))
+    # El mismo texto con entidades coincide con cualquier operador.
+    q = crear_qvd(tmp / "E.qvd", {"T": ("ASCII", ["&nbsp;&nbsp;&nbsp;a", "&#xF3;", "&oacute;", "otro"])})
+    for valor, filas in (("a", [0]), ("ó", [1, 2])):
+        for op in ("in", "eq"):
+            hay = filtros.count_rows(q, filtros.RowFilter((filtros.Condition("T", op, valor),)))
+            assert list(hay) == filas, (valor, op, list(hay))
+
+
+def test_entradas_dudosas_de_filtros(tmp: Path, chico: Path, grande: Path) -> None:
+    import calidad, filtros
+    F = filtros.FilterError
+    una = (filtros.Condition("N", "gt", "10"),)
+    for llamada in (lambda: filtros._numbers_in_list("1,5,2,5"), lambda: filtros.parse_formula("1" * 5000, 1),
+                    lambda: filtros.parse_number("9" * 310), lambda: filtros._tree(filtros.RowFilter(una, "otro")),
+                    lambda: calidad._length_limit(calidad.Rule("N", "length", "²"))):
+        try:
+            llamada()
+        except F:
+            continue
+        raise AssertionError("tenía que avisar")
+    assert filtros._numbers_in_list("10,20,30") == [10, 20, 30] and filtros._numbers_in_list("1, 2, 3, 4") == [1, 2, 3, 4]
+    assert "mayor que" in filtros.describe(filtros.RowFilter(una))[0]
+    assert "posterior a" in filtros.describe(filtros.RowFilter((filtros.Condition("N", "gt", "01/02/2024"),)))[0]
+    # Dos condiciones sobre el mismo campo, y el mensaje según el tipo real.
+    q = crear_qvd(tmp / "N.qvd", {"N": ("INTEGER", [5, 7, 9]), "F": ("DATE", [(45000, "15/03/2023")] * 3)})
+    dos = filtros.RowFilter((filtros.Condition("N", "ne", "5"), filtros.Condition("N", "gt", "7")))
+    assert list(filtros.count_rows(q, dos)) == [2]
+    try:
+        filtros.count_rows(q, filtros.RowFilter((filtros.Condition("F", "gt", ""),)))
+        raise AssertionError("falta la fecha")
+    except F as exc:
+        assert "Falta la fecha" in str(exc), exc
+    # Un campo de fecha sin datos ya dice qué reglas no le corresponden.
+    vacio = crear_qvd(tmp / "V.qvd", {"F": ("DATE", [None, None])})
+    res = calidad.check_file(vacio, [calidad.Rule("F", "gt", "10"), calidad.Rule("F", "length", "5"), calidad.Rule("F", "gt", "01/01/2020")])
+    assert [r.state for r in res.results] == [calidad.NOT_CHECKED, calidad.NOT_CHECKED, calidad.OK]
+    for mala in ({"campo": "", "regla": "unique"}, {"campo": "A", "regla": ["x"]}, {"campo": "A", "regla": "unique", "gravedad": {}}):
+        try:
+            calidad.from_dict(mala)
+        except ValueError:
+            continue
+        raise AssertionError(mala)
+
+
+def test_ocultar_valores_sin_comillas(tmp: Path, chico: Path, grande: Path) -> None:
+    import registro
+    for texto, secreto in (
+        ("[ERROR] Out of Range Error: value 98765 is out of range", "98765"),
+        ("[ERROR] Invalid Input Error: Failed to cast value 98765432101", "98765432101"),
+        ("Conversion Error: Type VARCHAR with value abc123def can't be cast to INT64", "abc123def"),
+        ("Conversion Error: Type VARCHAR with value Juana Paz can't be cast to INT64", "Paz"),
+        ("Conversion Error: Could not convert value 123e10 to INT32", "123e10"),
+        ("Conversion Error: with value --123.45 can't be cast", "123"),
+        ("Conversion Error: with value 2026-12-31T10:20:30 can't be cast", "12-31"),
+        ("Conversion Error: invalid timestamp 2026-12-31 10:20:30 found", "12-31"),
+        ("[ERROR] El texto «$» no se puede convertir a DOUBLE.", "$"),
+        ("valores=[1, 'a] b'] fin", "b'"),
+    ):
+        assert secreto not in registro.hide_values(texto), registro.hide_values(texto)
+    assert registro.hide_values("Conversion Error: value is out of range") == "Conversion Error: value is out of range"
+
+
+def test_registro_no_escribe_sobre_un_qvd(tmp: Path, chico: Path, grande: Path) -> None:
+    import hashlib, os
+    q = tmp / "A.qvd"
+    q.write_bytes(chico.read_bytes())
+    antes = hashlib.sha256(q.read_bytes()).hexdigest()
+    os.link(q, tmp / "corrida.log")
+    assert cqvd.main([str(q), "-o", str(tmp / "s"), "--log", str(tmp / "corrida.log")]) == 2
+    try:
+        (tmp / "enlace.log").symlink_to(q)
+    except OSError:  # Windows sin permiso para crear enlaces simbólicos
+        pass
+    else:
+        assert cqvd.main([str(q), "-o", str(tmp / "s"), "--log", str(tmp / "enlace.log")]) == 2
+    assert hashlib.sha256(q.read_bytes()).hexdigest() == antes
+
+
+def test_qvd_que_cambia_durante_la_conversion(tmp: Path, chico: Path, grande: Path) -> None:
+    """Se avisa aunque no se guarde la constancia, y la salida anterior queda como estaba."""
+    import os
+    q = tmp / "A.qvd"
+    q.write_bytes(chico.read_bytes())
+    salida = Path(procesar(q, tmp / "s")["output_path"])
+    antes = salida.read_bytes()
+
+    def tocar(aviso: dict) -> None:
+        if aviso["stage"] == "writing":
+            os.utime(q, ns=(1, 1))
+
+    try:
+        procesar(q, tmp / "s", progress_callback=tocar)
+        raise AssertionError("tenía que avisar")
+    except cqvd.SelectionError as exc:
+        assert "cambió mientras" in str(exc)
+    assert salida.read_bytes() == antes
+    # Un reporte que no se puede escribir no hace fallar una conversión que salió bien.
+    (tmp / "r").mkdir()
+    (tmp / "r" / "A.report.json").mkdir()
+    res = cqvd.process_qvd_file(q, tmp / "r", "zstd", 128, False, False, False, False, 1000, True)
+    assert res["status"] == "OK" and res["report_error"], res
+
+
+def test_limpieza_filtros_y_comparacion(tmp: Path, chico: Path, grande: Path) -> None:
+    import seccion_limpieza as sl
+
+    # El cambio queda a la vista y marcado en el mismo lugar de los dos textos.
+    largo = "x" * 80
+    (a, desde, hasta), (b, desde_b, hasta_b) = sl.compared(f"{largo}  fin", f"{largo} fin", 40)
+    assert len(a) <= 40 and a[desde:hasta] == "·" * (hasta - desde) and hasta > desde, (a, desde, hasta)
+    assert a[:desde] == b[:desde_b] and a[hasta:] == b[hasta_b:]
+    assert sl.compared("N/A", None)[1][0] == "vacío" and sl.compared("igual", "igual")[0] == ("igual", 5, 5)
+    for antes, despues in (("aaa", "aa"), (" a ", "a"), ("", "x"), ("JOSÉ", "José"), ("a\r\nb", "a b"), ("1.234,56", 1234.56)):
+        for texto, i, j in sl.compared(antes, despues):
+            assert 0 <= i <= len(texto) and 0 <= j <= len(texto), (antes, despues)
+
+    q = crear_qvd(tmp / "F.qvd", {
+        "CLIENTE": ("ASCII", ["  Ana", "Luis "]), "TASA": ("ASCII", ["0.125", "0.250"]), "RUBRO": ("ASCII", ["uno", "dos"]),
+        "IMPORTE": ("ASCII", ["$ 1,50", "sin precio"]), "ID": ("FIX", [1, 2]), "NRO": ("FIX", [3, None]), "ALTA": ("DATE", [45000, 45001]),
+    })
+    w = ventana(tmp / "s", q)
+    p, it = abrir_limpieza(w), w.items[0]
+
+    def visibles() -> list[str]:
+        return [row.name for r, row in enumerate(p._rows) if not p.table.isRowHidden(r)]
+
+    p.scope.buttons[sl.REVIEW].click()
+    assert visibles() == ["TASA"] and p.lbl_name.text() == "TASA"
+    p.scope.buttons[sl.ALL].click()
+    # El buscador ofrece lo que sirve para cada tipo.
+    ofrece = {n: set(p.choices([p._rows[p.row_of(n)]])) for n in ("CLIENTE", "NRO", "ALTA")}
+    assert {"tildes", "numero_coma", "digitos", "completar_moda", "completar"} <= ofrece["CLIENTE"] and "completar_media" not in ofrece["CLIENTE"]
+    assert {"completar_media", "completar_mediana", "completar_moda", "completar", "redondear_2", "atipicos_vacios"} <= ofrece["NRO"]
+    assert not {"tildes", "html", "sin_hora"} & ofrece["NRO"] and "completar" in ofrece["ALTA"] and not {"redondear_0", "tildes"} & ofrece["ALTA"]
+    p.select(p.row_of("CLIENTE"))
+    p._open_picker()
+    lista = p.picker.list
+    assert lista.item(0).text() == "Sugeridas" and lista.item(1).data(Qt.UserRole) == "extremos"
+    p.picker.txt_find.setText("PESOS")
+    assert {lista.item(i).data(Qt.UserRole) for i in range(lista.count()) if not lista.item(i).isHidden()} == {"numero_coma", "numero_punto"}
+    p.picker.txt_find.setText("espacios")
+    p.picker.txt_find.returnPressed.emit()
+    assert it.clean_specs == {"CLIENTE": ("extremos",)} and not p.picker.isVisible()
+    p.btn_reset.click()
+    assert not it.clean_specs
+    # Un número no tiene tildes ni mayúsculas: al convertir se quitan y dejan de ofrecerse.
+    p.select(p.row_of("IMPORTE"))
+    p.add_action("tildes")
+    p.add_action("numero_coma")
+    fila = p._rows[p.row_of("IMPORTE")]
+    assert it.clean_specs["IMPORTE"] == ("numero_coma",) and not {"tildes", "mayusculas"} & set(p.choices([fila]))
+    assert p.columns(fila) == [("IMPORTE", "texto"), ("IMPORTE_LIMPIO", "numero")]
+    # Completar con el promedio espera a leer todas las filas y se ve en la tabla y en la salida.
+    p.select(p.row_of("NRO"))
+    p.add_action("completar_mediana")
+    assert p.table.item(p.row_of("NRO"), sl.STATE).text() == "Calculando…"
+    esperar(lambda: p.table.item(p.row_of("NRO"), sl.STATE).text() == "Listo")
+    assert [p.examples.item(0, c).text() for c in range(3)] == ["Vacío", "3", "Completado"], p.examples.item(0, 1).text()
+    w._set_fields_view(gui.OUTPUT_VIEW)
+    esperar(lambda: w.tbl_output.rowCount() == 2)
+    columna = next(c for c in range(w.tbl_output.columnCount()) if w.tbl_output.horizontalHeaderItem(c).text() == "NRO_LIMPIO")
+    assert w.tbl_output.item(1, columna).text() == "3" and "vacíos con «3»" in w.lbl_out_clean.text(), w.lbl_out_clean.text()
+    w._set_fields_view(gui.CLEAN_VIEW)
+    # El campo que se edita no desaparece del grupo elegido.
+    p.scope.buttons[sl.CHANGES].click()
+    p.select(p.row_of("NRO"))
+    p.btn_reset.click()
+    assert "NRO" not in it.clean_specs and "NRO" in visibles()
+
+
+def test_detectar_html_en_un_archivo(tmp: Path, chico: Path, grande: Path) -> None:
+    uno, dos = (crear_qvd(tmp / f"{n}.qvd", {"T": ("ASCII", ["<p>hola</p>", "<br>chau"])}) for n in ("UNO", "DOS"))
+    w = ventana(tmp / "s", uno, dos)
+    w.tbl_files.selectRow(1)
+    w.items[0].included = w.items[1].included = True
+    w.act_detect_one.trigger()
+    esperar(lambda: w._detect_worker is None)
+    assert [bool(it.clean_cols) for it in w.items] == [False, True]
+    w.act_detect_all.trigger()
+    esperar(lambda: w._detect_worker is None)
+    assert all(it.clean_cols for it in w.items)
+
+
+def test_borrar_condicion_de_la_formula(tmp: Path, chico: Path, grande: Path) -> None:
+    import panel_filtro
+
+    p = panel_filtro.FilterPanel()
+    _ventanas.append(p)
+    conds = tuple(filtros.Condition("N", "eq", str(n)) for n in (1, 2, 3))
+    p.load({"N": "numero"}, filtros.RowFilter(conds, "formula", "1 O (2 Y 3)"))
+    p.select(1)
+    p._remove()
+    assert p.txt_formula.text() == "1 O (? Y 2)", p.txt_formula.text()
+    try:
+        filtros.parse_formula(p.txt_formula.text(), 2)
+        raise AssertionError("tenía que avisar")
+    except filtros.FilterError as exc:
+        assert "Se quitó una condición" in str(exc)
+
+
+def test_campo_oculto_no_se_edita(tmp: Path, chico: Path, grande: Path) -> None:
+    w = ventana(tmp / "s", crear_qvd(tmp / "A.qvd", {"UNO": ("FIX", [1]), "DOS": ("FIX", [2])}))
+    w.tbl_files.selectRow(0)
+    w.tabs.setCurrentIndex(gui.PREPARE)
+    w._set_fields_view(gui.FIELDS_VIEW)
+    w.tbl_fields.setCurrentCell(0, 0)
+    assert w.btn_rename.isEnabled()
+    w.txt_field_filter.setText("dos")
+    assert not w.btn_rename.isEnabled()
+    w._edit_name()
+    assert w.tbl_fields.state() != w.tbl_fields.EditingState
+
+
+def test_recarga_que_falla_se_reintenta(tmp: Path, chico: Path, grande: Path) -> None:
+    import os
+
+    q = tmp / "A.qvd"
+    datos = chico.read_bytes()
+    q.write_bytes(datos)
+    w = ventana(tmp / "s", q)
+    q.write_bytes(b"a medio escribir")
+    os.utime(q, ns=(5, 5))
+    avisos: list = []
+    w._log_message = lambda *a: avisos.append(a)
+    w._reload_changed()
+    w._reload_changed()
+    assert len(avisos) == 1 and w.items[0].stamp != gui._file_stamp(q), "se avisa una vez y queda pendiente"
+    q.write_bytes(datos)
+    os.utime(q, ns=(5, 5))
+    w._reload_changed()
+    assert w.items[0].stamp == gui._file_stamp(q)
+
+
+def test_limpieza_que_repite_un_nombre(tmp: Path, chico: Path, grande: Path) -> None:
+    q = crear_qvd(tmp / "A.qvd", {"A": ("ASCII", ["x", "y"]), "a": ("ASCII", ["z", "w"])})
+    try:
+        procesar(q, tmp / "s", clean_html_cols=["A"])
+        raise AssertionError("dos columnas con el mismo nombre")
+    except cqvd.SelectionError as exc:
+        assert "más de una columna" in str(exc)
+
+
+def test_totales_de_128_bits(tmp: Path, chico: Path, grande: Path) -> None:
+    import consultas
+    from decimal import Decimal
+    import pyarrow.parquet as pq
+    q = crear_qvd(tmp / "N.qvd", {"N": ("INTEGER", [1, 2, 3])})
+    tablas = consultas.make_tables([q])
+    grandes = "SELECT sum(x) AS t FROM (VALUES (9000000000000000000::BIGINT), (9000000000000000000::BIGINT)) v(x), N LIMIT 1"
+    assert consultas.preview(tablas, grandes).rows == [(54 * 10**18,)]
+    comun = consultas.preview(tablas, "SELECT sum(N) AS t FROM N")
+    assert comun.rows == [(6,)] and comun.types == ["int64"]
+    consultas.export(tablas, grandes, tmp / "g.parquet")
+    assert pq.read_table(tmp / "g.parquet").column("t").to_pylist() == [Decimal(54 * 10**18)]
+    # Un archivo que se llama como los nombres internos no molesta.
+    for nombre in ("lote_actual.qvd", "__qvd_1.qvd"):
+        (tmp / nombre).write_bytes(q.read_bytes())
+    dos = consultas.make_tables([tmp / "lote_actual.qvd", tmp / "__qvd_1.qvd"])
+    assert consultas.export_database(dos, tmp / "b.duckdb").rows == 6
+
+
+def test_corrector_no_empeora_la_consulta(tmp: Path, chico: Path, grande: Path) -> None:
+    import consultas, corrector
+    from types import SimpleNamespace as N
+    c = corrector.Checker([N(name="VENTAS", columns=[N(name="NOMBRE", type="string"), N(name="ID", type="int64")]),
+                           N(name="VACIA", columns=[])], consultas.ident)
+
+    def fijo(sql: str) -> str:
+        p = c.check(sql)
+        return " ".join(p.fixed.split()) if p else "-"
+
+    assert fijo("SELECT * FROM VENTAS WHERE NOT (NOMBRE = NULL)") == ""
+    assert fijo("SELECT * FROM VENTAS WHERE NOMBRE = NULL") == "SELECT * FROM VENTAS WHERE NOMBRE IS NULL"
+    assert fijo("SELECT NOMBRE, count(*) FROM VENTAS OFFSET 5") == "SELECT NOMBRE, count(*) FROM VENTAS GROUP BY ALL OFFSET 5"
+    assert fijo("SELECT * FROM (SELECT TOP 5 * FROM VENTAS) t JOIN VENTAS v USING (ID)") == (
+        "SELECT * FROM (SELECT * FROM VENTAS LIMIT 5) t JOIN VENTAS v USING (ID)")
+    assert fijo("SELECT TOP 5 * FROM VENTAS; -- nota") == "SELECT * FROM VENTAS LIMIT 5; -- nota"
+    assert "LIMIT" not in fijo("SELECT TOP 5 * FROM VENTAS UNION SELECT * FROM VENTAS")
+    assert fijo("SELECT * FROM VENTAS VENTA WHERE VENTA.NOMBRE = 'x' UNION SELECT * FROM VENTA").endswith(
+        "FROM VENTAS VENTA WHERE VENTA.NOMBRE = 'x' UNION SELECT * FROM VENTAS")
+    assert "no tiene campos" in c.check("SELECT * FROM VACIA").message
+    assert fijo("SELECT $t$FORM$t$ FORM VENTAS") == "SELECT $t$FORM$t$ FROM VENTAS" and fijo("SELECT E'it\\'s' FROM VENTAS") == "-"
+    c.close()
+
+
+def test_estadisticas_de_numeros_extremos(tmp: Path, chico: Path, grande: Path) -> None:
+    import analisis
+    import numpy as np
+    uno = np.ones(2, dtype=np.int64)
+    assert analisis._number_bars(np.array([1e-12, 5e-12]), uno) == [] == analisis._number_bars(np.array([0.0, 1e307]), uno)
+    assert analisis._relative_change(float("inf"), 5.0) == 1.0
+    q = crear_qvd(tmp / "A.qvd", {"A": ("ASCII", ["x ", "y"]), "A_LIMPIO": ("ASCII", ["x", "y"])})
+    assert analisis.estimate_output_size(q, export_cols=(n for n in ["A"])) > 0
+    assert [s.name for s in analisis.compute_field_stats(q, clean={"A": ("extremos",)})] == ["A", "A_LIMPIO"]
 
 
 def main() -> int:

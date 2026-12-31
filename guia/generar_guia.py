@@ -41,8 +41,8 @@ CUERPO = f"""
   <ul>
     <li><b>Convertir muchos archivos a la vez</b>, incluso de varios gigabytes, sin trabar la computadora.</li>
     <li><b>Comprobar el resultado:</b> compara la copia con el original y avisa si encuentra alguna diferencia.</li>
-    <li><b>Limpiar textos:</b> quitar espacios y etiquetas HTML, o convertir importes como <code>$ 1.234,56</code> en
-    números que se puedan sumar.</li>
+    <li><b>Limpiar los datos:</b> quitar espacios y etiquetas HTML, convertir importes como <code>$ 1.234,56</code> en
+    números que se puedan sumar, o completar los vacíos.</li>
     <li><b>Exportar solo una parte:</b> las columnas y las filas que elijas.</li>
     <li><b>Controlar la calidad de los datos:</b> campos vacíos, valores repetidos o fechas imposibles.</li>
     <li><b>Consultar los archivos</b> sin convertirlos: contar, buscar duplicados y cruzar dos o más.</li>
@@ -99,7 +99,8 @@ CUERPO = f"""
       "<b>Archivos…</b> y <b>Carpeta…</b> sirven para elegir qué convertir.",
       "<b>Lista de archivos.</b> También podés arrastrar archivos o carpetas desde el Explorador de Windows y "
       "soltarlos en cualquier parte de la ventana. La lista queda a la vista en todas las secciones, menos en Consultar.",
-      "<b>El triángulo</b> oculta la lista y deja más lugar para las tablas. Con otro clic, vuelve. También podés cambiarle el "
+      "<b>La flecha</b> oculta la lista y deja más lugar para las tablas. Con otro clic, vuelve. Los paneles de la derecha, como "
+      "el de los gráficos o el editor de reglas, tienen una igual. También podés cambiarle el "
       "ancho arrastrando su borde derecho.",
       "<b>Recetas:</b> guarda la configuración para repetirla. Mirá <a href='#recetas'>Repetir una conversión</a>.",
       "<b>Ayuda:</b> un resumen de cómo se usa, el <a href='#recorrido'>recorrido guiado</a> y la búsqueda de versiones nuevas.",
@@ -162,7 +163,10 @@ CUERPO = f"""
       "<b>Comparar</b> busca diferencias con las estadísticas de otro archivo de la lista: campos que faltan, más "
       "valores vacíos u otro promedio. Sirve para ver si la versión de este mes se parece a la anterior.",
       "<b>Exportar…</b> guarda la tabla en CSV, para Excel, o en una página HTML.",
+      "<b>La flecha</b> oculta el panel de la derecha y le da el lugar a la tabla.",
   )}
+  <div class="nota">La misma flecha está en <b>Calidad</b>, <b>Filtrar</b> y <b>Limpieza</b>. También se usa con <b>Ctrl+Mayús+B</b>. Cada
+  vista recuerda cómo la dejaste. Al agregar una regla o una condición, o con doble clic en una fila, el panel vuelve solo.</div>
   <table class="etiquetas">
     <tr><td><b>Números</b></td><td>Mínimo, mediana, promedio, máximo, ceros y negativos.</td></tr>
     <tr><td><b>Fechas</b></td><td>Primera y última fecha, en Mínimo y Máximo.</td></tr>
@@ -267,23 +271,85 @@ CUERPO = f"""
 </section>
 
 <section id="paso2">
-  <h2><span class="paso">Paso 2</span> Limpiar textos <span class="opcional">opcional</span></h2>
+  <h2><span class="paso">Paso 2</span> Limpiar los datos <span class="opcional">opcional</span></h2>
   <p>A veces un dato está, pero escrito de una forma que no se puede usar: un importe con el signo <code>$</code>, un nombre con
-  espacios de más o una nota con etiquetas HTML, como <code>&lt;p&gt;Se recibió la nota&lt;/p&gt;</code>. Se arregla en
-  <b>Preparar salida → Limpieza</b>, antes de convertir. Si tus datos ya están bien, salteá este paso.</p>
+  espacios de más o una nota con etiquetas HTML, como <code>&lt;p&gt;Se recibió la nota&lt;/p&gt;</code>. O falta: hay vacíos en una
+  columna de números. Se arregla en <b>Preparar salida → Limpieza</b>, antes de convertir. Si tus datos ya están bien, salteá este
+  paso.</p>
   {img("03_limpieza", "IMPORTE pasa de texto a número. Un valor, «a convenir», no se puede convertir.")}
   {leyenda(
-      "<b>Limpieza</b> muestra solo los campos de texto. Elegí uno, o varios con <b>Ctrl</b> o <b>Mayús</b>.",
-      "<b>Sugerencia:</b> lo que conviene hacer según una muestra de los valores. Dejá el mouse encima para ver por qué. No se "
-      "aplica sola.",
-      "<b>Aplicar sugerencias</b> las usa todas. Lo que ya elegiste no cambia.",
-      "<b>Convertir a:</b> deja el texto como está o lo convierte en un número o en una fecha.",
-      "Las demás <b>limpiezas</b> se pueden combinar. Se aplican siempre en el orden de la lista.",
-      "<b>Exportar también el campo original:</b> destildalo si solo querés la columna limpia.",
-      "Cuántos valores de la muestra cambian y cuántos <b>no se pueden convertir</b>, con ejemplos de antes y después.",
-      "<b>Autodetectar HTML</b> busca etiquetas en todos los archivos incluidos y elige esa limpieza donde haga falta.",
-      "En la lista, cada archivo dice cuántos campos salen <b>con limpieza</b>.",
+      "<b>Limpieza</b> muestra todos los campos: textos, números y fechas. Elegí uno, o varios con <b>Ctrl</b> o <b>Mayús</b>.",
+      "<b>Todos, con cambios o con avisos:</b> qué campos se ven. Los que tienen avisos son los que hay que mirar.",
+      "<b>Más:</b> buscar etiquetas HTML, en este archivo o en todos los incluidos, y quitar todas las limpiezas.",
+      "<b>Revisar sugerencias</b> abre la ventana que se explica más abajo.",
+      "<b>Revisión:</b> si el campo está listo, si hay algo sugerido o si algún valor no se puede convertir. Las acciones en gris son "
+      "sugerencias: no se aplican solas.",
+      "<b>Antes y después:</b> los valores de una muestra. Lo que <b>no se puede convertir</b> va primero.",
+      "<b>Acciones aplicadas</b>, en el orden en que se hacen. Con la <b>✕</b> se quitan.",
+      "<b>Agregar acción…</b> abre un buscador con las que sirven para ese campo. Entiende otras palabras, como <i>pesos</i> o "
+      "<i>promedio</i>.",
+      "<b>Columnas de salida:</b> el original y la copia limpia, o solo la copia. Si el campo no tiene acciones, exportarlo o no.",
+      "<b>Ver salida preparada</b> muestra las primeras filas tal como van a quedar.",
   )}
+  <h3>Qué se puede hacer con cada campo</h3>
+  {img("03d_acciones", "El buscador de acciones de un campo de texto. Las sugeridas van primero.", "330px")}
+  <p><b>Agregar acción…</b> muestra solo las que sirven para el tipo del campo. Se pueden combinar, y se hacen siempre en el mismo
+  orden: primero se limpia el texto, después se convierte y al final se completan los vacíos.</p>
+  <table class="etiquetas">
+    <tr><td><b>Textos: ordenar</b></td><td>Quitar espacios de los extremos o repetidos, etiquetas HTML, tildes y caracteres que no se ven;
+    unir en un solo renglón, y pasar a mayúsculas, a minúsculas o a Cada Palabra.</td></tr>
+    <tr><td><b>Textos: «sin dato»</b></td><td>Deja vacío lo que dice N/A, S/D, NULL o un guion solo.</td></tr>
+    <tr><td><b>Textos: solo los dígitos</b></td><td><code>30-12345678-9</code> pasa a ser <code>30123456789</code>. Sirve para cruzar
+    archivos que escriben igual número de distinta forma. Sigue siendo un texto, así que no pierde los ceros de adelante.</td></tr>
+    <tr><td><b>Textos: convertir</b></td><td>A número o a fecha. Después de convertir, el campo admite también las acciones de su
+    nuevo tipo: por ejemplo, pasar a número y completar con el promedio.</td></tr>
+    <tr><td><b>Números: redondear</b></td><td>A entero o a 2 decimales. El medio va hacia arriba: 2,345 pasa a ser 2,35.</td></tr>
+    <tr><td><b>Números: atípicos</b></td><td>Los valores que se alejan mucho del resto. <b>Vaciar</b> los quita; <b>llevar al límite</b> los
+    cambia por el valor más alto o más bajo esperable. Si la mitad de las filas vale lo mismo, no cambia nada.</td></tr>
+    <tr><td><b>Fechas: quitar la hora</b></td><td><code>31/12/2024 14:30</code> pasa a ser <code>31/12/2024</code>.</td></tr>
+  </table>
+  <h3>Completar los vacíos</h3>
+  {img("03c_completar", "DESCUENTO tiene filas sin dato, y se completan con la mediana.")}
+  {leyenda(
+      "Elegí el campo. Acá, <b>DESCUENTO</b>.",
+      "Con <b>Agregar acción…</b>, elegí con qué completar. Se puede cambiar por otra: queda una sola.",
+      "<b>Completado</b> marca los vacíos y el valor que van a tener. Mientras se leen todas las filas dice <b>Calculando…</b>",
+      "Conviene dejar <b>Original y copia</b>, para poder distinguir después qué filas estaban vacías.",
+  )}
+  <table class="etiquetas">
+    <tr><td><b>Promedio</b></td><td>Para números parejos. Unos pocos valores enormes lo mueven mucho.</td></tr>
+    <tr><td><b>Mediana</b></td><td>El valor del medio, si se ordenan todos. Conviene cuando hay importes muy distintos entre sí.</td></tr>
+    <tr><td><b>Más frecuente</b></td><td>El que más se repite, también llamado moda. Sirve además para textos y fechas. Si hay empate, usa el
+    menor.</td></tr>
+    <tr><td><b>Valor fijo</b></td><td>El que escribas: 0, <i>Sin dato</i> o una fecha.</td></tr>
+  </table>
+  <div class="nota">El promedio, la mediana, el más frecuente y los atípicos se calculan con <b>todas las filas del archivo</b>, aunque
+  tengas un filtro. El valor usado queda anotado en el <b>Registro</b>.</div>
+  <div class="nota aviso">Completar <b>agrega un dato que no estaba</b>, y cambia las sumas y los promedios que hagas después. Usalo solo si
+  corresponde para lo que estás analizando.</div>
+  <h3>Revisar las sugerencias</h3>
+  <p>Muestra, campo por campo, lo que la aplicación propone según una muestra, y cómo quedaría.</p>
+  {img("03b_revision", "0.125 se puede leer como 125 o como 0,125: lo elegís vos.")}
+  {leyenda(
+      "<b>Campos</b> agrupados: los que hay que mirar, los que no tienen avisos y los que no tienen sugerencias.",
+      "<b>Respuestas posibles</b>, con el resultado de cada una. Si el número se puede leer de dos maneras, no viene ninguna elegida.",
+      "<b>Antes y después</b> de la respuesta elegida.",
+      "<b>Agregar acción…</b> suma otra a la misma decisión.",
+      "<b>Posponer</b> deja el campo como estaba y pasa al siguiente.",
+      "<b>Aceptar y seguir</b> guarda la decisión de ese campo.",
+      "<b>Aceptar los que no tienen avisos</b>, todos juntos. Los dudosos quedan para decidir uno por uno.",
+  )}
+  <p>Para usarla:</p>
+  <ol>
+    <li>Apretá <b>Revisar sugerencias…</b> El número entre paréntesis dice cuántos campos tienen algo para decidir.</li>
+    <li>Empezá por <b>Para revisar</b>: son los que tienen un número dudoso o valores que no se pueden convertir.</li>
+    <li>Elegí una respuesta, mirá el antes y el después, y apretá <b>Aceptar y seguir</b>.</li>
+    <li>Con los dudosos resueltos, <b>Aceptar los que no tienen avisos</b> termina con el resto.</li>
+  </ol>
+  <p>Podés cerrar la ventana en cualquier momento: lo aceptado queda guardado, y lo demás, como estaba. Para corregir una decisión, volvé a
+  elegir el campo en la lista o quitá la acción en la pantalla principal.</p>
+  <p>También propone <b>no exportar</b> una columna que está vacía o que tiene un solo valor: no agrega información. Si decidís dejarla,
+  no vuelve a proponerlo.</p>
   <h3>Importes y otros números</h3>
   <p>Fijate cómo están escritos en tu archivo, porque <code>1.234</code> puede ser mil doscientos treinta y cuatro o uno con
   decimales:</p>
@@ -384,7 +450,7 @@ CUERPO = f"""
     <li>Mientras se arma, hace falta lugar en el disco para los datos dos veces. El tamaño final se sabe al terminar.</li>
     <li>DuckDB no distingue mayúsculas: si un archivo tiene los campos <code>Nombre</code> y <code>NOMBRE</code>, uno queda
     como <code>NOMBRE_2</code>.</li>
-    <li>Las recetas y la línea de comandos convierten a Parquet o CSV.</li>
+    <li>Una <a href="#recetas">receta</a> también puede armar la base, incluso de forma programada.</li>
   </ul>
   <h3>Otras opciones</h3>
   <ul>
@@ -670,7 +736,7 @@ CUERPO = f"""
     <tr><td><span class="est">Verificando</span></td><td>Comparando el resultado con el original.</td></tr>
     <tr><td><span class="est ok">Completado</span></td><td>Todo terminó bien.</td></tr>
     <tr><td><span class="est aviso">Con avisos</span></td><td>Se convirtió, pero algo no se pudo hacer, por ejemplo
-      limpiar una columna que no era de texto, o un campo tenía número y texto y se exportó el texto (se puede cambiar con <b>Cambiar campo…</b>). Elegí el archivo en Resultados para ver el aviso.</td></tr>
+      aplicar una limpieza que no sirve para el tipo de la columna, o un campo tenía número y texto y se exportó el texto (se puede cambiar con <b>Cambiar campo…</b>). Elegí el archivo en Resultados para ver el aviso.</td></tr>
     <tr><td><span class="est error">Con errores</span></td><td>Al menos un archivo no se pudo convertir, o quedó con
       diferencias. Revisá el Resumen del lote.</td></tr>
     <tr><td><span class="est">Cancelado</span></td><td>Lo detuviste antes de terminar. No quedó ningún archivo a
@@ -766,6 +832,24 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.6.0</span><time>31 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Limpieza nueva:</b> para textos, números y fechas. Se puede completar los vacíos con el promedio, la mediana o el
+        más frecuente, redondear y tratar los valores atípicos.</li>
+        <li><b>Revisar sugerencias:</b> una ventana para decidir campo por campo, viendo cómo queda. También propone no exportar las
+        columnas vacías o con un solo valor.</li>
+        <li><b>Paneles que se ocultan</b> con una flecha, para ver mejor las tablas de Estadísticas, Calidad, Filtrar y Limpieza.</li>
+        <li><b>Recorrido guiado:</b> explica las novedades de Limpieza, con ejemplos.</li>
+        <li><b>Números dudosos:</b> con <code>0.125</code> muestra las dos lecturas y espera que elijas.</li>
+        <li><b>Detectar HTML</b> se puede pedir solo para el archivo elegido.</li>
+        <li><b>Convertir solo si cambió</b> compara el contenido de los archivos. Ya no confunde dos QVD parecidos.</li>
+        <li><b>Conversiones programadas:</b> una receta también puede armar una base DuckDB sin abrir la ventana.</li>
+        <li><b>Campos nuevos:</b> si un QVD regenerado trae campos que no habías elegido, avisa y no los exporta solo.</li>
+        <li><b>Reglas sin campo:</b> si el campo de una regla ya no está, la regla se ve y se puede corregir.</li>
+        <li><b>Fechas pegadas:</b> se toman enteras o quedan marcadas como inválidas. Nunca se recortan.</li>
+        <li><b>Filtros:</b> al borrar una condición, la fórmula se renumera sola.</li>
+        <li><b>Totales muy grandes</b> en Consultar: se guardan completos.</li>
+      </ul></article>
     <article><header><span class="ver">1.5.0</span><time>31 de diciembre de 2026</time></header>
       <ul>
         <li><b>Recorrido guiado:</b> carteles con flechas que explican cada paso, con archivos inventados. Está en
@@ -974,7 +1058,7 @@ CUERPO = f"""
 
 INDICE = [
     ("que-es", "¿Qué es?"), ("abrir", "Antes de empezar"), ("paso1", "1 · Agregar archivos"),
-    ("conocer", "Conocer los datos"), ("parte", "Exportar una parte"), ("paso2", "2 · Limpiar textos"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
+    ("conocer", "Conocer los datos"), ("parte", "Exportar una parte"), ("paso2", "2 · Limpiar los datos"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
     ("paso5", "5 · Revisar resultados"), ("consultar", "Consultar"), ("calidad", "Calidad de datos"), ("recetas", "Recetas"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
     ("actualizar", "Actualizar"), ("atajos", "Atajos de teclado"), ("versiones", "Historial de versiones"),
 ]
@@ -1097,13 +1181,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet, CSV o DuckDB, paso a paso.</p>
-  <span class="version">Versión 1.5.0</span>
+  <span class="version">Versión 1.6.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.5.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.6.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

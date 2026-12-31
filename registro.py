@@ -51,16 +51,21 @@ _ERROR_LINE = re.compile(r"^\[ERROR|^Detalle técnico|(Error|Exception|ArrowInva
 _DATA_ERROR = re.compile(
     r"\b(?:QueryError|ArrowInvalid|UnicodeDecodeError|ValueError|OverflowError"
     r"|(?:Conversion|InvalidInput|OutOfRange|Binder|Parser|Syntax|Catalog|InvalidType|TypeMismatch|Constraint|Internal|Data)"
-    r"(?:Exception|Error))\b|DuckDB no pudo resolver|Could not convert|\bwith value\b|\b(?:Conversion|Binder|Parser|Catalog) Error:"
+    r"(?:Exception|Error))\b|DuckDB no pudo resolver|Could not convert|\bwith value\b"
+    r"|\b(?:Conversion|Invalid Input|Out of Range|Binder|Parser|Syntax|Catalog|Invalid Type|Type Mismatch|Mismatch Type|Constraint"
+    r"|Internal|Data) Error:"
 )
 _QUOTED = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"")
+# Lo que sigue a «value» en los mensajes de DuckDB, con o sin comillas, hasta que sigue la oración.
+_VALUE = re.compile(r"\bvalue\s+(?!(?:is|of|for|to|in|out|was|cannot|can't)\b).+?(?=\s+(?:can't|cannot|can not|could|is|to|because|for|in|as|with)\b|$)")
+_WHEN = re.compile(r"(?<![\w.-])(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})(?:[T ]\d{1,2}:\d{2}[\d:.]*Z?)?")
 _NUMBER = re.compile(r"(?<![\w.,-])-?\d[\d.,]*(?!\w)")
 _SQL_LINE = re.compile(r"^(\s*LINE \d+: ).+")
 
 
 def _hide_quoted(line: str) -> str:
     """Los mensajes citan entre «» el valor que no se pudo interpretar (un separador es un solo símbolo)."""
-    return re.sub(r"«(?:[^»]{2,}|\w)»", HIDDEN, line)
+    return re.sub(r"(?<=El texto )«[^»]*»|«(?:[^»]{2,}|\w)»", HIDDEN, line)
 
 
 def hide_values(text: str) -> str:
@@ -74,7 +79,10 @@ def hide_values(text: str) -> str:
             line = _hide_quoted(line)
         found = _DATA_ERROR.search(line)
         if found:  # lo que está antes dice de qué archivo es el error
-            line = line[: found.start()] + _NUMBER.sub(HIDDEN, _QUOTED.sub(HIDDEN, _hide_quoted(line[found.start() :])))
+            message = _hide_quoted(line[found.start() :])
+            for pattern, new in ((_VALUE, f"value {HIDDEN}"), (_QUOTED, HIDDEN), (_WHEN, HIDDEN), (_NUMBER, HIDDEN)):
+                message = pattern.sub(new, message)
+            line = line[: found.start()] + message
         line = _SQL_LINE.sub(rf"\1{HIDDEN}", line)
         out.append(line)
     return "\n".join(out)

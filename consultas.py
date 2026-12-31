@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import lru_cache
-from itertools import combinations
+from itertools import chain, combinations
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
 
@@ -430,7 +430,7 @@ def _matching_rows(table: Table, cancel: threading.Event, progress: Progress) ->
 class _Running:
     reader: Any
     schema: pa.Schema
-    bigints: list[int]  # posiciones de los totales de 128 bits, que se entregan como enteros de 64
+    bigints: list[int]  # posiciones de los totales de 128 bits que se entregan como enteros de 64
     notices: list[str]
     filtered: list[str]  # tablas usadas a las que se les aplicó un filtro
 
@@ -442,6 +442,15 @@ class _Running:
                     arrays[i] = pc.cast(arrays[i], pa.int64())
                 batch = pa.RecordBatch.from_arrays(arrays, schema=self.schema)
             yield batch
+
+
+def _fits(values: pa.Array) -> bool:
+    """Si todos los valores entran en un entero de 64 bits."""
+    try:
+        pc.cast(values, pa.int64())
+    except pa.ArrowInvalid:
+        return False
+    return True
 
 
 def _type_notices(sources: list[_Source]) -> list[str]:
@@ -484,7 +493,7 @@ def _running(
             raise cqvd.ConversionCancelledError("Consulta cancelada.")
 
     sources: list[_Source] = []
-    run, written = None, sql
+    run, written, rest, head = None, sql, None, None
     try:
         with _sandbox(temp_parent) as con:
             try:
@@ -500,7 +509,7 @@ def _running(
                             continue
                         # DuckDB supone que un origen de Python tiene una sola fila y, al cruzar, puede cargar en
                         # memoria el archivo más grande. Aparearlo con un rango del mismo largo le dice cuántas tiene.
-                        raw = f"__qvd_{len(sources)}"
+                        raw = _unique(f"__qvd_{len(sources)}", {t.name.casefold() for t in tables})
                         con.register(raw, sources[-1])
                         con.execute(
                             f"CREATE TEMP VIEW {ident(name)} AS SELECT s.* FROM {raw} s "
@@ -511,19 +520,22 @@ def _running(
                     kinds = [str(t).upper() for t in relation.types]
                     reader = (getattr(relation, "to_arrow_reader", None) or relation.fetch_record_batch)(100_000)
                     taken: set[str] = set()
-                    bigints = [i for i, k in enumerate(kinds) if k == "HUGEINT"]
+                    # Un total es de 128 bits: se entrega como entero común, salvo que no entre.
+                    head = next(iter(reader), None)
+                    bigints = [i for i, k in enumerate(kinds) if k == "HUGEINT" and (head is None or _fits(head.column(i)))]
                     fields = [
                         pa.field(_unique(f.name, taken), pa.int64() if i in bigints else f.type)
                         for i, f in enumerate(reader.schema)
                     ]
-                    run = _Running(reader, pa.schema(fields), bigints, _type_notices(sources),
+                    rest = reader if head is None else chain((head,), reader)
+                    run = _Running(rest, pa.schema(fields), bigints, _type_notices(sources),
                                    [s.table.name for s in sources if s.table.row_filter is not None])
                     yield run
             finally:
                 # El lector del resultado retiene los archivos: se suelta antes de cerrar la conexión y los QVD.
                 if run is not None:
                     run.reader = None
-                reader = relation = None
+                reader = relation = rest = head = None
     except cqvd.ConversionCancelledError:
         raise
     except (duckdb.Error, pa.ArrowException, MemoryError) as exc:
@@ -632,19 +644,21 @@ class _DuckWriter:
 
     def write(self, name: str, schema: pa.Schema, batches: Iterable[pa.RecordBatch]) -> int:
         target = ident(name)
-        self.con.register("lote_actual", pa.Table.from_batches([], schema=schema))
-        self.con.execute(f"CREATE TABLE {target} AS SELECT * FROM lote_actual")
+        if not len(schema):
+            raise QueryError(f"{name} no tiene ningún campo: no se puede guardar como tabla.")
+        self.con.register("__lote_actual", pa.Table.from_batches([], schema=schema))
+        self.con.execute(f"CREATE TABLE {target} AS SELECT * FROM __lote_actual")
         # La suma de las huellas de las filas, antes y después de guardar, detecta cualquier valor cambiado.
         names = [f"c{i}" for i in range(len(schema))]
         alias = f"t({', '.join(names)})"
         summary = f"SELECT count(*), coalesce(sum(hash({', '.join(names)})::HUGEINT), 0) FROM"
         rows = marks = 0
         for batch in batches:
-            self.con.register("lote_actual", pa.Table.from_batches([batch]))
-            self.con.execute(f"INSERT INTO {target} SELECT * FROM lote_actual")
-            marks += int(self.con.execute(f"{summary} lote_actual AS {alias}").fetchall()[0][1])
+            self.con.register("__lote_actual", pa.Table.from_batches([batch]))
+            self.con.execute(f"INSERT INTO {target} SELECT * FROM __lote_actual")
+            marks += int(self.con.execute(f"{summary} __lote_actual AS {alias}").fetchall()[0][1])
             rows += batch.num_rows
-        self.con.unregister("lote_actual")
+        self.con.unregister("__lote_actual")
         stored, stored_marks = self.con.execute(f"{summary} {target} AS {alias}").fetchall()[0]
         if stored != rows:
             raise QueryError(f"{name}: se guardaron {stored} filas de {rows}.")
@@ -960,7 +974,8 @@ def sql_join(join: Join) -> str:
 def sql_union(tables: list[Table]) -> str:
     """Une por nombre de campo, no por posición. ORIGEN dice de qué archivo salió cada fila."""
     names = {c.name.casefold() for t in tables for c in t.columns}
-    origin = next(n for n in ("ORIGEN", "ARCHIVO_ORIGEN", "TABLA_ORIGEN_QVD") if n.casefold() not in names)
+    options = ("ORIGEN", "ARCHIVO_ORIGEN", "TABLA_ORIGEN_QVD")
+    origin = next((n for n in options if n.casefold() not in names), "") or _unique("ORIGEN", set(names))
     parts = [f"SELECT '{t.name}' AS {origin}, *\nFROM {ident(t.name)}" for t in tables]
     return "\nUNION ALL BY NAME\n".join(parts)
 
@@ -973,24 +988,52 @@ def sql_union(tables: list[Table]) -> str:
 def run_cli(args: Any) -> int:
     """`--query`: 0 si salió bien, 1 si la consulta falló y 2 si no pudo empezar."""
     import analisis
+    import recetas
 
-    sql = args.query
+    sql, compression, raw_sep, quoting = args.query, args.compression, args.csv_sep, args.csv_quoting
+    rules: dict[Path, filtros.RowFilter] = {}
     try:
         if sql.strip().lower().endswith(".sql"):
             sql = Path(sql.strip()).read_text(encoding="utf-8-sig")
-        csv_sep = escritores.normalize_csv_delimiter(args.csv_sep)
-        files = cqvd.resolve_inputs([str(p) for p in args.inputs], recursive=args.recursive)
+        recipe = recetas.load(args.recipe) if args.recipe is not None else None
+        if recipe is not None:
+            compression, raw_sep, quoting = recipe.compression, recipe.csv_sep, recipe.csv_quoting
+        if recipe is not None and not args.inputs:
+            files, missing = recipe.sources()
+            if missing:
+                raise recetas.RecipeError(f"No se encontró {', '.join(missing)}, que está en la receta.")
+        else:
+            files = cqvd.resolve_inputs([str(p) for p in args.inputs], recursive=args.recursive)
+        if recipe is not None:
+            ignored = [p.name for p in files if recipe.match(p) is None]
+            files = [p for p in files if recipe.match(p) is not None]
+            if ignored:
+                print(f"[AVISO] No están en la receta y no se pueden consultar: {', '.join(ignored)}.")
+            rules = {p: part.row_filter for p in files if (part := recipe.match(p)).row_filter is not None}
+        elif args.filter:
+            for p in files:
+                try:
+                    rules[p] = cqvd._selection_from_args(args, p)[1]
+                except cqvd.SelectionError as exc:
+                    raise QueryError(f"{p.name}: {exc} El filtro se aplica a todos los archivos; para uno distinto en cada "
+                                     "archivo, usá una receta.") from None
+        if not files:
+            raise QueryError("No hay ningún archivo .qvd para consultar.")
+        csv_sep = escritores.normalize_csv_delimiter(raw_sep)
         if args.output_dir is not None:
             output_kind(args.output_dir)
-        tables = make_tables(files)
+        tables = make_tables(files, rules)
     except (OSError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
     print("Tablas: " + ", ".join(f"{t.name} ({cqvd.format_number(t.rows)} filas)" for t in tables))
+    for t in tables:
+        if t.row_filter is not None:
+            print(f"Filtro de {t.name}: {'; '.join(filtros.describe(t.row_filter, filtros.field_kinds(t.header)))}")
     try:
         if args.output_dir is not None:
-            res = export(tables, sql, args.output_dir, compression=args.compression, csv_sep=csv_sep,
-                         csv_quoting=args.csv_quoting)
+            res = export(tables, sql, args.output_dir, compression=compression, csv_sep=csv_sep,
+                         csv_quoting=quoting)
             print(f"{res.path}: {cqvd.format_number(res.rows)} filas, {cqvd._format_size(res.size)}, en {res.seconds:.1f} s.")
         else:
             res = preview(tables, sql, limit=100)

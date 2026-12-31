@@ -6,7 +6,7 @@ import re
 from typing import Callable, Optional
 
 from PyQt5.QtCore import QDate, QEvent, QLocale, QObject, QPoint, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QPalette, QTextCharFormat
+from PyQt5.QtGui import QColor, QKeySequence, QPalette, QTextCharFormat
 from PyQt5.QtWidgets import (
     QApplication, QCalendarWidget, QComboBox, QFrame, QHBoxLayout, QLineEdit, QPushButton, QSizePolicy, QStyle,
     QStyleOptionComboBox, QStylePainter, QTableView, QVBoxLayout, QWidget,
@@ -35,12 +35,23 @@ def read_date(text: str) -> Optional[QDate]:
     return QDate(found.year, found.month, found.day)
 
 
+_PARTIAL = re.compile(r"\d{0,2}|\d{2}/\d{0,2}|\d{2}/\d{2}/\d{0,4}")  # lo que deja `with_slashes`
+
+
+def pasted_date(text: str) -> Optional[QDate]:
+    """La fecha de un texto pegado entero, o None. Nunca se arma con una parte: sería otra fecha."""
+    clean = re.sub(r"[ T]00:00(:00(\.0+)?)?$", "", text.strip())  # Excel y QlikView agregan la medianoche
+    if re.fullmatch(r"\d{8}", clean):
+        clean = f"{clean[:2]}/{clean[2:4]}/{clean[4:]}"
+    return read_date(clean)
+
+
 def with_slashes(text: str, deleting: bool = False) -> str:
     """Lo escrito, como dd/mm/aaaa: las barras se agregan solas. Al borrar no se vuelve a poner la que se acaba de quitar."""
-    if re.fullmatch(r"\s*\d{4}-\d{1,2}-\d{1,2}.*", text):  # pegada de otro programa, con el año adelante
-        found = read_date(text.split()[0])
-        if found is not None:
-            return date_text(found)
+    year_first = re.match(r"\s*(\d{4}-\d{1,2}-\d{1,2})(?=$|[\sT])", text)
+    if year_first:  # de otro programa, con el año adelante; si no existe ese día, queda como está
+        found = read_date(year_first[1])
+        return text if found is None else date_text(found)
     parts = [""]
     for ch in text:
         if ch in "0123456789":
@@ -64,7 +75,8 @@ class CenteredCombo(QComboBox):
         self.initStyleOption(option)
         painter.drawComplexControl(QStyle.CC_ComboBox, option)
         painter.setPen(self.palette().color(QPalette.Text))
-        painter.drawText(self.rect(), Qt.AlignCenter, self.currentText())
+        area = self.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxEditField, self)
+        painter.drawText(area, Qt.AlignCenter, self.currentText())
 
     def add(self, text: str, data: object = None) -> None:
         self.addItem(text, data)
@@ -187,7 +199,7 @@ class CalendarPopup(QFrame):
 
     def place(self, edit: QWidget) -> None:
         """Debajo del campo o, si no entra, arriba."""
-        self.setFixedWidth(edit.width())
+        self.setFixedWidth(max(edit.width(), self.layout().minimumSize().width()))  # en una tarjeta angosta, que entren los botones
         self.adjustSize()
         top = edit.mapToGlobal(QPoint(0, 0))
         screen = QApplication.screenAt(top) or QApplication.primaryScreen()
@@ -215,7 +227,7 @@ class DateLineEdit(QLineEdit):
         self._moving_today, self._start = moving_today, start
         self._popup: Optional[CalendarPopup] = None
         self._before = ""
-        self._dates = self._dismissed = self._select = False
+        self._dates = self._dismissed = self._select = self._typing = False
         self.act_calendar = self.addAction(iconos.icon("calendario", tema.ACTION), QLineEdit.TrailingPosition)
         self.act_calendar.setToolTip("Mostrar u ocultar el calendario (Alt + flecha abajo)")
         self.act_calendar.triggered.connect(self.toggle_calendar)
@@ -269,8 +281,12 @@ class DateLineEdit(QLineEdit):
             return
         if self._moving_today and re.search(r"[^\W\d_]", text):  # «hoy»
             return
-        # En el medio no se reacomoda: se está corrigiendo una parte.
-        if self.cursorPosition() == len(text):
+        if not self._typing:  # pegado o arrastrado: es una fecha entera o queda como vino, marcada como inválida
+            day = pasted_date(text)
+            if day is not None:
+                self.setText(date_text(day))
+        # En el medio no se reacomoda: se está corrigiendo una parte. Tampoco un texto pegado que no era una fecha.
+        elif self.cursorPosition() == len(text) and _PARTIAL.fullmatch(self._before):
             shaped = with_slashes(text, deleting=len(text) < len(self._before))
             if shaped != text:
                 self.setText(shaped)
@@ -305,11 +321,12 @@ class DateLineEdit(QLineEdit):
         # Antes que los atajos de la ventana, y que el cierre de un cuadro con Escape o Enter.
         if self._dates and event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
             key, run = event.key(), None
+            plain = not event.modifiers() & ~Qt.KeypadModifier  # Ctrl+Enter y otras combinaciones son de la ventana
             if key == Qt.Key_Down and event.modifiers() & Qt.AltModifier:
                 run = self.toggle_calendar
-            elif self.calendar_open() and key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown):
+            elif plain and self.calendar_open() and key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown):
                 run = lambda: self._step(key)  # noqa: E731
-            elif self.calendar_open() and key in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):
+            elif plain and self.calendar_open() and key in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):
                 run = self._dismiss
             if run is not None:
                 event.accept()
@@ -317,6 +334,11 @@ class DateLineEdit(QLineEdit):
                     run()
                 return True
         return super().event(event)
+
+    def keyPressEvent(self, event) -> None:
+        self._typing = not event.matches(QKeySequence.Paste)
+        super().keyPressEvent(event)
+        self._typing = False
 
     def _dismiss(self) -> None:
         self.close_calendar()

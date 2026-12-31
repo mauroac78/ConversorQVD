@@ -73,6 +73,8 @@ def facturas(dst: Path) -> None:
         "CLIENTE": [clientes[i % 5] for i in range(200)],
         "IMPORTE": ["a convenir" if i == 57 else f"$ {i + 1}.{(i * 37) % 1000:03d},{(i * 13) % 100:02d}" for i in range(200)],
         "ALTA": [f"{i % 28 + 1}/{i % 12 + 1}/{2022 + i % 3}" for i in range(200)],
+        "TASA": [("0.125", "0.250", "0.500")[i % 3] for i in range(200)],
+        "PAIS": ["AR"] * 200,
         "DETALLE": [f"<p>Entrega {i + 1}</p><b>Pagada</b>" for i in range(200)],
     }
     xml, tablas, filas = "", b"", [b""] * 200

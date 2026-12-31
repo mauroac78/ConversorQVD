@@ -9,6 +9,7 @@ R, ORIGEN, W = (Path(a) for a in sys.argv[1:4])
 sys.argv = ["x"]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ayudantes as t  # noqa: E402  (crea la QApplication)
+import ejemplo  # noqa: E402
 from PyQt5.QtCore import QPoint, QRect, Qt, QTimer  # noqa: E402
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen  # noqa: E402
 
@@ -165,7 +166,7 @@ w.tbl_stats.selectRow(next(i for i, s in enumerate(w._stats_for(w._current_item(
 w.resize(1260, 640)
 guardar(w, "13_estadisticas", [
     w.view_buttons[gui.STATS_VIEW], w.btn_calc_stats, encabezado(w.tbl_stats, 1), encabezado(w.tbl_stats, 3), w.chart_panel.btn_enlarge,
-    w.btn_compare, w.btn_export_stats,
+    w.btn_compare, w.btn_export_stats, w.stats_pane.button,
 ])
 w.resize(1260, 840)
 
@@ -274,14 +275,45 @@ w.resize(1260, 840)
 w.tbl_files.selectRow(1)
 ver(w, gui.CLEAN_VIEW)
 limpieza = w.clean_panel
-t.esperar(lambda: limpieza.table.rowCount() == 5)
-limpieza.table.selectRow(2)
-combo = limpieza.combos["tipo"]
-combo.setCurrentIndex(combo.findData("numero_coma"))
-combo.activated.emit(combo.currentIndex())
+t.esperar(lambda: limpieza.table.rowCount())
+limpieza.select(limpieza.row_of("IMPORTE"))
+limpieza.add_action("extremos")
+limpieza.add_action("numero_coma")
+pausa()
 guardar(w, "03_limpieza", [
-    w.view_buttons[gui.CLEAN_VIEW], encabezado(limpieza.table, 2), w.btn_apply_clean, limpieza.combos["tipo"],
-    limpieza.checks["extremos"], limpieza.chk_original, limpieza.lbl_effect, w.btn_autodetect, celda(w.tbl_files, 1, 1),
+    w.view_buttons[gui.CLEAN_VIEW], limpieza.scope, w.btn_clean_more, w.btn_review_clean, encabezado(limpieza.table, 4),
+    limpieza.rows_view.lbl_title, union(w, *limpieza.step_cards.values()), limpieza.btn_add, limpieza.original, limpieza.btn_output,
+])
+limpieza.select(limpieza.row_of("CLIENTE"))
+limpieza._open_picker()
+pausa()
+limpieza.picker.grab().save(str(OUT / "03d_acciones.png"))
+limpieza.picker.hide()
+revision = gui.ReviewDialog(limpieza, "FACTURAS.qvd", "TASA")
+revision.show()
+revision.resize(1080, 640)
+pausa()
+revision.cards[1].click()
+pausa()
+guardar_ventana(revision, "03b_revision", [
+    revision.list, union(revision, *revision.cards), revision.table, revision.btn_add, revision.btn_later, revision.btn_accept,
+    revision.btn_rest,
+])
+revision.close()
+w.close()
+w = t.ventana(W / "out3c", ejemplo.create(DATOS)[0])
+w.resize(1260, 840)
+w.tbl_files.selectRow(0)
+ver(w, gui.CLEAN_VIEW)
+limpieza = w.clean_panel
+t.esperar(lambda: limpieza.table.rowCount())
+limpieza.select(limpieza.row_of("DESCUENTO"))
+limpieza.add_action("completar_mediana")
+t.esperar(lambda: w._values_worker is None and not w._values_wanted)
+pausa()
+guardar(w, "03c_completar", [
+    celda(limpieza.table, limpieza.row_of("DESCUENTO"), 0), union(w, *limpieza.step_cards.values(), limpieza.btn_add),
+    encabezado(limpieza.examples, 2), limpieza.original,
 ])
 w.close()
 w = principal
@@ -394,13 +426,13 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="1.6.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="1.7.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 
 
 w.resize(1260, 840)
-w.update_notice.show_version("1.6.0")
+w.update_notice.show_version("1.7.0")
 guardar(w, "21_aviso", [w.update_notice], recorte=QRect(0, 0, 1260, 100))
 
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import difflib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterator, Optional
 
 import duckdb
@@ -34,7 +34,7 @@ OTHER_TYPES = {
     "varchar2": "VARCHAR", "nvarchar": "VARCHAR", "money": "DOUBLE", "datetime2": "TIMESTAMP",
 }
 _TOKEN = re.compile(
-    r"--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:[^']|'')*(?:'|\Z)|\"(?:[^\"]|\"\")*(?:\"|\Z)|[^\W\d]\w*|\d+(?:\.\d+)?|\S", re.S
+    r"--[^\n]*|/\*.*?(?:\*/|\Z)|\$(\w*)\$.*?\$\1\$|[eE]'(?:[^'\\]|\\.|'')*(?:'|\Z)|'(?:[^']|'')*(?:'|\Z)|\"(?:[^\"]|\"\")*(?:\"|\Z)|[^\W\d]\w*|\d+(?:\.\d+)?|\S", re.S
 )
 _CLAUSES = {"from", "where", "group", "order", "having", "limit", "union", "qualify", "join", "on"}
 
@@ -59,7 +59,7 @@ class Token:
 
     @property
     def word(self) -> bool:
-        return self.text[0].isalpha() or self.text[0] == "_"
+        return (self.text[0].isalpha() or self.text[0] == "_") and "'" not in self.text
 
 
 def tokens(sql: str) -> list[Token]:
@@ -156,10 +156,22 @@ def _candidates(sql: str, toks: list[Token], at: int, names: set[str]) -> Iterat
         word = before.text.upper()
         yield f"Falta BY después de {word}.", before.start, before.end, _replace(sql, before.end, before.end, " BY")
     if here and before and before.low == "top" and here.text.isdigit():
-        clean = sql.rstrip().rstrip(";")
         after = toks[at + 1].start if at + 1 < len(toks) else here.end
-        yield (f"DuckDB no usa TOP: la cantidad de filas va al final, con LIMIT {here.text}.", before.start, here.end,
-               _replace(clean, before.start, after, "") + f"\nLIMIT {here.text}")
+        # El LIMIT va al final de ese mismo SELECT: antes del paréntesis, si es una subconsulta.
+        depth, stop = 0, len(toks)
+        for k in range(at, len(toks)):
+            depth += {"(": 1, ")": -1}.get(toks[k].text, 0)
+            if depth < 0 or depth == 0 and toks[k].text == ";":
+                stop = k
+                break
+        level, own = 0, []
+        for t in toks[at:stop]:
+            level += {"(": 1, ")": -1}.get(t.text, 0)
+            own += [t.low] if level == 0 else []
+        if not {"union", "intersect", "except", "limit"} & set(own):
+            end = toks[stop - 1].end
+            yield (f"DuckDB no usa TOP: la cantidad de filas va al final, con LIMIT {here.text}.", before.start, here.end,
+                   _replace(_replace(sql, end, end, f"\nLIMIT {here.text}"), before.start, after, ""))
     # «CAST(campo, tipo)» y «OVER PARTITION BY campo» sin paréntesis.
     if here and here.text == ",":
         opened = max((k for k in range(at) if toks[k].text == "(" and _close_paren(toks, k) > at), default=-1)
@@ -272,18 +284,20 @@ def _fails_at(con: duckdb.DuckDBPyConnection, sql: str, toks: list[Token], i: in
     return rest is None or _incomplete(con, before, rest)
 
 
-def _find(sql: str, name: str, call: bool = False) -> tuple[int, int]:
-    """Primer lugar donde está `name`, con o sin comillas dobles; `call`: seguido de paréntesis."""
+def _find(sql: str, name: str, call: bool = False, table: bool = False) -> tuple[int, int]:
+    """Primer lugar donde está `name`, con o sin comillas dobles; `call`: seguido de paréntesis; `table`: en FROM o JOIN."""
     toks = tokens(sql)
     for i, t in enumerate(toks):
+        if table and (i == 0 or toks[i - 1].low not in ("from", "join")):
+            continue
         text = t.text[1:-1].replace('""', '"') if t.text[0] == '"' and len(t.text) > 1 else t.text
         if text.casefold() == name.casefold() and (not call or (i + 1 < len(toks) and toks[i + 1].text == "(")):
             return t.start, t.end
-    return -1, -1
+    return _find(sql, name, call) if table else (-1, -1)
 
 
-def _swap(sql: str, name: str, new: str, call: bool = False) -> str:
-    start, end = _find(sql, name, call)
+def _swap(sql: str, name: str, new: str, call: bool = False, table: bool = False) -> str:
+    start, end = _find(sql, name, call, table)
     return _replace(sql, start, end, new) if start >= 0 else ""
 
 
@@ -316,8 +330,8 @@ def explain_binding(
     """
     first = re.sub(r"^[\w ]*Error: ", "", error).strip()
 
-    def build(message: str, name: str, new: str = "", call: bool = False) -> Problem:
-        return Problem(message, *_find(sql, name, call), _swap(sql, name, new, call) if new else "")
+    def build(message: str, name: str, new: str = "", call: bool = False, table: bool = False) -> Problem:
+        return Problem(message, *_find(sql, name, call, table), _swap(sql, name, new, call, table) if new else "")
 
     def options(near: list[str]) -> str:
         return f" ¿Quisiste escribir {' o '.join(near)}?" if near else ""
@@ -332,7 +346,7 @@ def explain_binding(
     if m:
         near = _near(m[1], tables, 0.6)
         return build(f"No hay ninguna tabla «{m[1]}». Las tablas son: {', '.join(tables)}.{options(near)}", m[1],
-                     ident(near[0]) if near else "")
+                     ident(near[0]) if near else "", table=True)
     m = re.search(r"Function with name \"?([^\s\"]+)\"? does not exist", first)
     if m:
         name = m[1]
@@ -384,7 +398,8 @@ def explain_binding(
         fixed = ""
         toks = tokens(sql)
         if not {"group", "union", "with", "(select"} & {t.low for t in toks} and sum(t.low == "select" for t in toks) == 1:
-            stop = next((t for t in toks if t.low in ("having", "qualify", "order", "limit", ";")
+            stop = next((t for i, t in enumerate(toks) if (t.low in ("having", "window", "qualify", "order", "limit", "offset", ";")
+                         or t.low == "using" and toks[i + 1 : i + 2] and toks[i + 1].low == "sample")
                          and not _inside(toks, t)), None)
             place = stop.start if stop else len(sql.rstrip())
             fixed = sql[:place].rstrip() + "\nGROUP BY ALL" + ("\n" + sql[place:] if stop else "")
@@ -428,6 +443,11 @@ def _equals_null(sql: str) -> Optional[Problem]:
         operator = sql[toks[first].start : toks[i - 1].end]
         good = {"=": "IS NULL", "==": "IS NULL", "<>": "IS NOT NULL", "!=": "IS NOT NULL"}.get(operator)
         if good:
+            # Dentro de un NOT, o seguido de IS, el cambio daría otras filas: se avisa, sin proponerlo.
+            risky = any(t.low == "not" for t in toks[where:first]) or i + 1 < len(toks) and toks[i + 1].low == "is"
+            if risky:
+                return Problem(f"Comparar con «{operator} NULL» nunca se cumple: revisá si querés usar {good}.",
+                               toks[first].start, toks[i].end)
             return Problem(f"Comparar con «{operator} NULL» nunca se cumple: usá {good}.", toks[first].start, toks[i].end,
                            _replace(sql, toks[first].start, toks[i].end, (" " if sql[toks[first].start - 1] != " " else "") + good))
     return None
@@ -453,7 +473,8 @@ class Checker:
     """Revisa consultas sobre tablas vacías con los mismos campos: no abre los QVD ni lee sus datos."""
 
     def __init__(self, tables: list[Any], ident: Callable[[str], str]) -> None:
-        self.columns = {t.name: [c.name for c in t.columns] for t in tables}
+        self.columns = {t.name: [c.name for c in t.columns] for t in tables if t.columns}
+        self._empty = {t.name.casefold(): t.name for t in tables if not t.columns}
         self._ident = ident
         self._con = duckdb.connect(config={"threads": 1, "memory_limit": "256MB"})
         for t in tables:
@@ -482,7 +503,16 @@ class Checker:
         """El problema que corresponde a un error de DuckDB, o None si no es uno de los conocidos."""
         if parse_error(self._con, sql) is not None:
             return self.syntax(sql, parse_error(self._con, sql) or error)
-        return explain_binding(sql, error, self.columns, self.functions, self._ident)
+        return self._binding(sql, error)
+
+    def _binding(self, sql: str, error: str) -> Optional[Problem]:
+        m = re.search(r"Table with name (.+?) does not exist", error)
+        if m and m[1].casefold() in self._empty:
+            return Problem(f"La tabla «{self._empty[m[1].casefold()]}» no tiene campos.", *_find(sql, m[1], table=True))
+        problem = explain_binding(sql, error, self.columns, self.functions, self._ident)
+        if problem and problem.fixed and parse_error(self._con, problem.fixed) is not None:
+            return replace(problem, fixed="")
+        return problem
 
     def check(self, sql: str) -> Optional[Problem]:
         """Problema que se ve sin leer los datos, o None. Los tipos son probables: sus errores no se adelantan."""
@@ -500,5 +530,5 @@ class Checker:
             text = str(exc)
             if "argument types" in text or "Cannot compare" in text:
                 return None
-            return explain_binding(sql, text, self.columns, self.functions, self._ident)
+            return self._binding(sql, text)
         return _equals_null(sql)

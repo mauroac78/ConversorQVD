@@ -20,7 +20,7 @@ DISABLED, DISABLED_TEXT = "#F2F4F3", "#697873"
 
 # Acciones, selección y foco
 ACTION, ACTION_DARK, ACTION_TEXT = "#087653", "#086436", "#FFFFFF"
-SELECTED, SELECTED_TEXT, SELECTED_EDGE = "#EAF8F1", "#08583C", "#89CBB0"
+SELECTED, SELECTED_TEXT, SELECTED_EDGE = "#EAF8F1", "#08583C", "#4C9F7C"
 FOCUS, FOCUS_DARK = ACTION, "#92FFD2"
 FOCUS_ACTION = "#04160F"  # borde de un botón verde: se tiene que ver contra el botón y contra el fondo blanco
 
@@ -53,6 +53,8 @@ RADIUS, RADIUS_PANEL = "6px", "10px"
 def stylesheet(arrow: str, check: str) -> str:
     """Hoja de estilos de la aplicación. `arrow` y `check` son las rutas de la flecha y la tilde."""
     values = {**globals(), "FLECHA": arrow, "TILDE": check}
+    for kind in ("texto", "numero", "fecha"):
+        values[f"TYPE_{kind.upper()}_SOFT"], values[f"TYPE_{kind.upper()}"] = TYPE_COLORS[kind]
     return re.sub(r"@([A-Z_]+)@", lambda m: str(values[m[1]]), _QSS)
 
 
@@ -281,8 +283,8 @@ QLabel#OriginBadge {
     font-weight: 600;
 }
 QToolButton#SideToggle {
-    background-color: @PANEL@;
-    border: 1px solid @BORDER@;
+    background-color: transparent;
+    border: 1px solid transparent;
     border-radius: 4px;
     padding: 0;
 }
@@ -320,6 +322,9 @@ QPushButton#PrimaryBtn:hover {
 }
 QPushButton#PrimaryBtn:focus {
     border: 2px solid @FOCUS_ACTION@;
+}
+QPushButton#PrimaryBtn:hover:focus {
+    background-color: @ACTION@;
 }
 QPushButton:checked {
     background-color: @SELECTED@;
@@ -413,7 +418,7 @@ QPushButton::menu-indicator {
     right: 6px;
 }
 QPushButton#MenuBtn {
-    padding-right: 22px;
+    padding-right: 26px;
 }
 QMenu {
     background: @PANEL@;
@@ -610,6 +615,125 @@ QLabel#lbl_filter_status[estado="ok"] {
 QLabel#lbl_filter_status[estado="aviso"] {
     color: @CAUTION@;
 }
+QPushButton#SegmentBtn {
+    background-color: @PANEL@;
+    color: @TEXT@;
+    border: 1px solid @CONTROL_EDGE@;
+    border-radius: 0;
+    padding: 4px 8px;
+    font-weight: 400;
+}
+QPushButton#SegmentBtn[lugar="primero"] {
+    border-top-left-radius: @RADIUS@;
+    border-bottom-left-radius: @RADIUS@;
+}
+QPushButton#SegmentBtn[lugar="medio"] {
+    border-left: none;
+}
+QPushButton#SegmentBtn[lugar="ultimo"] {
+    border-left: none;
+    border-top-right-radius: @RADIUS@;
+    border-bottom-right-radius: @RADIUS@;
+}
+QPushButton#SegmentBtn:hover {
+    background-color: @HOVER@;
+}
+QPushButton#SegmentBtn:checked {
+    background-color: @SELECTED@;
+    color: @SELECTED_TEXT@;
+    font-weight: 600;
+}
+QPushButton#SegmentBtn:focus {
+    border: 2px solid @FOCUS@;
+    padding: 3px 7px;
+}
+QPushButton#SegmentBtn:disabled {
+    color: @DISABLED_TEXT@;
+}
+QFrame#StepCard {
+    background-color: @PANEL@;
+    border: 1px solid @BORDER@;
+    border-radius: @RADIUS@;
+}
+QFrame#StepCard QLabel, QPushButton#OptionCard QLabel {
+    background-color: transparent;
+}
+QLabel#StepTitle {
+    font-weight: 600;
+}
+QFrame#StepCard QLabel#StepNumber {
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+    background-color: @POSITIVE@;
+    color: @POSITIVE_TEXT@;
+    border-radius: 5px;
+    font-size: @PT_SMALL@pt;
+    font-weight: 600;
+}
+QToolButton#StepRemove {
+    background-color: transparent;
+    color: @MUTED@;
+    border: 1px solid transparent;
+    border-radius: @RADIUS@;
+    padding: 1px 5px;
+}
+QToolButton#StepRemove:hover {
+    background-color: @CRITICAL_SOFT@;
+    color: @CRITICAL@;
+}
+QToolButton#StepRemove:focus {
+    border-color: @FOCUS@;
+}
+QPushButton#OptionCard {
+    background-color: @PANEL@;
+    border: 1px solid @CONTROL_EDGE@;
+    border-radius: @RADIUS@;
+    padding: 0;
+    text-align: left;
+}
+QPushButton#OptionCard:hover {
+    background-color: @HOVER@;
+}
+QPushButton#OptionCard:checked {
+    background-color: @SELECTED@;
+    border: 2px solid @ACTION@;
+}
+QPushButton#OptionCard:focus {
+    border: 2px solid @FOCUS@;
+}
+QLabel#WarnBox {
+    background-color: @CAUTION_SOFT@;
+    color: @CAUTION@;
+    border-radius: @RADIUS@;
+    padding: 6px 10px;
+}
+QLabel#TypePill {
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: @PT_SMALL@pt;
+    font-weight: 600;
+}
+QLabel#TypePill[clase="texto"] {
+    background-color: @TYPE_TEXTO_SOFT@;
+    color: @TYPE_TEXTO@;
+}
+QLabel#TypePill[clase="numero"] {
+    background-color: @TYPE_NUMERO_SOFT@;
+    color: @TYPE_NUMERO@;
+}
+QLabel#TypePill[clase="fecha"] {
+    background-color: @TYPE_FECHA_SOFT@;
+    color: @TYPE_FECHA@;
+}
+QListWidget#ReviewList {
+    background-color: @PANEL@;
+    border: 1px solid @BORDER@;
+}
+QListWidget#ReviewList::item:selected {
+    background-color: transparent;
+}
 QFrame#CalendarPopup {
     background-color: @PANEL@;
     border: 1px solid @CONTROL_EDGE@;
@@ -636,6 +760,10 @@ QPushButton#IndicatorCard {
     border: 1px solid @BORDER@;
     border-radius: @RADIUS_PANEL@;
     padding: 0;
+}
+QPushButton#IndicatorCard[fija="true"]:hover, QPushButton#IndicatorCard[fija="true"]:pressed {
+    background-color: @PANEL@;
+    border-color: @BORDER@;
 }
 QPushButton#IndicatorCard:hover:checked, QPushButton#IndicatorCard:checked {
     background-color: @SELECTED@;
@@ -682,6 +810,10 @@ QWidget#ChartPage QLabel#EffectBox {
     background-color: @HEADING@;
     border-radius: @RADIUS@;
     padding: 6px 8px;
+}
+QWidget#ChartPage QLabel#EffectBox[estado="aviso"] {
+    background-color: @CAUTION_SOFT@;
+    color: @CAUTION@;
 }
 QFrame#TourBubble {
     background-color: @SELECTED@;

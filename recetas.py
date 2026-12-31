@@ -9,12 +9,14 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 import calidad
 import conversor_qvd as cqvd
+import escritores
 import filtros
 import limpieza
 
@@ -91,6 +93,7 @@ class Recipe:
     profile: bool = True
     only_changed: bool = False
     receipt: bool = False
+    database: str = ""  # nombre de la base, si el formato es DuckDB
 
     def match(self, qvd: Path) -> Optional[FileRecipe]:
         """Parte de la receta para un QVD: primero por su ruta, después por nombre y al final por comodín."""
@@ -129,6 +132,7 @@ class Recipe:
 
 def to_dict(recipe: Recipe) -> dict[str, Any]:
     files = []
+    keys = {es: en for es, en in _OUTPUT_KEYS.items() if en != "database" or recipe.database}
     for f in recipe.files:
         item: dict[str, Any] = {"archivo": f.name, "ruta": f.path, "campos": f.fields}
         item["exportar"] = "todos" if f.export is None else f.export
@@ -155,7 +159,7 @@ def to_dict(recipe: Recipe) -> dict[str, Any]:
         files.append(item)
     out = {k: v for k, v in asdict(recipe).items() if k not in ("name", "files")}
     return {
-        "receta": recipe.name, "version": VERSION, "salida": {es: out[en] for es, en in _OUTPUT_KEYS.items()},
+        "receta": recipe.name, "version": VERSION, "salida": {es: out[en] for es, en in keys.items()},
         "archivos": files,
     }
 
@@ -164,10 +168,10 @@ _OUTPUT_KEYS = {
     "carpeta": "output_dir", "formato": "output_format", "compresion_parquet": "compression", "separador": "csv_sep",
     "compresion_csv": "csv_compression", "comillas": "csv_quoting", "verificar": "verify",
     "verificar_todas_las_filas": "verify_full", "perfilar": "profile", "solo_si_cambio": "only_changed",
-    "constancia": "receipt",
+    "constancia": "receipt", "base": "database",
 }
 _CHOICES = {
-    "formato": cqvd.VALID_FORMATS, "compresion_parquet": cqvd.VALID_COMPRESSIONS,
+    "formato": (*cqvd.VALID_FORMATS, cqvd.DATABASE), "compresion_parquet": cqvd.VALID_COMPRESSIONS,
     "compresion_csv": cqvd.VALID_CSV_COMPRESSIONS, "comillas": cqvd.VALID_CSV_QUOTING,
 }
 
@@ -272,6 +276,12 @@ def from_dict(data: Any) -> Recipe:
         options[en] = _typed(out, es, type(base), base)
         if es in _CHOICES and options[en] not in _CHOICES[es]:
             raise RecipeError(f"«{es}» admite {', '.join(_CHOICES[es])}.")
+    if options["output_format"] == cqvd.DATABASE:
+        name = options["database"]
+        if not name.lower().endswith(".duckdb") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+            raise RecipeError("«base» tiene que ser el nombre de un archivo terminado en .duckdb, sin carpeta.")
+    elif options["database"]:
+        raise RecipeError("«base» se usa solo con el formato duckdb.")
     try:
         cqvd.normalize_csv_delimiter(options["csv_sep"])
     except ValueError as exc:
@@ -298,9 +308,5 @@ def load(path: Path) -> Recipe:
 
 
 def save(recipe: Recipe, path: Path) -> None:
-    tmp = Path(path).with_name(Path(path).name + ".tmp")
-    try:
-        tmp.write_text(json.dumps(to_dict(recipe), indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    with escritores.saving(path) as fp:
+        fp.write(json.dumps(to_dict(recipe), indent=2, ensure_ascii=False))

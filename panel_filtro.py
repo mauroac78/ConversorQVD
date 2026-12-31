@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
@@ -236,7 +237,7 @@ class FilterPanel(piezas.DetailPanel):
         rows.lbl_title.setText("Filas incluidas")
         rows.button.setToolTip("Muestra estas filas con los campos y las limpiezas elegidos.")
         table = piezas.list_table("Condiciones del filtro", self.COLUMNS, stretch=3, pill=5, optional=4)
-        super().__init__([self.card_total, self.card_in, self.card_out, self.card_share], table, side, rows)
+        super().__init__([self.card_total, self.card_in, self.card_out, self.card_share], table, side, rows, "el editor de condiciones")
         self.lbl_empty.setText("Sin filtro: se exportan todas las filas.\nAgregá una condición para elegir cuáles.")
 
         self.w_combine = QWidget()
@@ -368,6 +369,15 @@ class FilterPanel(piezas.DetailPanel):
         if row < 0:
             return
         del self._conditions[row]
+        if self.txt_formula.text().strip():
+            # Las que siguen cambian de número. La que se quitó queda como «?»: hay que decidir qué va en su lugar.
+            def renumber(m: "re.Match[str]") -> str:
+                n = int(m[0]) if len(m[0]) < 7 else 0
+                return "?" if n == row + 1 else str(n - 1) if n > row + 1 else m[0]
+
+            self.txt_formula.blockSignals(True)
+            self.txt_formula.setText(re.sub(r"\d+", renumber, self.txt_formula.text()) if self._conditions else "")
+            self.txt_formula.blockSignals(False)
         self._each, self._matched = [], None
         self._rebuild(min(row, len(self._conditions) - 1))
         self.changed.emit()
