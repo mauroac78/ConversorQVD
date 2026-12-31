@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import (
 )
 
 import conversor_qvd as cqvd
+import filtros
 import iconos
 import tema
 from ayudas_qt import font
@@ -21,11 +22,16 @@ FILE_ROLE = Qt.UserRole + 20  # (nombre, filas y tamaño, marcas)
 Mark = tuple[str, tuple[str, str]]  # texto y sus colores: fondo y letra
 
 
-def file_marks(it: Any, originals: bool = False) -> list[Mark]:
-    """Qué tiene de particular un archivo de la lista. `originals`: si se van a convertir también los originales."""
+def file_marks(it: Any) -> list[Mark]:
+    """Qué tiene de particular un archivo de la lista."""
     marks: list[Mark] = []
     if it.active_filter is not None:
-        marks.append(("Con filtro", tema.TYPE_COLORS["fecha"]))
+        try:
+            if it.kinds:  # sin los tipos todavía no se puede saber si está bien
+                filtros.validate(it.active_filter, it.kinds)
+            marks.append(("Con filtro", tema.TYPE_COLORS["fecha"]))
+        except filtros.FilterError:
+            marks.append(("Filtro incompleto", (tema.CAUTION_SOFT, tema.CAUTION)))
     if it.excluded:
         marks.append((f"{len(it.excluded)} sin exportar", tema.NEUTRAL))
     if it.renames or it.duals:
@@ -34,7 +40,7 @@ def file_marks(it: Any, originals: bool = False) -> list[Mark]:
     if it.clean_cols:
         marks.append((f"{len(it.clean_cols)} con limpieza", (tema.POSITIVE, tema.POSITIVE_TEXT)))
     if not it.included:
-        marks.append(("Solo original" if originals else "Fuera del lote", tema.NEUTRAL))
+        marks.append(("Fuera del lote", tema.NEUTRAL))
     return marks
 
 
@@ -200,7 +206,6 @@ class FilesPage(QFrame):
         bar.addWidget(sub)
         bar.addStretch(1)
         for button in (self.btn_include_all, self.btn_exclude_all):
-            button.setObjectName("GhostBtn")
             bar.addWidget(button)
         lay.addLayout(bar)
 

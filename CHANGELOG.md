@@ -1,5 +1,40 @@
 # Cambios de ConversorQVD
 
+## 1.5.0 (31/12/2026)
+
+- **Recorrido guiado:** carteles con flechas que explican cada paso, desde agregar archivos hasta los de salida. En cada paso se resaltan la sección y la vista donde se está. Los verdes explican, los amarillos avisan y los rojos señalan lo que puede perder trabajo. Se avanza, se vuelve y se sale en cualquier momento. Se ofrece la primera vez y queda en **Ayuda**, completo o por sección. Usa una ventana de práctica con archivos inventados: los propios no se tocan, y al terminar se borra todo lo generado.
+- **Pregunta antes de perder trabajo:** **Vaciar lista**, **Quitar**, **Nuevo lote**, **Quitar filtro** y **Quitar todas** dicen qué se va a perder si hay algo preparado.
+- **Calidad, de un vistazo:** arriba, cuántas reglas dan error, aviso, se cumplen o están pendientes; cada tarjeta filtra la tabla. La tabla muestra el estado, las filas que no cumplen y su porcentaje. Se puede buscar por campo o regla, y ver **Solo incidencias**. La regla elegida se edita al costado.
+- **Filas que no cumplen:** debajo de la tabla se ven las primeras 100, con su número de fila y el motivo. El botón abre hasta 1.000.
+- **Sugerir…** muestra las reglas propuestas para elegir cuáles agregar. Antes las agregaba todas.
+- **Informe de calidad sin datos:** los valores de ejemplo se incluyen solo si se tilda la casilla. Antes venía tildada.
+- **Filtrar, con recuentos:** arriba, las filas originales, las que cumplen, las que quedan fuera y el porcentaje. La tabla de condiciones dice cuántas filas cumple cada una por sí sola. La condición elegida se edita al costado.
+- **Calendario en los campos de fecha:** en **Filtrar** y en **Calidad**, al hacer clic en la fecha se abre un calendario, y se puede escribir a la vez: las barras se ponen solas y el mes acompaña lo escrito. La fecha queda siempre como dd/mm/aaaa. En las reglas también ofrece **Siempre «hoy»**.
+- **Tipo de cada campo en los desplegables:** en **Filtrar**, en **Calidad** y en los **Ejemplos** de Consultar, cada campo lleva a la izquierda la etiqueta de su tipo: número, texto o fecha. Así se sabe qué condiciones admite.
+- **Archivos originales:** convierte los marcados en la lista, igual que **Archivos procesados**, pero sin ningún cambio. **Antes llevaba toda la lista, también los desmarcados.**
+- **Botones que parecen botones:** **Quitar filtro**, **Quitar todas**, **Quitar**, **Vaciar lista**, **Incluir todos** y **Excluir todos** tienen borde como los demás, y desactivados se ven todos iguales.
+- **La fórmula, en palabras:** se marca si es válida y se explica qué filas incluye. Debajo aparecen las primeras filas que cumplen, y al costado, a qué salidas se aplica el filtro.
+- **Filtro incompleto:** la lista de archivos ya no dice **Con filtro** si a una condición le falta algo.
+- **Reglas nuevas a la vista:** al agregar una regla o una condición, queda elegida y visible.
+- **Reglas con «hoy»:** la palabra se reemplaza por la fecha solo en los campos de fecha. Una regla de texto que buscaba «hoy» comparaba con la fecha.
+- **Reglas mal escritas en campos vacíos:** ya no figuran como cumplidas.
+- **Resultados, sin mezclar archivos:** al elegir uno que no participó del último proceso, el detalle queda vacío y lo explica. Antes seguía a la vista el de otro archivo, con sus botones activos.
+- **Resultados de una base:** dice, por ejemplo, **1 base guardada · 4 tablas**, y cuánto ocupa la base entera. En una consulta, la verificación figura como **No aplica**.
+- **Convertir:** el pie muestra el tamaño estimado de la salida. Antes sumaba el de los QVD, y dos veces si iban también los originales. La tarjeta **Consulta** avisa que se ejecuta de nuevo al guardar.
+- **Qué va a pasar:** con solo la consulta ya no promete **Ya existe: se omite** por una casilla que no se ve, y avisa cuando se reemplaza una base.
+- **Consultar:** buscador de tablas y campos. Las tablas empiezan cerradas, y se abren con la flecha. En las tablas filtradas, **con filtro** va antes que la cantidad de filas: ya no queda cortado.
+- **Limpieza:** **Queda así** está al lado del ejemplo original. Antes quedaba fuera de la vista.
+- **Teclado y lectores de pantalla:** el foco se distingue en el botón principal, el aviso de actualización y las casillas. Las solapas de **Explorar** y **Preparar salida** ya no se anuncian como casillas.
+- **Menos ruido:** los botones que no tienen sobre qué actuar quedan inactivos, y Estadísticas no muestra títulos sin datos. El error del separador ocupa un renglón.
+- **Los QVD no se pisan nunca:** ninguna ventana de guardar, ni `--log`, acepta escribir sobre un `.qvd`. Antes, eligiendo ese nombre al guardar estadísticas, el informe de calidad, el registro, una consulta o la tabla de campos, el original se perdía.
+- **Guardar sin riesgo:** si un informe, una consulta o el registro no se pueden terminar de guardar, queda el archivo anterior.
+- **Quitar un archivo de la lista:** los campos y el filtro a la vista ya son los del archivo que queda elegido. Antes seguían siendo los del quitado.
+- **QVD regenerado con la aplicación abierta:** se vuelve a leer solo al volver a la ventana o al empezar un proceso, y se conserva lo preparado. Antes la lista seguía con las filas y los campos viejos.
+- **Un mismo valor guardado de dos maneras** (1 como número y como texto): Estadísticas y la regla **no se repite** lo cuentan como uno solo, igual que la salida. En **Campos**, los distintos coinciden con Estadísticas una vez calculadas.
+- **Vacíos, con un solo criterio:** Estadísticas también cuenta los textos con solo espacios, como ya hacían **Filtrar** y **Calidad**. **En esos campos el número es más alto que en la 1.4.1.**
+- **Filtrar:** ya no aparece **Error inesperado** al agregar una condición después de contar, ni al pasar a un archivo que combina las suyas de otra manera.
+- **QVD con la cabecera alterada:** se informa como dañado, en vez de mostrar un error interno.
+
 ## 1.4.1 (31/12/2026)
 
 - **Actualizar no toca los archivos propios:** reemplaza solo los del programa. Antes vaciaba su carpeta: una receta o una salida guardada ahí quedaba solo en la copia `.anterior`, y la actualización siguiente la borraba. **El cambio vale para las actualizaciones que se hagan desde esta versión**: al pasar a la 1.4.1 todavía trabaja el actualizador viejo. Por eso, al abrirse, la 1.4.1 ofrece devolver los archivos propios que hayan quedado en esa copia.

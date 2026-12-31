@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 1.4.1** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.5.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -57,6 +57,10 @@ ConversorQVD/
 ├── conversor_qvd_gui.py       # Interfaz gráfica moderna (PyQt5)
 ├── filtros.py                 # Filtro de filas: condiciones, fórmula y evaluación
 ├── panel_filtro.py            # Panel de la vista Filtrar
+├── recorrido.py               # Recorrido guiado: carteles, pasos y ventana de práctica
+├── ejemplo.py                 # Archivos inventados del recorrido
+├── piezas.py                  # Tarjetas, tabla y editor que comparten Calidad y Filtrar
+├── fechas.py                  # Campo de fecha con calendario
 ├── dialogos.py                # Ventana «Cambiar campo»
 ├── calidad.py                 # Reglas de calidad: comprobación, sugerencias e informe
 ├── panel_calidad.py           # Panel de la vista Calidad

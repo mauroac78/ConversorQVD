@@ -22,12 +22,13 @@ DISABLED, DISABLED_TEXT = "#F2F4F3", "#697873"
 ACTION, ACTION_DARK, ACTION_TEXT = "#087653", "#086436", "#FFFFFF"
 SELECTED, SELECTED_TEXT, SELECTED_EDGE = "#EAF8F1", "#08583C", "#89CBB0"
 FOCUS, FOCUS_DARK = ACTION, "#92FFD2"
+FOCUS_ACTION = "#04160F"  # borde de un botón verde: se tiene que ver contra el botón y contra el fondo blanco
 
 # Estados. El color acompaña siempre a un texto o un símbolo.
 POSITIVE, POSITIVE_TEXT = "#E7F6EE", "#087653"
 CAUTION_SOFT, CAUTION = "#FFF3DF", "#8A5400"
 FILTERED = "#C2570C"  # tablas y campos con un filtro de filas
-CRITICAL_SOFT, CRITICAL, CRITICAL_EDGE = "#FFF0EE", "#982E29", "#C98B86"
+CRITICAL_SOFT, CRITICAL, CRITICAL_EDGE = "#FFF0EE", "#982E29", "#B8736D"
 PROGRESS, PROGRESS_WARNING, PROGRESS_ERROR = "#7FCBA6", "#E8C07A", "#E3A39E"
 NOTICE, NOTICE_TEXT, NOTICE_HOVER, NOTICE_ARROW, NOTICE_DISABLED = "#FFE3A6", "#4A2C00", "#FFF1CF", "#FFD98A", "#C9D8CF"
 
@@ -40,7 +41,7 @@ NEUTRAL = ("#EFF3F5", "#52636B")
 
 # Consultas y gráficos
 SQL, SQL_TEXT, SQL_KEYWORD, SQL_LITERAL = "#F7FAF9", "#18372D", "#1953A0", "#904521"
-GRAPH, GRAPH_HOVER, GRAPH_TAIL = "#17945B", "#076539", "#9DBFAC"
+GRAPH, GRAPH_HOVER, GRAPH_TAIL = "#17945B", "#076539", "#6E9883"
 LOG, LOG_TEXT = "#101512", "#E4EAE7"
 
 # Tipografía, en puntos, y medidas
@@ -73,18 +74,23 @@ QFrame#HeaderCard QLabel {
 QPushButton#UpdateNotice {
     margin-left: 28px;
     margin-bottom: 6px;
-    padding: 3px 12px;
+    padding: 1px 10px;
     background-color: @NOTICE@;
     color: @NOTICE_TEXT@;
-    border: none;
+    border: 2px solid @NOTICE@;
     border-radius: 9px;
     font-weight: 600;
 }
-QPushButton#UpdateNotice:hover, QPushButton#UpdateNotice:focus {
+QPushButton#UpdateNotice:hover {
     background-color: @NOTICE_HOVER@;
+}
+QPushButton#UpdateNotice:focus {
+    background-color: @NOTICE_TEXT@;
+    color: @NOTICE@;
 }
 QPushButton#UpdateNotice:disabled {
     background-color: @NOTICE_DISABLED@;
+    border-color: @NOTICE_DISABLED@;
     color: @TEXT@;
 }
 QTabBar#NavBar {
@@ -239,7 +245,8 @@ QFrame#ViewTabs {
     border: none;
     border-bottom: 1px solid @BORDER@;
 }
-QPushButton#ViewTab {
+QRadioButton#ViewTab {
+    spacing: 0;
     background-color: transparent;
     color: @TEXT@;
     border: 2px solid transparent;
@@ -248,17 +255,21 @@ QPushButton#ViewTab {
     padding: 4px 8px;
     font-weight: 600;
 }
-QPushButton#ViewTab:hover {
+QRadioButton#ViewTab::indicator {
+    width: 0;
+    height: 0;
+}
+QRadioButton#ViewTab:hover {
     background-color: @HOVER@;
 }
-QPushButton#ViewTab:checked {
+QRadioButton#ViewTab:checked {
     color: @ACTION_DARK@;
     border-bottom-color: @ACTION@;
 }
-QPushButton#ViewTab:focus {
+QRadioButton#ViewTab:focus {
     border-color: @FOCUS@;
 }
-QPushButton#ViewTab:disabled {
+QRadioButton#ViewTab:disabled {
     color: @DISABLED_TEXT@;
 }
 QLabel#OriginBadge {
@@ -308,22 +319,12 @@ QPushButton#PrimaryBtn:hover {
     border-color: @ACTION_DARK@;
 }
 QPushButton#PrimaryBtn:focus {
-    border-color: @FOCUS_DARK@;
+    border: 2px solid @FOCUS_ACTION@;
 }
-QPushButton#GhostBtn {
-    background-color: transparent;
-    color: @TEXT@;
-    border-color: transparent;
-}
-QPushButton#GhostBtn:hover {
-    background-color: @CANVAS@;
-    color: @TEXT@;
-}
-QPushButton#GhostBtn:pressed {
-    background-color: @PRESSED@;
-}
-QPushButton#GhostBtn:focus {
-    border-color: @FOCUS@;
+QPushButton:checked {
+    background-color: @SELECTED@;
+    color: @SELECTED_TEXT@;
+    border-color: @ACTION@;
 }
 QPushButton#DangerBtn {
     color: @CRITICAL@;
@@ -347,6 +348,7 @@ QPushButton#HelpBtn:focus {
     color: @SHELL_TEXT@;
 }
 QPushButton:disabled, QPushButton#AccentBtn:disabled, QPushButton#PrimaryBtn:disabled, QPushButton#DangerBtn:disabled {
+    font-weight: 400;
     background-color: @DISABLED@;
     color: @DISABLED_TEXT@;
     border-color: @BORDER@;
@@ -355,11 +357,6 @@ QPushButton#HelpBtn:disabled {
     background-color: transparent;
     color: @SHELL_DISABLED@;
     border-color: @SHELL_HOVER@;
-}
-QPushButton#GhostBtn:disabled {
-    background-color: transparent;
-    color: @DISABLED_TEXT@;
-    border-color: transparent;
 }
 QLineEdit, QComboBox {
     background-color: @PANEL@;
@@ -398,6 +395,7 @@ QComboBox QAbstractItemView {
     outline: 0;
 }
 QComboBox QAbstractItemView::item {
+    background-color: @PANEL@;
     min-height: 24px;
     padding: 2px 8px;
 }
@@ -443,6 +441,11 @@ QCheckBox {
 QCheckBox:focus {
     color: @FOCUS@;
     text-decoration: underline;
+}
+QCheckBox::indicator:focus {
+    border: 2px solid @FOCUS_ACTION@;
+    width: 12px;
+    height: 12px;
 }
 QCheckBox:disabled {
     color: @DISABLED_TEXT@;
@@ -591,10 +594,10 @@ QLabel#lbl_query_status[estado="error"] {
 QScrollArea#BodyScroll {
     border: none;
 }
-QScrollArea#FilterScroll, QWidget#FilterRows {
+QScrollArea#FilterScroll {
     background-color: @PANEL@;
 }
-QStackedWidget#FieldsStack, QWidget#FilterPanel, QWidget#FilterCombine, QWidget#FilterSpacer {
+QStackedWidget#FieldsStack, QWidget#FilterPanel, QWidget#FilterCombine {
     background-color: transparent;
 }
 QScrollArea#FilterScroll {
@@ -607,23 +610,119 @@ QLabel#lbl_filter_status[estado="ok"] {
 QLabel#lbl_filter_status[estado="aviso"] {
     color: @CAUTION@;
 }
-QFrame#RuleRow {
-    background-color: transparent;
+QFrame#CalendarPopup {
+    background-color: @PANEL@;
+    border: 1px solid @CONTROL_EDGE@;
+}
+QPushButton#CalendarArrow {
+    min-width: 26px;
+    max-width: 26px;
+    padding: 2px 0;
+    font-size: @PT_TITLE@pt;
+}
+QCalendarWidget QAbstractItemView {
+    background-color: @PANEL@;
+    color: @TEXT@;
+    selection-background-color: @ACTION@;
+    selection-color: @ACTION_TEXT@;
+    outline: none;
     border: none;
-    border-bottom: 1px solid @BORDER@;
 }
-QLabel#RuleResult {
-    color: @MUTED@;
+QCalendarWidget QAbstractItemView:disabled {
+    color: @DISABLED_TEXT@;
 }
-QLabel#RuleResult[estado="ok"] {
+QPushButton#IndicatorCard {
+    background-color: @PANEL@;
+    border: 1px solid @BORDER@;
+    border-radius: @RADIUS_PANEL@;
+    padding: 0;
+}
+QPushButton#IndicatorCard:hover:checked, QPushButton#IndicatorCard:checked {
+    background-color: @SELECTED@;
+    border-color: @SELECTED_EDGE@;
+}
+QPushButton#IndicatorCard:focus {
+    border: 2px solid @FOCUS@;
+}
+QPushButton#IndicatorCard QLabel {
+    background-color: transparent;
+}
+QLabel#IndicatorValue {
+    font-size: @PT_TITLE@pt;
+    font-weight: 600;
+}
+QLabel#IndicatorValue[tono="ok"], QLabel#FormulaState[tono="ok"] {
     color: @ACTION@;
 }
-QLabel#RuleResult[estado="aviso"], QLabel#RuleResult[estado="sin_comprobar"] {
+QLabel#IndicatorValue[tono="error"], QLabel#FormulaState[tono="error"] {
+    color: @CRITICAL@;
+}
+QLabel#IndicatorValue[tono="aviso"], QLabel#EditorProblem {
     color: @CAUTION@;
 }
-QLabel#RuleResult[estado="error"] {
-    color: @CRITICAL@;
+QLabel#IndicatorValue[tono="dato"] {
+    color: @SQL_KEYWORD@;
+}
+QLabel#FormulaState, QLabel#ScopeValue[aplica="si"] {
     font-weight: 600;
+}
+QLabel#ScopeValue {
+    color: @MUTED@;
+}
+QLabel#ScopeValue[aplica="si"] {
+    color: @ACTION@;
+}
+QLabel#ExplainBox {
+    background-color: @SELECTED@;
+    color: @SELECTED_TEXT@;
+    border-radius: @RADIUS@;
+    padding: 6px 10px;
+}
+QWidget#ChartPage QLabel#EffectBox {
+    background-color: @HEADING@;
+    border-radius: @RADIUS@;
+    padding: 6px 8px;
+}
+QFrame#TourBubble {
+    background-color: @SELECTED@;
+    border: 2px solid @ACTION@;
+    border-radius: @RADIUS_PANEL@;
+}
+QFrame#TourBubble[tipo="atencion"] {
+    background-color: @NOTICE@;
+    border-color: @CAUTION@;
+}
+QFrame#TourBubble[tipo="cuidado"] {
+    background-color: @CRITICAL_SOFT@;
+    border-color: @CRITICAL@;
+}
+QFrame#TourBubble QLabel {
+    background-color: transparent;
+}
+QLabel#TourKind {
+    color: @ACTION@;
+    font-weight: 600;
+}
+QFrame#TourBubble[tipo="atencion"] QLabel#TourKind {
+    color: @NOTICE_TEXT@;
+}
+QFrame#TourBubble[tipo="cuidado"] QLabel#TourKind {
+    color: @CRITICAL@;
+}
+QLabel#TourPlace {
+    color: @MUTED@;
+    font-size: @PT_SMALL@pt;
+}
+QLabel#TourTitle {
+    font-size: @PT_GROUP@pt;
+    font-weight: 600;
+}
+QFrame#CardLine {
+    background-color: @BORDER@;
+    border: none;
+}
+QSplitter#FilterPanel {
+    background-color: transparent;
 }
 QScrollArea#ChartScroll {
     background-color: transparent;
@@ -642,6 +741,9 @@ QListWidget#FieldList {
     background-color: @PANEL@;
     border: 1px solid @BORDER@;
     outline: none;
+}
+QListWidget#FieldList:focus, QTextBrowser:focus {
+    border: 1px solid @FOCUS@;
 }
 QListWidget#FieldList::item {
     padding: 4px;

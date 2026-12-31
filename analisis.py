@@ -31,12 +31,14 @@ import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
 import conversor_qvd as cqvd
+import escritores
 import lector
 import limpieza
 
 _CHUNK_ROWS = 500_000
 _CHUNK_TEXT_BYTES = 32 * 1024 * 1024
 _BIG_TABLE_BYTES = 8 * 1024 * 1024
+_SLOW_TABLE_BYTES = 256 * 1024 * 1024
 _CLEAN_MAX_BYTES = 200 * 1024 * 1024
 _SAMPLE_TARGET_BYTES = 4 * 1024 * 1024
 _SAMPLE_MAX_ROWS = 20_000
@@ -98,7 +100,7 @@ class FieldStats:
     len_min: Optional[int] = None   # largo en caracteres
     len_max: Optional[int] = None
     len_mean: Optional[float] = None
-    empties: Optional[int] = None   # filas con texto de largo 0 (no son nulos)
+    empties: Optional[int] = None   # filas con texto vacío o solo con espacios, como en Filtrar y Calidad (no son nulos)
     top_value: Any = None           # None si ningún valor se repite
     top_count: int = 0
     top: list[tuple[Any, int]] = field(default_factory=list)  # más frecuentes; vacío si ningún valor se repite
@@ -342,21 +344,27 @@ def read_values(col: cqvd.PreparedColumn, indices: np.ndarray, chars: int = _TOP
     return [v[:chars] + "…" if isinstance(v, str) and len(v) > chars else v for v in values]
 
 
-def _length_stats(st: FieldStats, chunks: Iterable[tuple[np.ndarray, np.ndarray]]) -> None:
+def _blank_texts(texts: pa.Array) -> np.ndarray:
+    """Textos sin caracteres o solo con espacios."""
+    return pc.or_(pc.equal(pc.utf8_length(texts), 0), pc.utf8_is_space(texts)).to_numpy(zero_copy_only=False)
+
+
+def _length_stats(st: FieldStats, chunks: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray]]) -> None:
+    """Cada bloque: largos, filas de cada uno y cuáles son textos vacíos."""
     total = chars = 0
     st.empties = 0
     by_length: dict[int, int] = {}
-    for lengths, counts in chunks:
+    for lengths, counts, blank in chunks:
         used = counts > 0
         if not used.any():
             continue
+        st.empties += int(counts[blank].sum())
         lengths, counts = lengths[used].astype(np.int64), counts[used].astype(np.int64)
         lo, hi = int(lengths.min()), int(lengths.max())
         st.len_min = lo if st.len_min is None else min(st.len_min, lo)
         st.len_max = hi if st.len_max is None else max(st.len_max, hi)
         chars += int(np.dot(lengths, counts))
         total += int(counts.sum())
-        st.empties += int(counts[lengths == 0].sum())
         sizes, where = np.unique(lengths, return_inverse=True)
         for size, rows in zip(sizes.tolist(), np.bincount(where, weights=counts).astype(np.int64).tolist()):
             by_length[size] = by_length.get(size, 0) + rows
@@ -367,8 +375,8 @@ def _length_stats(st: FieldStats, chunks: Iterable[tuple[np.ndarray, np.ndarray]
 
 def _text_lengths(
     col: cqvd.PreparedColumn, counts: np.ndarray, cancelled: Callable[[], bool], tick: Callable[[int], None]
-) -> Iterable[tuple[np.ndarray, np.ndarray]]:
-    """Largo en caracteres de cada símbolo de texto, por bloques de unos 32 MB."""
+) -> Iterable[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Largo en caracteres de cada símbolo de texto, sus filas y si está vacío, por bloques de unos 32 MB."""
     offsets = np.asarray(col.str_offsets, dtype=np.int64)
     nsym, lo = len(offsets) - 1, 0
     while lo < nsym and not cancelled():
@@ -377,7 +385,7 @@ def _text_lengths(
         tags = None if col.str_tags is None else col.str_tags[lo:hi]
         idx = pa.array(np.arange(lo, hi, dtype=np.int64))
         texts = cqvd._materialize_str_slice(col.str_array, idx, [False], chunk_tags=tags)
-        yield pc.utf8_length(texts).to_numpy(zero_copy_only=False), counts[lo:hi]
+        yield pc.utf8_length(texts).to_numpy(zero_copy_only=False), counts[lo:hi], _blank_texts(texts)
         tick(int(offsets[hi] - offsets[lo]))
         lo = hi
 
@@ -416,6 +424,39 @@ def _count_values(ix: np.ndarray, fh: cqvd.QvdFieldHeader, counts: np.ndarray) -
             )
         counts[: partial.size] += partial.astype(counts.dtype, copy=False)
     return ix.size - valid.size
+
+
+_MERGE_MAX_BYTES = 512 * 1024 * 1024
+
+
+def same_values(col: cqvd.PreparedColumn) -> Optional[np.ndarray]:
+    """Para cada valor de la tabla del QVD, la posición del primero que se exporta igual. None si no hay repetidos.
+
+    QlikView puede guardar dos veces lo que en la salida es un solo valor: un 1 como número y otro como texto, o dos
+    números distintos con el mismo texto. Un campo guardado de una sola manera no los tiene. En uno de más de
+    `_MERGE_MAX_BYTES` no se buscan: habría que tener todos los textos en memoria.
+    """
+    tags = set(col.sym_tag_counts)
+    if col.storage_kind == "empty" or (len(tags) < 2 and not tags & {5, 6}) or col.header.length > _MERGE_MAX_BYTES:
+        return None
+    values = cqvd.materialize_column_chunk(col, np.arange(col.header.no_of_symbols, dtype=np.int64))
+    if pa.types.is_floating(values.type):
+        values = pc.add(values, 0.0)  # -0 y 0 son el mismo número
+    found = pc.dictionary_encode(values, null_encoding="encode")
+    if len(found.dictionary) == len(values):
+        return None
+    codes = found.indices.to_numpy(zero_copy_only=False)
+    _codes, first = np.unique(codes, return_index=True)
+    return first[codes]
+
+
+def merge_counts(counts: np.ndarray, same: Optional[np.ndarray]) -> np.ndarray:
+    """Suma en la primera posición las filas de los valores iguales; las demás quedan en cero."""
+    if same is None:
+        return counts
+    merged = np.zeros_like(counts)
+    np.add.at(merged, same, counts)
+    return merged
 
 
 def compute_field_stats(
@@ -479,6 +520,8 @@ def compute_field_stats(
                         st.nulls += st.bad_dates
                         cnt[col.bad_dates] = 0
                         st.distinct = int(np.count_nonzero(cnt))
+                    cnt = merge_counts(cnt, same_values(col))
+                    st.distinct = int(np.count_nonzero(cnt))
                     _fill_stats(st, col, cnt, cancelled, lambda n, name=fh.name: tick(n, f"Analizando {name}"))
                     ops = specs.get(fh.name)
                     if ops and pa.types.is_string(col.arrow_type) and (
@@ -521,7 +564,8 @@ def _clean_stats(
     kind = limpieza.result_type(ops)
     if kind == "string":
         out.kind = "texto"
-        _length_stats(out, [(np.array([len(v) for v, _ in pairs]), counts)])
+        blank = _blank_texts(pa.array([v for v, _ in pairs], pa.string()))
+        _length_stats(out, [(np.array([len(v) for v, _ in pairs]), counts, blank)])
     elif kind == "date32":
         out.kind = "fecha"
         _date_stats(out, pairs)
@@ -552,7 +596,10 @@ def _fill_stats(
         pairs = [(v, int(c)) for v, c in zip(col.fallback_values, cnt) if c and v is not None]
         if pa.types.is_string(col.arrow_type):
             st.kind = "texto"
-            _length_stats(st, [(np.array([len(v) for v, _ in pairs]), np.array([c for _, c in pairs]))] if pairs else [])
+            _length_stats(st, [(
+                np.array([len(v) for v, _ in pairs]), np.array([c for _, c in pairs]),
+                _blank_texts(pa.array([v for v, _ in pairs], pa.string())),
+            )] if pairs else [])
         elif date_type is not None:
             st.kind = "fecha"
             if pairs:
@@ -697,6 +744,7 @@ class Preview:
     total_rows: int
     types: list[str] = field(default_factory=list)  # nombres de Arrow
     numbers: dict[str, tuple[list[Any], str]] = field(default_factory=dict)  # número de los campos con número y texto
+    skipped: list[str] = field(default_factory=list)  # campos que no se leyeron porque tardarían mucho
 
 
 def _prefix_header(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, needed: int) -> cqvd.QvdFieldHeader:
@@ -743,19 +791,29 @@ def _materialize_rows(
         cqvd.release_prepared_columns(cols)
 
 
+def _is_slow(fh: cqvd.QvdFieldHeader, ix: np.ndarray) -> bool:
+    """Para llegar a esos valores habría que recorrer cientos de MB de textos."""
+    if fh.length <= _SLOW_TABLE_BYTES or fh.length in (5 * fh.no_of_symbols, 9 * fh.no_of_symbols):
+        return False
+    return fh.length * (int(ix.max(initial=-1)) + 1) / max(1, fh.no_of_symbols) > _SLOW_TABLE_BYTES
+
+
 def preview_rows(
     qvd_path: Path,
     limit: int = PREVIEW_ROWS,
     cancel_event: Optional[threading.Event] = None,
     row_numbers: Optional[np.ndarray] = None,
     numbers: Iterable[str] = (),
+    quick: Optional[Iterable[str]] = None,
 ) -> Optional[Preview]:
     """Lee las primeras `limit` filas de todos los campos. Devuelve None si se canceló.
 
     Con `row_numbers` (las filas que cumplen un filtro) lee las primeras de esas. `numbers`: campos con número y
-    texto de los que también se lee el número.
+    texto de los que también se lee el número. `quick`: los únicos campos que se leen aunque tarden; de los demás se
+    saltean los textos de varios MB que habría que recorrer casi enteros, y quedan en `skipped`.
     """
     hdr = cqvd.parse_qvd_header(Path(qvd_path))
+    wanted = None if quick is None else set(quick)
     total = hdr.no_of_records if row_numbers is None else len(row_numbers)
     rows = min(limit, total)
     prev = Preview([fh.name for fh in hdr.fields], [], rows, total)
@@ -775,12 +833,16 @@ def preview_rows(
                 if cancel_event is not None and cancel_event.is_set():
                     return None
                 ix = cqvd.unpack_field_indices(rec, fh)
+                if wanted is not None and fh.name not in wanted and _is_slow(fh, ix):
+                    prev.skipped.append(fh.name)
+                    continue
                 values = _materialize_rows(mm, hdr, fh, ix)
                 prev.columns.append(values.to_pylist())
                 prev.types.append(str(values.type))
                 if fh.name in numbers:
                     values = _materialize_rows(mm, hdr, fh, ix, number=True)
                     prev.numbers[fh.name] = values.to_pylist(), str(values.type)
+            prev.names = [name for name in prev.names if name not in prev.skipped]
             return prev
         finally:
             _close_map(mm)
@@ -1069,7 +1131,7 @@ def _safe_stats(s: FieldStats) -> FieldStats:
 
 def export_stats_csv(stats: list[FieldStats], out_path: Path) -> None:
     """CSV con punto y coma, coma decimal y marca UTF-8, para abrir con doble clic en Excel en español."""
-    with open(out_path, "w", newline="", encoding="utf-8-sig") as fp:
+    with escritores.saving(out_path, newline="", encoding="utf-8-sig") as fp:
         writer = csv.writer(fp, delimiter=";")
         writer.writerow(EXPORT_HEADERS)
         writer.writerows(_export_row(_safe_stats(s), thousands=False) for s in stats)
@@ -1078,7 +1140,7 @@ def export_stats_csv(stats: list[FieldStats], out_path: Path) -> None:
 def export_diff_csv(diffs: list[FieldDiff], out_path: Path, first: str, second: str) -> None:
     """La comparación, con el valor de cada archivo en columnas separadas."""
     metrics = list(range(1, len(EXPORT_HEADERS)))
-    with open(out_path, "w", newline="", encoding="utf-8-sig") as fp:
+    with escritores.saving(out_path, newline="", encoding="utf-8-sig") as fp:
         writer = csv.writer(fp, delimiter=";")
         writer.writerow(["Primer archivo", safe_cell(first)])
         writer.writerow(["Segundo archivo", safe_cell(second)])
@@ -1131,7 +1193,7 @@ def export_stats_html(stats: list[FieldStats], out_path: Path, title: str) -> No
         for s in stats
     )
     rows = cqvd.format_number(stats[0].rows) if stats else "0"
-    Path(out_path).write_text(
+    page = (
         f"""<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8"><title>Estadísticas de {esc(title)}</title>
 <style>
@@ -1160,6 +1222,7 @@ td.b i {{ display: block; height: 14px; min-width: 2px; background: #2F8A5B; bor
 </tbody></table></div>
 {_export_details(stats)}
 </body></html>
-""",
-        encoding="utf-8",
+"""
     )
+    with escritores.saving(out_path) as fp:
+        fp.write(page)

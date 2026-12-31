@@ -9,7 +9,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from PyQt5.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import (
@@ -34,12 +34,14 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
     QStyle,
+    QStyledItemDelegate,
     QStyleOptionHeader,
     QTableWidget,
     QTextEdit,
@@ -52,6 +54,7 @@ from PyQt5.QtWidgets import (
 import consultas
 import corrector
 import conversor_qvd as cqvd
+import escritores
 import iconos
 import tema
 from ayudas_qt import ignore_wheel, set_hint_color, show_in_folder
@@ -168,6 +171,18 @@ def _icon(size: QSize, ratio: float, paint: Callable[[QPainter], None]) -> QIcon
 def type_icon(kind: str, ratio: float = 1.0) -> QIcon:
     """La etiqueta del tipo como ícono, para la escala `ratio` de la pantalla."""
     return _icon(TYPE_ICON_SIZE, ratio, lambda p: paint_type(p, kind))
+
+
+def fill_fields(combo: QComboBox, fields: Iterable[tuple[str, str]]) -> None:
+    """Llena un desplegable de campos, cada uno (nombre, tipo) con la etiqueta de su tipo a la izquierda."""
+    icons = {k: type_icon(k, combo.devicePixelRatioF()) for k in TYPE_NAMES}
+    combo.setIconSize(TYPE_ICON_SIZE)
+    combo.setItemDelegate(QStyledItemDelegate(combo))  # con el común, la lista no toma los márgenes de la hoja de estilos
+    combo.clear()
+    for n, (name, kind) in enumerate(fields):
+        combo.addItem(icons[kind], name)
+        combo.setItemData(n, f"{name}\n{TYPE_NAMES[kind]}", Qt.ToolTipRole)
+        combo.setItemData(n, f"{name}, {TYPE_NAMES[kind]}", Qt.AccessibleTextRole)
 
 
 def table_icon(ratio: float = 1.0, filtered: bool = False) -> QIcon:
@@ -482,8 +497,7 @@ class PickDialog(QDialog):
         lay.addLayout(buttons)
 
     def _fill_fields(self) -> None:
-        self.cmb_field.clear()
-        self.cmb_field.addItems([c.name for c in self.table().columns])
+        fill_fields(self.cmb_field, ((c.name, type_kind(c.type)) for c in self.table().columns))
 
     def table(self) -> consultas.Table:
         return self._tables[self.cmb_table.currentIndex()]
@@ -527,7 +541,15 @@ class QueryPanel(QWidget):
         ignore_wheel(self.cmb_rows)
         self.cmb_rows.currentIndexChanged.connect(self._show_filters)
         lay.addWidget(self.cmb_rows)
+        self.txt_tables = QLineEdit()
+        self.txt_tables.setPlaceholderText("Buscar tabla o campo…")
+        self.txt_tables.setAccessibleName("Buscar tabla o campo")
+        self.txt_tables.setClearButtonEnabled(True)
+        set_hint_color(self.txt_tables)
+        self.txt_tables.textChanged.connect(self._filter_tree)
+        lay.addWidget(self.txt_tables)
         self.tree = TablesTree()
+        self._opened: set[str] = set()  # tablas que abrió la búsqueda
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setDragEnabled(True)
         self.tree.setDragDropMode(QAbstractItemView.DragOnly)
@@ -701,6 +723,9 @@ class QueryPanel(QWidget):
             self._checker = None
         self._checked = ""
         self._check_timer.start()
+        tops = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        opened = {top.data(0, Qt.UserRole + 1)[0] for top in tops if top.isExpanded()}
+        self._opened.clear()
         self.tree.clear()
         keys = consultas.guess_keys(tables)
         icons = {k: type_icon(k, self.devicePixelRatioF()) for k in TYPE_NAMES}
@@ -729,8 +754,8 @@ class QueryPanel(QWidget):
                 top.addChild(child)
             self.tree.addTopLevelItem(top)
             top.setFirstColumnSpanned(True)
-        if len(tables) <= 3:
-            self.tree.expandAll()
+            top.setExpanded(t.name in opened)  # empiezan cerradas; al agregar otra, siguen abiertas las que estaban
+        self._filter_tree()
         self._has_keys = bool(keys)
         self._show_filters()
         self.menu_join.clear()
@@ -745,6 +770,29 @@ class QueryPanel(QWidget):
             if menu.isEmpty():
                 menu.addAction(tip).setEnabled(False)
         self._sync()
+
+    def _filter_tree(self) -> None:
+        """Deja a la vista lo que coincide. Si coincide el nombre de la tabla, se ven todos sus campos."""
+        query = self.txt_tables.text().strip().lower()
+        for n in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(n)
+            whole = query in top.data(0, Qt.UserRole + 1)[0].lower()
+            found = 0
+            for k in range(top.childCount()):
+                shown = whole or query in top.child(k).text(0).lower()
+                top.child(k).setHidden(not shown)
+                top.child(k).setSelected(top.child(k).isSelected() and shown)
+                found += shown
+            top.setHidden(not whole and not found)
+            top.setSelected(top.isSelected() and not top.isHidden())
+            name = top.data(0, Qt.UserRole + 1)[0]
+            if query and found and not whole and not top.isExpanded():
+                top.setExpanded(True)
+                self._opened.add(name)
+            elif not query and name in self._opened:
+                top.setExpanded(False)  # la había abierto la búsqueda
+        if not query:
+            self._opened.clear()
 
     def use_filters(self) -> bool:
         return bool(self.cmb_rows.currentData())
@@ -762,7 +810,7 @@ class QueryPanel(QWidget):
         for i, t in enumerate(self.tables):
             top, info = self.tree.topLevelItem(i), active.get(t.path)
             top.setIcon(0, filtered if info else plain)
-            top.setText(0, f"{t.name}  ({cqvd.format_number(t.rows)} filas{', con filtro' if info else ''})")
+            top.setText(0, f"{t.name}  ({'con filtro · ' if info else ''}{cqvd.format_number(t.rows)} filas)")
             top.setToolTip(0, str(t.path) + (f"\nFiltro: {info.text}" if info else ""))
             for k, c in enumerate(t.columns):
                 child, rule = top.child(k), info.fields.get(c.source) if info and not c.number else None
@@ -915,7 +963,8 @@ class QueryPanel(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Guardar consulta", str(Path(self.folder()) / "consulta.sql"), "Consultas SQL (*.sql)")
         if path:
             try:
-                Path(path).write_text(self.editor.toPlainText(), encoding="utf-8")
+                with escritores.saving(Path(path)) as fp:
+                    fp.write(self.editor.toPlainText())
             except OSError as exc:
                 QMessageBox.warning(self, "No se pudo guardar", cqvd.describe_error(exc))
 

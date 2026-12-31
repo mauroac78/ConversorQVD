@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 
 import argparse
 import csv
@@ -138,6 +138,8 @@ def describe_error(exc: BaseException) -> str:
         return "El archivo está dañado o incompleto. Volvé a copiarlo o a generarlo desde QlikView."
     if isinstance(exc, SelectionError):
         return str(exc)
+    if isinstance(exc, escritores.ProtectedFileError):
+        return str(exc.strerror)
     if isinstance(exc, NotImplementedError):
         return "El QVD está comprimido y este conversor no lo admite. Generalo sin compresión desde QlikView."
     if isinstance(exc, PermissionError):
@@ -2722,7 +2724,8 @@ def process_qvd_file(
         report["elapsed_seconds"] = round(time.perf_counter() - t_start, 3)
         if save_report:
             rep_path = out_base / f"{final_stem}.report.json"
-            rep_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            with escritores.saving(rep_path) as fp:
+                fp.write(json.dumps(report, indent=2, ensure_ascii=False))
             print(f"Reporte JSON guardado en: {rep_path}")
 
         _emit("done", 1.0, "Completado")
@@ -3097,6 +3100,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.log is None:
         return _run_cli(args)
     try:
+        escritores.protect_qvd(args.log)
         args.log.parent.mkdir(parents=True, exist_ok=True)
         log = args.log.open("a", encoding="utf-8")
     except OSError as exc:

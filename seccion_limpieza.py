@@ -98,6 +98,7 @@ class CleanPanel(QSplitter):
         self.table.setMinimumWidth(200)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.horizontalHeader().moveSection(4, 2)  # el valor limpio, al lado del original
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemSelectionChanged.connect(self._show_chosen)
         self.lbl_empty = QLabel("")
@@ -107,7 +108,7 @@ class CleanPanel(QSplitter):
         self.addWidget(self.table)
         self.addWidget(self._build_card())
         self.setStretchFactor(0, 1)
-        self.setSizes([600, 330])
+        self.setSizes([630, 300])
         self.load(None, [], None)
 
     def _build_card(self) -> QFrame:
@@ -217,8 +218,9 @@ class CleanPanel(QSplitter):
                     self._fill_row(r, row)
             if not same or samples is not had_samples:
                 self.table.resizeColumnsToContents()
-                for c, (least, most) in enumerate(((80, 160), (90, 130), (90, 150), (155, 155))):
-                    self.table.setColumnWidth(c, max(least, min(self.table.columnWidth(c) + 8, most)))
+                for c, (least, most) in enumerate(((80, 160), (90, 130), (90, 150), (0, None), (130, 130))):
+                    if most is not None:
+                        self.table.setColumnWidth(c, max(least, min(self.table.columnWidth(c) + 8, most)))
         finally:
             self._syncing = False
         self.lbl_empty.setText(message)

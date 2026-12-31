@@ -104,6 +104,38 @@ def _xml_text(parent: ET.Element, tag: str, default: str = "") -> str:
     return node.text.strip()
 
 
+def _xml_int(parent: ET.Element, tag: str) -> int:
+    text = _xml_text(parent, tag, "0")
+    try:
+        return int(text)
+    except ValueError:
+        raise QvdCorruptError(f"La cabecera tiene un número inválido en {tag}: «{text[:40]}».") from None
+
+
+def _check_layout(name: str, row_bytes: int, rows: int, offset: int, fields: list[QvdFieldHeader]) -> None:
+    """Las medidas de la cabecera tienen que ser posibles: con una inválida se leerían bytes de otro lugar."""
+    if min(row_bytes, rows, offset) < 0:
+        raise QvdCorruptError(f"La cabecera de {name} tiene medidas negativas.")
+    for f in fields:
+        if (
+            min(f.bit_offset, f.bit_width, f.no_of_symbols, f.offset, f.length) < 0
+            or abs(f.bias) > 2**31
+            or (rows and f.bit_width and f.bit_offset + f.bit_width > 8 * row_bytes)
+            or f.bit_width > 62
+            or f.no_of_symbols * 2 > f.length  # cada valor ocupa dos bytes o más
+            or (f.length and not f.no_of_symbols)
+        ):
+            raise QvdCorruptError(f"La cabecera de {name} tiene medidas imposibles en el campo «{f.name}».")
+    # Los valores de cada campo van uno detrás del otro, y después la tabla de filas.
+    end = 0
+    for f in sorted((f for f in fields if f.length), key=lambda f: f.offset):
+        if f.offset < end:
+            raise QvdCorruptError(f"La cabecera de {name} pone los valores del campo «{f.name}» encima de los de otro.")
+        end = f.offset + f.length
+    if rows and row_bytes and offset < end:
+        raise QvdCorruptError(f"La cabecera de {name} pone la tabla de filas encima de los valores.")
+
+
 def read_header_xml(path: Path) -> bytes:
     """XML del comienzo del QVD, que termina en un byte NUL."""
     hdr_bytes = bytearray()
@@ -148,9 +180,9 @@ def parse_qvd_header(path: Path) -> QvdHeader:
             f"El QVD {path.name} usa compresión '{compression}', no soportada por este lector."
         )
 
-    record_byte_size = int(_xml_text(root, "RecordByteSize", "0"))
-    no_of_records = int(_xml_text(root, "NoOfRecords", "0"))
-    rel_record_offset = int(_xml_text(root, "Offset", "0"))
+    record_byte_size = _xml_int(root, "RecordByteSize")
+    no_of_records = _xml_int(root, "NoOfRecords")
+    rel_record_offset = _xml_int(root, "Offset")
     table_name = _xml_text(root, "TableName", path.stem)
 
     fields: list[QvdFieldHeader] = []
@@ -163,18 +195,24 @@ def parse_qvd_header(path: Path) -> QvdHeader:
         fields.append(
             QvdFieldHeader(
                 name=_xml_text(fh, "FieldName"),
-                bit_offset=int(_xml_text(fh, "BitOffset", "0")),
-                bit_width=int(_xml_text(fh, "BitWidth", "0")),
-                bias=int(_xml_text(fh, "Bias", "0")),
+                bit_offset=_xml_int(fh, "BitOffset"),
+                bit_width=_xml_int(fh, "BitWidth"),
+                bias=_xml_int(fh, "Bias"),
                 number_format_type=nf_type.upper(),
                 n_dec=n_dec,
-                no_of_symbols=int(_xml_text(fh, "NoOfSymbols", "0")),
-                offset=int(_xml_text(fh, "Offset", "0")),
-                length=int(_xml_text(fh, "Length", "0")),
+                no_of_symbols=_xml_int(fh, "NoOfSymbols"),
+                offset=_xml_int(fh, "Offset"),
+                length=_xml_int(fh, "Length"),
                 tags=tags,
             )
         )
 
+    _check_layout(path.name, record_byte_size, no_of_records, rel_record_offset, fields)
+    rows_length = _xml_int(root, "Length")
+    if rows_length and rows_length != no_of_records * record_byte_size:
+        raise QvdCorruptError(
+            f"La cabecera de {path.name} declara {no_of_records} filas, y su tabla de filas mide otra cosa."
+        )
     # Un archivo a medio copiar conserva la cabecera: comparamos lo que declara con su tamaño real.
     symbols_end = max((symbol_base_offset + f.offset + f.length for f in fields), default=0)
     records_end = symbol_base_offset + rel_record_offset + no_of_records * record_byte_size
@@ -577,7 +615,7 @@ def _parse_mixed_symbols(
     try:
         for _ in range(nsym):
             if pos >= sym_len:
-                raise ValueError(
+                raise QvdCorruptError(
                     f"Tabla de símbolos truncada en campo '{field_name}' ({len(items)}/{nsym})"
                 )
             tag = buf[pos]
@@ -594,7 +632,7 @@ def _parse_mixed_symbols(
             elif tag == 4:
                 end = mm.find(b"\x00", sym_start + pos, sym_start + sym_len)
                 if end == -1:
-                    raise ValueError(f"String sin terminador NUL en campo '{field_name}'")
+                    raise QvdCorruptError(f"String sin terminador NUL en campo '{field_name}'")
                 rel_end = end - sym_start
                 s, had_err = _decode_utf8(bytes(buf[pos:rel_end]))
                 bad_utf8 = bad_utf8 or had_err
@@ -605,7 +643,7 @@ def _parse_mixed_symbols(
                 pos += 4
                 end = mm.find(b"\x00", sym_start + pos, sym_start + sym_len)
                 if end == -1:
-                    raise ValueError(f"Dual int sin terminador NUL en campo '{field_name}'")
+                    raise QvdCorruptError(f"Dual int sin terminador NUL en campo '{field_name}'")
                 rel_end = end - sym_start
                 s, had_err = _decode_utf8(bytes(buf[pos:rel_end]))
                 bad_utf8 = bad_utf8 or had_err
@@ -616,14 +654,14 @@ def _parse_mixed_symbols(
                 pos += 8
                 end = mm.find(b"\x00", sym_start + pos, sym_start + sym_len)
                 if end == -1:
-                    raise ValueError(f"Dual float sin terminador NUL en campo '{field_name}'")
+                    raise QvdCorruptError(f"Dual float sin terminador NUL en campo '{field_name}'")
                 rel_end = end - sym_start
                 s, had_err = _decode_utf8(bytes(buf[pos:rel_end]))
                 bad_utf8 = bad_utf8 or had_err
                 pos = rel_end + 1
                 items.append((6, (vf, s)))
             else:
-                raise ValueError(f"Tag QVD desconocido ({tag}) en campo '{field_name}'")
+                raise QvdCorruptError(f"Tag QVD desconocido ({tag}) en campo '{field_name}'")
     finally:
         buf.release()
     return items, tag_counts
@@ -633,7 +671,10 @@ def prepare_symbol_column(
     mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader, check: Optional[Callable[[], None]] = None
 ) -> PreparedColumn:
     """Columna lista para leer un campo, con las fechas fuera de rango vacías. Ver `_read_symbols`."""
-    return _drop_bad_dates(_read_symbols(mm, header, fh, check))
+    try:
+        return _drop_bad_dates(_read_symbols(mm, header, fh, check))
+    except struct.error as exc:
+        raise QvdCorruptError(f"La tabla de valores del campo «{fh.name}» está cortada: {exc}") from exc
 
 
 def _read_symbols(

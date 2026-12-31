@@ -17,8 +17,9 @@ import numpy as np
 
 import analisis
 import conversor_qvd as cqvd
+import escritores
 import filtros
-from filtros import TEXTO, Condition, FilterError
+from filtros import FECHA, NUMERO, TEXTO, Condition, FilterError
 
 ERROR, WARNING = "error", "aviso"
 SEVERITIES = {ERROR: "Error", WARNING: "Aviso"}
@@ -33,6 +34,7 @@ CHECKS: dict[str, list[tuple[str, str]]] = {
 CHECKS[TEXTO] += [(LENGTH, "tiene de largo"), (MAX_LENGTH, "tiene de largo hasta")]
 TODAY = "hoy"
 EXAMPLES = 5
+ROWS = 1000  # filas que no cumplen de las que se guarda el número, para mostrarlas
 # Resultado de una regla.
 OK, FAILED_ERROR, FAILED_WARNING, NOT_CHECKED = "ok", ERROR, WARNING, "sin_comprobar"
 STATE_LABELS = {OK: "Cumple", FAILED_ERROR: "Error", FAILED_WARNING: "Aviso", NOT_CHECKED: "Sin comprobar"}
@@ -49,10 +51,12 @@ class Rule:
     exact: bool = False
     severity: str = ERROR
 
-    def condition(self) -> Condition:
-        """La regla como condición, con «hoy» reemplazado por la fecha del día."""
-        today = f"{datetime.date.today():%d/%m/%Y}"
-        values = [today if v.strip().lower() == TODAY else v for v in (self.value, self.value2)]
+    def condition(self, kind: str = FECHA) -> Condition:
+        """La regla como condición. En un campo de fecha, «hoy» es la fecha del día; en los demás, un texto más."""
+        values = [self.value, self.value2]
+        if kind == FECHA:
+            today = f"{datetime.date.today():%d/%m/%Y}"
+            values = [today if v.strip().lower() == TODAY else v for v in values]
         return Condition(self.field, self.check, values[0], values[1], self.exact)
 
 
@@ -63,6 +67,7 @@ class Result:
     failed: int = 0  # filas que no cumplen
     examples: list[tuple[Any, int]] = field(default_factory=list)  # valores que no cumplen y sus filas
     problem: str = ""  # por qué no se pudo comprobar
+    rows: Optional[np.ndarray] = None  # números de las primeras `ROWS` filas que no cumplen
 
     @property
     def state(self) -> str:
@@ -118,7 +123,19 @@ def _check_rule(rule: Rule, kind: str) -> None:
     if rule.check in _LENGTHS:
         _length_limit(rule)
     elif rule.check not in NO_VALUE:
-        filtros._check_value(rule.condition(), kind)
+        filtros._check_value(rule.condition(kind), kind)
+
+
+def _check_without_data(rule: Rule, kind: str) -> None:
+    """Un campo vacío no dice de qué tipo es: la regla vale si está bien escrita para alguno."""
+    problem: Optional[FilterError] = None
+    for option in dict.fromkeys((kind, NUMERO, FECHA, TEXTO)):
+        if rule.check in dict(CHECKS[option]):
+            try:
+                return _check_rule(rule, option)
+            except FilterError as exc:
+                problem = problem or exc
+    raise problem or FilterError("No se reconoce la regla: elegí otra.")
 
 
 def describe(rule: Rule, kind: str = TEXTO) -> str:
@@ -142,6 +159,29 @@ def describe(rule: Rule, kind: str = TEXTO) -> str:
     return text + (" (exacto)" if rule.exact else "")
 
 
+def reason(rule: Rule, value: Any) -> str:
+    """Por qué `value` no cumple la regla."""
+    dated = isinstance(value, datetime.date)
+    low, high = rule.value.strip(), rule.value2.strip()
+    below, above = ("Anterior a", "Posterior a") if dated else ("Menor que", "Mayor que")
+    if rule.check == "between":
+        cond = rule.condition(FECHA if dated else NUMERO)
+        if dated:
+            day = value.date() if isinstance(value, datetime.datetime) else value
+            return f"{below} {low}" if day < filtros.parse_date(cond.value) else f"{above} {high}"
+        return f"{below} {low}" if value < filtros.parse_number(cond.value) else f"{above} {high}"
+    if rule.check in _LENGTHS:
+        n = len(str(value))
+        return f"Tiene {cqvd.format_number(n)} {'carácter' if n == 1 else 'caracteres'}"
+    return {
+        NOT_EMPTY: "Está vacío", UNIQUE: "Se repite", "in": "No está en la lista", "ge": f"{below} {low}", "le": f"{above} {low}",
+        "gt": f"No es posterior a {low}" if dated else f"No es mayor que {low}",
+        "lt": f"No es anterior a {low}" if dated else f"No es menor que {low}",
+        "eq": f"Distinto de {low}", "ne": f"Igual a {low}", "contains": f"No contiene «{low}»",
+        "starts": f"No empieza con «{low}»", "ends": f"No termina con «{low}»",
+    }.get(rule.check, "No cumple")
+
+
 # ============================================================================
 # Comprobación
 # ============================================================================
@@ -151,26 +191,27 @@ def _symbol_lengths(col: cqvd.PreparedColumn, cancelled: Callable[[], bool]) -> 
     if col.storage_kind == "fallback_list":
         return np.array([len(v or "") for v in col.fallback_values], dtype=np.int64)
     ones = np.ones(len(col.str_offsets) - 1, dtype=np.int64)
-    parts = [np.asarray(lengths, dtype=np.int64) for lengths, _ in analisis._text_lengths(col, ones, cancelled, lambda _n: None)]
+    parts = [np.asarray(lengths, dtype=np.int64) for lengths, _, _ in analisis._text_lengths(col, ones, cancelled, lambda _n: None)]
     return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
 
 
 def _failing(
-    rule: Rule, col: cqvd.PreparedColumn, counts: np.ndarray, blank: np.ndarray,
+    rule: Rule, col: cqvd.PreparedColumn, counts: np.ndarray, blank: np.ndarray, same: Optional[np.ndarray],
     cancelled: Callable[[], bool], progress: Callable[[float], None],
 ) -> Optional[np.ndarray]:
     """Qué valores distintos no cumplen. None si se canceló."""
     if rule.check == NOT_EMPTY:
         return blank
     if rule.check == UNIQUE:
-        return (counts > 1) & ~blank
+        rows = analisis.merge_counts(counts, same)
+        return ((rows if same is None else rows[same]) > 1) & ~blank
     if rule.check in _LENGTHS:
         lengths = _symbol_lengths(col, cancelled)
         if cancelled():
             return None
         limit = _length_limit(rule)
         return ((lengths != limit) if rule.check == LENGTH else (lengths > limit)) & ~blank
-    marks = filtros.condition_marks(col, rule.condition(), cancelled, progress)
+    marks = filtros.condition_marks(col, rule.condition(filtros._real_kind(col)), cancelled, progress)
     return None if marks is None else ~marks[:-1] & ~blank
 
 
@@ -198,6 +239,7 @@ def check_file(
     fields = [by_name[name] for name in pending]
     counts = {fh.name: np.zeros(max(fh.no_of_symbols, 0), dtype=np.int64) for fh in fields}
     nulls = dict.fromkeys(counts, 0)
+    failing: list[tuple[Result, np.ndarray]] = []  # valores distintos que no cumplen; al final, si tampoco los nulos
     with Path(qvd_path).open("rb") as fp:
         mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
         try:
@@ -210,16 +252,16 @@ def check_file(
                     nulls[fh.name] += analisis._count_values(cqvd.unpack_field_indices(rec, fh), fh, counts[fh.name])
                 seen += len(rec)
                 del rec
-                progress(0.3 * seen / max(1, hdr.no_of_records), "contando valores")
+                progress(0.25 * seen / max(1, hdr.no_of_records), "contando valores")
             for i, fh in enumerate(fields):
                 if cancelled():
                     return None
-                base, width = 0.3 + 0.7 * i / len(fields), 0.7 / len(fields)
+                base, width = 0.25 + 0.65 * i / len(fields), 0.65 / len(fields)
                 progress(base, fh.name)
                 col = cqvd.prepare_symbol_column(mm, hdr, fh)
                 try:
                     finished = _check_field(
-                        col, pending[fh.name], counts[fh.name], nulls[fh.name], cancelled,
+                        col, pending[fh.name], counts[fh.name], nulls[fh.name], failing, cancelled,
                         lambda f, base=base, width=width, name=fh.name: progress(base + width * f, name),
                     )
                 finally:
@@ -227,14 +269,50 @@ def check_file(
                     del col
                 if not finished:
                     return None
+            if not _find_failing_rows(mm, hdr, by_name, failing, cancelled, progress):
+                return None
         finally:
             analisis._close_map(mm)
     progress(1.0, "")
     return report
 
 
+def _find_failing_rows(
+    mm: mmap.mmap, hdr: cqvd.QvdHeader, by_name: dict[str, cqvd.QvdFieldHeader], failing: list[tuple[Result, np.ndarray]],
+    cancelled: Callable[[], bool], progress: Callable[[float, str], None],
+) -> bool:
+    """Las primeras filas que no cumplen cada regla. Deja de leer cuando ya tiene las que hacen falta."""
+    found: list[list[np.ndarray]] = [[] for _ in failing]
+    missing = [min(ROWS, res.failed) for res, _marks in failing]
+    seen = 0
+    for rec in analisis._index_blocks(mm, hdr):
+        if cancelled():
+            del rec
+            return False
+        if not any(missing):
+            del rec
+            break
+        read: dict[str, np.ndarray] = {}
+        for i, (res, marks) in enumerate(failing):
+            if not missing[i]:
+                continue
+            name = res.rule.field
+            if name not in read:
+                ix = cqvd.unpack_field_indices(rec, by_name[name])
+                read[name] = np.where(ix < 0, -1, ix)  # -1 es la última posición: la de los nulos
+            rows = np.flatnonzero(marks[read[name]])[: missing[i]]
+            missing[i] -= rows.size
+            found[i].append(rows + seen)
+        seen += len(rec)
+        del rec
+        progress(0.9 + 0.1 * seen / max(1, hdr.no_of_records), "buscando las filas")
+    for (res, _marks), parts in zip(failing, found):
+        res.rows = np.concatenate(parts).astype(np.int64) if parts else np.empty(0, dtype=np.int64)
+    return True
+
+
 def _check_field(
-    col: cqvd.PreparedColumn, results: list[Result], counts: np.ndarray, nulls: int,
+    col: cqvd.PreparedColumn, results: list[Result], counts: np.ndarray, nulls: int, found: list[tuple[Result, np.ndarray]],
     cancelled: Callable[[], bool], progress: Callable[[float], None],
 ) -> bool:
     name = col.header.name
@@ -246,14 +324,23 @@ def _check_field(
         if marks is None:
             return False
         blank = marks[:-1]
+    # Solo hace falta para contar repetidos y para no mostrar dos veces el mismo ejemplo.
+    same = None if no_data else analisis.same_values(col)
     for i, res in enumerate(results):
         res.kind = kind
         if no_data:  # sin valores, solo puede fallar «no está vacío»
+            try:
+                _check_without_data(res.rule, kind)
+            except FilterError as exc:
+                res.problem = str(exc)
+                continue
             res.failed = nulls if res.rule.check == NOT_EMPTY else 0
+            if res.failed:
+                found.append((res, np.append(blank, True)))
             continue
         try:
             _check_rule(res.rule, kind)
-            failing = _failing(res.rule, col, counts, blank, cancelled, lambda f, i=i: progress((i + f) / len(results)))
+            failing = _failing(res.rule, col, counts, blank, same, cancelled, lambda f, i=i: progress((i + f) / len(results)))
         except FilterError as exc:
             res.problem = str(exc)
             continue
@@ -261,7 +348,10 @@ def _check_field(
             return False
         bad = np.where(failing, counts, 0)
         res.failed = int(bad.sum()) + (nulls if res.rule.check == NOT_EMPTY else 0)
+        if res.failed:
+            found.append((res, np.append(failing, res.rule.check == NOT_EMPTY)))
         if res.rule.check != NOT_EMPTY and res.failed:
+            bad = analisis.merge_counts(bad, same)
             best = analisis.top_indices(bad, EXAMPLES)
             res.examples = [(v, int(bad[k])) for v, k in zip(analisis.read_values(col, best, 120), best)]
     return not cancelled()
@@ -345,7 +435,7 @@ def export_html(reports: list[Report], out_path: Path, examples: bool = True) ->
             f"<th>Detalle</th>{last}</tr></thead><tbody>\n" + "\n".join(body) + "\n</tbody></table></div>"
         )
     when = max((r.when for r in reports), default=datetime.datetime.now())
-    Path(out_path).write_text(
+    page = (
         f"""<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8"><title>Informe de calidad</title>
 <style>
@@ -368,9 +458,10 @@ td.sin_comprobar {{ color: #3D4843; background: #E9ECEA; }}
 que conviene revisar. Las filas vacías solo cuentan en la regla «no está vacío».</p>
 {chr(10).join(parts)}
 </body></html>
-""",
-        encoding="utf-8",
+"""
     )
+    with escritores.saving(out_path) as fp:
+        fp.write(page)
 
 
 # ============================================================================

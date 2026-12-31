@@ -188,11 +188,13 @@ actual.rules = [
 w._refresh_extra_views()
 w.btn_check.click()
 t.esperar(lambda: w._detect_worker is None)
-fila = w.quality_panel.rows[1]
+panel_q = w.quality_panel
+panel_q.edit(1)
+t.esperar(lambda: w._rows_worker is None and panel_q.rows_view.table.rowCount() > 0)
 guardar(w, "23_calidad", [
-    w.view_buttons[gui.QUALITY_VIEW], w.btn_add_rule, w.btn_suggest, w.btn_check, fila.cmb_severity, fila.lbl_result,
-    w.btn_quality_report,
-], recorte=arriba(w, 520))
+    w.view_buttons[gui.QUALITY_VIEW], panel_q.cards_box, w.btn_add_rule, w.btn_suggest, w.btn_check, panel_q.table,
+    panel_q.editor.cmb_severity, panel_q.rows_view, w.btn_quality_report,
+])
 actual.rules = []
 w.tbl_files.selectRow(0)
 ver(w, gui.PREVIEW_VIEW)
@@ -226,7 +228,6 @@ guardar(w, "25_salida", [w.view_buttons[gui.OUTPUT_VIEW], w.tbl_output], recorte
 w._rename_field(1, "")
 w.act_export_all.trigger()
 ver(w, gui.FILTER_VIEW)
-w.resize(1260, 640)
 condicion("FECHA_ALTA", "gt", "01/01/2021")
 condicion("DESCRIPCION", "contains", "clasico")
 condicion("PRECIO", "gt", "50000")
@@ -234,11 +235,12 @@ panel = w.filter_panel
 panel.cmb_mode.setCurrentIndex(panel.cmb_mode.findData("formula"))
 panel.txt_formula.setText("1 Y NO (2 O 3)")
 w.btn_count.click()
-t.esperar(lambda: w._detect_worker is None)
+t.esperar(lambda: w._detect_worker is None and w._rows_worker is None and panel.rows_view.table.rowCount() > 0)
+panel.edit(1)
 guardar(w, "17_filtrar", [
-    w.view_buttons[gui.FILTER_VIEW], w.btn_add_condition, panel.rows[1], panel.w_combine, w.btn_count, panel.lbl_status,
+    w.view_buttons[gui.FILTER_VIEW], panel.cards_box, w.btn_add_condition, w.btn_count, panel.table, panel.editor,
+    panel.w_combine, panel.rows_view,
 ])
-w.resize(1260, 840)
 panel.clear_conditions()
 w.tbl_files.selectRow(1)
 ver(w, gui.FIELDS_VIEW)
@@ -392,13 +394,13 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="1.5.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="1.6.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 
 
 w.resize(1260, 840)
-w.update_notice.show_version("1.5.0")
+w.update_notice.show_version("1.6.0")
 guardar(w, "21_aviso", [w.update_notice], recorte=QRect(0, 0, 1260, 100))
 
 
@@ -434,6 +436,7 @@ panel.set_sql("SELECT c.CATEGORIA, count(*) AS PRODUCTOS, avg(p.PRECIO) AS PRECI
 panel.btn_run.click()
 t.esperar(lambda: w._detect_worker is None)
 assert panel.results.rowCount() == 8, panel.lbl_status.text()
+panel.tree.expandAll()  # empiezan cerradas, y la guía explica los íconos de los campos
 guardar(w, "20_consultar", [
     panel.tree, panel.cmb_rows, panel.btn_examples, panel.btn_run, panel.lbl_status, panel.results, panel.btn_convert,
     panel.btn_export,
@@ -463,6 +466,29 @@ guardar(w, "28_consulta_resultado", [
     w.btn_show_sql, (w.lbl_result_msg, w.lbl_result_msg.rect()), w.txt_result_sql, w.tbl_batch,
 ])
 restaurar(w, real)
+w.close()
+
+# 29 y 30 · Recorrido guiado
+w = t.ventana(W / "out29")
+gui.recorrido.Overlay.DURATION = 0
+w.start_tour()
+recorrido = w._tour
+recorrido.window.resize(w.size())
+for i, paso in enumerate(recorrido.steps):
+    t.esperar(lambda: recorrido.bubble.btn_next.isEnabled())
+    pausa(8)
+    nombre = {"Calidad": "29_recorrido", "Los archivos generados": "30_recorrido_final"}.get(paso.title)
+    if nombre:
+        real = ocultar_rutas(recorrido.window)
+        pausa()
+        recorrido.window.grab().save(str(OUT / f"{nombre}.png"))
+        print("captura", nombre)
+        restaurar(recorrido.window, real)
+    if paso.title == "Los archivos generados":
+        break
+    recorrido.bubble.btn_next.click()
+recorrido.stop()
+t.esperar(lambda: w._tour is None)
 w.close()
 
 # 10 · Ayuda

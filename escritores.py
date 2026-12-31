@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import struct
 import time
@@ -9,8 +10,9 @@ import zipfile
 import zlib
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional, TextIO
 
 import pyarrow as pa
 import pyarrow.csv as pacsv
@@ -37,6 +39,31 @@ def replace_file(source: Path, target: Path, wait: float = 3.0) -> None:
             if time.monotonic() >= limit:
                 raise
             time.sleep(0.1)
+
+
+class ProtectedFileError(OSError):
+    """El destino elegido es un QVD: los originales no se modifican nunca."""
+
+
+def protect_qvd(path: Path) -> None:
+    """Frena antes de escribir sobre un QVD. Windows ignora los puntos y espacios del final del nombre."""
+    name = Path(path).name
+    if name.split(":")[0].rstrip(" .").lower().endswith(".qvd"):
+        raise ProtectedFileError(errno.EPERM, f"{name} es un archivo QVD y no se puede reemplazar. Elegí otro nombre.")
+
+
+@contextmanager
+def saving(path: Path, newline: Optional[str] = None, encoding: str = "utf-8") -> Iterator[TextIO]:
+    """Guarda un texto. El archivo anterior se reemplaza recién cuando el nuevo está completo, y nunca si es un QVD."""
+    path = Path(path)
+    protect_qvd(path)
+    partial = path.with_name(f"{path.name}.parcial")
+    try:
+        with partial.open("w", newline=newline, encoding=encoding) as fp:
+            yield fp
+        replace_file(partial, path, wait=0.5)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def normalize_csv_delimiter(sep: str) -> str:

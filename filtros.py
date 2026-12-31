@@ -238,6 +238,17 @@ def _check_value(cond: Condition, kind: str) -> None:
         raise FilterError("El segundo valor es menor que el primero.")
 
 
+def condition_problem(cond: Condition, kinds: dict[str, str]) -> str:
+    """Qué le falta o qué tiene mal una condición ('' si se puede aplicar)."""
+    if cond.field not in kinds:
+        return f"El campo «{cond.field}» no existe en el archivo."
+    try:
+        _check_value(cond, kinds[cond.field])
+    except FilterError as exc:
+        return str(exc)
+    return ""
+
+
 def validate(rf: RowFilter, kinds: dict[str, str]) -> None:
     """Lanza FilterError, con el número de condición, si el filtro no se puede aplicar."""
     for i, cond in enumerate(rf.conditions, start=1):
@@ -440,8 +451,12 @@ def find_rows(
     column: Callable[[str], cqvd.PreparedColumn],
     cancelled: Callable[[], bool] = lambda: False,
     progress: Callable[[float, str], None] = lambda _f, _t: None,
+    each: Optional[list[int]] = None,
 ) -> Optional[np.ndarray]:
-    """Números de las filas que cumplen, en orden. `column` entrega el campo preparado. None si se canceló."""
+    """Números de las filas que cumplen, en orden. `column` entrega el campo preparado. None si se canceló.
+
+    `each` recibe cuántas filas cumplen cada condición por separado.
+    """
     tree = _tree(rf)
     by_name = {fh.name: fh for fh in header.fields}
     marks: list[np.ndarray] = []
@@ -464,6 +479,8 @@ def find_rows(
     n, size = header.no_of_records, header.record_byte_size
     dtype = np.uint32 if n < 2**32 else np.int64
     parts: list[np.ndarray] = []
+    if each is not None:
+        each[:] = [0] * total
     for start in range(0, n, _BLOCK_ROWS):
         if cancelled():
             return None
@@ -484,6 +501,8 @@ def find_rows(
                     raise cqvd.QvdCorruptError(f"Índice fuera de rango en '{cond.field}'.")
                 ix = per_field[cond.field] = np.where(ix < 0, -1, ix)
             row_marks.append(found[ix])  # -1 es la última posición: la de los nulos
+            if each is not None:
+                each[len(row_marks) - 1] += int(np.count_nonzero(row_marks[-1]))
         parts.append((np.flatnonzero(_combine(tree, row_marks)) + start).astype(dtype))
         del rec
         progress(0.8 + 0.2 * (start + rows) / n, "Recorriendo las filas")
@@ -495,8 +514,9 @@ def count_rows(
     rf: RowFilter,
     cancel_event: Optional[threading.Event] = None,
     progress: Callable[[float, str], None] = lambda _f, _t: None,
+    each: Optional[list[int]] = None,
 ) -> Optional[np.ndarray]:
-    """Abre el QVD en modo lectura y devuelve las filas que cumplen (None si se canceló)."""
+    """Abre el QVD en modo lectura y devuelve las filas que cumplen (None si se canceló). `each`: ver `find_rows`."""
     header = cqvd.parse_qvd_header(Path(qvd_path))
     validate(rf, {fh.name: _loose_kind(rf, fh.name) for fh in header.fields})
     fields = {fh.name: fh for fh in header.fields}
@@ -514,7 +534,7 @@ def count_rows(
                     cols[name] = cqvd.prepare_symbol_column(mm, header, fields[name])
                 return cols[name]
 
-            return find_rows(mm, header, rf, column, cancelled, progress)
+            return find_rows(mm, header, rf, column, cancelled, progress, each)
         finally:
             cqvd.release_prepared_columns(list(cols.values()))
             try:
@@ -575,6 +595,22 @@ def describe(rf: RowFilter, kinds: Optional[dict[str, str]] = None, values: bool
     elif len(rf.conditions) > 1:
         lines.append("Se cumplen todas" if rf.mode == "all" else "Se cumple alguna")
     return lines
+
+
+def explain(rf: RowFilter, kinds: Optional[dict[str, str]] = None) -> str:
+    """El filtro completo en una oración. Lanza FilterError si la fórmula no se entiende."""
+
+    def words(node: tuple) -> str:
+        kind = node[0]
+        if kind == "cond":
+            cond = rf.conditions[node[1]]
+            return describe_condition(cond, (kinds or {}).get(cond.field, TEXTO))
+        if kind == "not":
+            return f"no se cumple que ({words(node[1])})"
+        parts = [f"({words(n)})" if n[0] in ("and", "or") and n[0] != kind else words(n) for n in node[1:]]
+        return (" y además " if kind == "and" else " o bien ").join(parts)
+
+    return f"Se incluyen las filas en las que {words(_tree(rf))}."
 
 
 def summary(rf: RowFilter, kinds: Optional[dict[str, str]] = None) -> str:

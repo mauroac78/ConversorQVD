@@ -102,8 +102,26 @@ CUERPO = f"""
       "<b>El triángulo</b> oculta la lista y deja más lugar para las tablas. Con otro clic, vuelve. También podés cambiarle el "
       "ancho arrastrando su borde derecho.",
       "<b>Recetas:</b> guarda la configuración para repetirla. Mirá <a href='#recetas'>Repetir una conversión</a>.",
-      "<b>Ayuda:</b> un resumen de cómo se usa y la búsqueda de versiones nuevas.",
+      "<b>Ayuda:</b> un resumen de cómo se usa, el <a href='#recorrido'>recorrido guiado</a> y la búsqueda de versiones nuevas.",
   )}
+
+  <h3 id="recorrido">El recorrido guiado</h3>
+  <p>La primera vez que abrís la aplicación, te ofrece un recorrido. Muestra cada paso con carteles y flechas, desde agregar
+  los archivos hasta los que se generan. Si elegís <b>Ahora no</b>, queda en <b>Ayuda → Recorrido guiado</b>. En
+  <b>Ayuda → Recorrido por sección</b> podés ver solo una parte.</p>
+  {img("29_recorrido", "Un paso del recorrido: el cartel explica la parte iluminada.")}
+  <table class="etiquetas">
+    <tr><td><b>Consejo</b></td><td>Verde. Explica para qué sirve algo y cómo se usa.</td></tr>
+    <tr><td><b>Atención</b></td><td>Amarillo. Avisa algo que conviene saber, porque cambia el resultado.</td></tr>
+    <tr><td><b>Cuidado</b></td><td>Rojo. Señala lo que puede hacerte perder lo que preparaste, reemplazar un archivo o llevarte a un número
+    equivocado.</td></tr>
+  </table>
+  <p>La sección y la vista en las que está cada paso se ven en blanco, y el cartel también las nombra.</p>
+  <p>Avanzá con <b>Siguiente</b> y volvé con <b>Anterior</b>, o usá las flechas del teclado. Con <b>Salir</b> o <b>Esc</b> lo
+  terminás en cualquier momento.</p>
+  {img("30_recorrido_final", "Cerca del final, los archivos que se acaban de generar.")}
+  <div class="nota ok"><b>Es una práctica.</b> Usa archivos inventados, en una ventana aparte: tu lista y tus opciones no
+  cambian. La conversión es real, y al terminar se borra todo lo que se generó.</div>
 </section>
 
 <section id="paso1">
@@ -115,8 +133,8 @@ CUERPO = f"""
       "<b>Incluir:</b> destildá un archivo para dejarlo en la lista sin convertirlo.",
       "<b>Subcarpetas:</b> si la tildás antes de usar <i>Carpeta…</i>, también se buscan archivos dentro de las "
       "carpetas que estén adentro.",
-      "<b>Quitar</b> saca de la lista el archivo seleccionado, y <b>Vaciar lista</b> los saca a todos. Ninguno de los "
-      "dos borra archivos de tu computadora.",
+      "<b>Quitar</b> saca de la lista el archivo seleccionado, y <b>Vaciar lista</b> los saca a todos. Si preparaste "
+      "filtros, limpiezas o reglas, pregunta antes y dice qué se pierde. Ninguno de los dos borra archivos de tu computadora.",
       "<b>Totales:</b> cuántos archivos cargaste, cuántos se van a convertir, cuántos tienen un filtro y cuántas filas suman.",
       "<b>Configuración por archivo:</b> qué va a salir de cada uno. En <b>Cambios</b> se anota lo que le hayas modificado. "
       "Con doble clic se abre en <b>Preparar salida</b>.",
@@ -148,7 +166,7 @@ CUERPO = f"""
   <table class="etiquetas">
     <tr><td><b>Números</b></td><td>Mínimo, mediana, promedio, máximo, ceros y negativos.</td></tr>
     <tr><td><b>Fechas</b></td><td>Primera y última fecha, en Mínimo y Máximo.</td></tr>
-    <tr><td><b>Textos</b></td><td>Largo del texto más corto y del más largo, en caracteres, y textos vacíos.</td></tr>
+    <tr><td><b>Textos</b></td><td>Largo del texto más corto y del más largo, en caracteres, y textos vacíos (sin caracteres o solo con espacios).</td></tr>
     <tr><td><b>Todos</b></td><td>Valores distintos, nulos y el valor que más se repite.</td></tr>
   </table>
   <h3>Los gráficos de un campo</h3>
@@ -212,19 +230,25 @@ CUERPO = f"""
   {img("17_filtrar", "Productos dados de alta después del 01/01/2021, salvo los clásicos y los de más de 50.000.")}
   {leyenda(
       "<b>Filtrar</b> abre las condiciones del archivo seleccionado.",
+      "<b>Tarjetas:</b> cuántas filas tiene el archivo, cuántas cumplen el filtro y cuántas quedan fuera.",
       "<b>+ Condición</b> agrega una. Podés poner todas las que necesites.",
-      "Cada condición tiene una columna, una comparación y un valor. Los textos no distinguen mayúsculas ni acentos: "
-      "<i>clasico</i> encuentra <i>Clásico</i>. Para que los distinga, tildá <b>Exacta</b>.",
-      "<b>Exportar las filas que cumplen:</b> todas las condiciones, alguna, o una fórmula con sus números. Aparece cuando hay más de una.",
-      "<b>Contar filas</b> calcula cuántas cumplen, sin convertir. Después, <b>Vista de salida</b> muestra las primeras.",
-      "El <b>resultado</b> del conteo. Si falta corregir algo, también se avisa acá.",
+      "<b>Contar filas</b> calcula cuántas cumplen, sin convertir.",
+      "<b>Condiciones:</b> están numeradas, y <b>Cumplen</b> dice cuántas filas cumple cada una por sí sola.",
+      "<b>Editar condición:</b> campo, comparación y valor de la elegida en la tabla. Los textos no distinguen mayúsculas ni "
+      "acentos: <i>clasico</i> encuentra <i>Clásico</i>. Para que los distinga, tildá <b>Coincidencia exacta</b>.",
+      "<b>Combinar:</b> todas las condiciones, alguna, o una fórmula con sus números. Aparece cuando hay más de una. Debajo "
+      "se explica en palabras qué filas se incluyen.",
+      "<b>Filas incluidas:</b> las primeras que cumplen, con los valores originales. <b>Ver salida preparada</b> las muestra "
+      "con los campos y las limpiezas elegidos.",
   )}
   <table class="etiquetas">
     <tr><td><b>1 Y 2</b></td><td>Se cumplen las dos.</td></tr>
     <tr><td><b>1 O 2</b></td><td>Se cumple al menos una.</td></tr>
     <tr><td><b>NO 1</b></td><td>No se cumple. Incluye las filas donde ese campo está vacío.</td></tr>
     <tr><td><b>1 Y NO (2 O 3)</b></td><td>Se cumple la primera, y ninguna de las otras dos.</td></tr>
-    <tr><td><b>Fechas</b></td><td><i>Es posterior a</i> no incluye ese día; <i>desde</i> y <i>hasta</i>, sí.</td></tr>
+    <tr><td><b>Fechas</b></td><td>Al hacer clic se abre un calendario, y también podés escribir: las barras se ponen solas.
+        Para el 31/12/2024, escribí 31122024.
+        <i>Es posterior a</i> no incluye ese día; <i>desde</i> y <i>hasta</i>, sí.</td></tr>
     <tr><td><b>Está en la lista</b></td><td>Para pegar muchos valores juntos, por ejemplo una columna de Excel.</td></tr>
   </table>
   <div class="nota ok">El archivo que se genera termina en <b>_filtrado</b>, por ejemplo
@@ -314,7 +338,8 @@ CUERPO = f"""
     <li><b>Archivos procesados:</b> los marcados en la lista, con los campos, nombres, filtros y limpiezas de <b>Preparar
     salida</b>.</li>
     <li><b>Consulta:</b> el resultado completo de la última consulta que ejecutaste en <b>Consultar</b>.</li>
-    <li><b>Archivos originales:</b> toda la lista, aunque no estén marcados, con todas las filas y los campos. Si los
+    <li><b>Archivos originales:</b> los mismos marcados, pero sin ningún cambio: con todas las filas y los campos, sin
+    filtros ni limpiezas. Si los
     convertís junto con los procesados, llevan <code>_original</code> en el nombre.</li>
   </ul>
   <p>Si hay un filtro o una consulta larga, la cantidad de filas puede tardar un poco en aparecer. Podés convertir sin
@@ -425,9 +450,10 @@ CUERPO = f"""
       "<b>Resumen del lote:</b> una fila por cada elemento convertido, con su estado y su filtro, si tiene. Aparece cuando convertís más de uno. Un clic "
       "en una fila muestra ese archivo; doble clic abre sus columnas.",
       "<b>Resumen</b> del proceso, y abajo, la carpeta donde quedó guardado.",
-      "<b>Volver a configuración:</b> regresa a <b>Convertir</b>, con los mismos archivos, por ejemplo para "
+      "<b>Volver a Convertir:</b> regresa a <b>Convertir</b>, con los mismos archivos, por ejemplo para "
       "convertirlos a otro formato.",
-      "<b>Nuevo lote:</b> vacía la lista para empezar con otros archivos. Conserva la carpeta y el formato elegidos.",
+      "<b>Nuevo lote:</b> vacía la lista para empezar con otros archivos. Si preparaste algo, pregunta antes. Conserva la carpeta y "
+      "el formato elegidos.",
   )}
 
   <h3>El resultado de una consulta</h3>
@@ -440,7 +466,7 @@ CUERPO = f"""
       "En el <b>Resumen del lote</b>, la columna <b>Filtro</b> lo dice para cada elemento. Si no entra, dejá el mouse encima "
       "para leerlo completo.",
   )}
-  <p>Figura <i>Sin verificar</i> porque no hay un QVD contra el cual comparar una consulta.</p>
+  <p>Figura <i>No aplica</i> porque no hay un QVD contra el cual comparar una consulta.</p>
 
   <h3>El detalle de cada columna</h3>
   <p>En la pestaña <b>Tabla de campos</b> está la descripción de cada columna del archivo elegido:</p>
@@ -449,7 +475,7 @@ CUERPO = f"""
       "<b>Tamaño salida:</b> cuánto ocupa el archivo nuevo y cuánto se redujo respecto del original.",
       "<b>Verificación:</b> <i>Correcta</i> significa que la copia coincide con el original. Debajo dice cuántas "
       "filas se compararon, y el título, si fue una <b>muestra</b> o <b>todas las filas</b>.",
-      "<b>Campos _LIMPIO:</b> cuántas columnas limpias se agregaron.",
+      "<b>Campos limpiados:</b> cuántas columnas limpias se agregaron.",
       "<b>Filtro:</b> escribí parte de un nombre o de un tipo para encontrar columnas rápido.",
       "<b>Tipo salida:</b> cómo quedó guardada cada columna en el archivo nuevo.",
       "<b>Tipo sugerido:</b> el tipo que mejor le quedaría según sus datos. Es solo una recomendación; no cambia "
@@ -569,13 +595,15 @@ CUERPO = f"""
   {img("23_calidad", "Reglas comprobadas sobre un archivo de productos.")}
   {leyenda(
       "<b>Calidad</b> abre las reglas del archivo seleccionado.",
+      "<b>Tarjetas:</b> cuántas reglas hay en cada estado. Al elegir una, la tabla muestra solo esas.",
       "<b>+ Regla</b> agrega una: elegí el campo, qué tiene que cumplir y el valor.",
-      "<b>Sugerir</b> propone algunas según los datos. Revisalas: que hoy se cumplan no significa que siempre tengan que "
-      "cumplirse.",
+      "<b>Sugerir…</b> propone algunas según los datos, para que elijas cuáles agregar. Que hoy se cumplan no significa que "
+      "siempre tengan que cumplirse.",
       "<b>Comprobar</b> revisa todas las filas del archivo, aunque haya un filtro.",
+      "<b>Reglas:</b> estado, filas que no cumplen y porcentaje. La elegida se edita al costado.",
       "<b>Si no se cumple:</b> elegí si es un error o un aviso.",
-      "<b>Resultado:</b> cuántas filas no cumplen y algunos ejemplos.",
-      "<b>Informe…</b> guarda todo en una página HTML. Destildá <b>Ejemplos en el informe</b> si no querés mostrar datos.",
+      "<b>Filas que no cumplen</b> la regla elegida, con el motivo. El botón abre hasta 1.000.",
+      "<b>Guardar informe…</b> guarda todo en una página HTML. Tildá <b>Incluir valores de ejemplo</b> solo si podés mostrar datos.",
   )}
   <h3>¿Error o aviso?</h3>
   <table class="etiquetas">
@@ -588,7 +616,7 @@ CUERPO = f"""
   <ul>
     <li>Las filas <b>vacías</b> solo cuentan en la regla <b>no está vacío</b>. Un texto con solo espacios se considera
     vacío.</li>
-    <li>En las fechas podés escribir <b>hoy</b>: siempre es la fecha en que se comprueba.</li>
+    <li>En las fechas podés escribir <b>hoy</b>, o elegir <b>Siempre «hoy»</b> en el calendario: es la fecha en que se comprueba.</li>
     <li>Las reglas se guardan en la <a href="#recetas">receta</a>, y así se repiten sobre el archivo del mes siguiente. Una
     receta con reglas se abre con la versión 1.1.0 o una posterior.</li>
     <li>También se pueden comprobar sin abrir la aplicación, con <code>ConversorQVD-consola.exe</code> y la opción
@@ -738,6 +766,30 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.5.0</span><time>31 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Recorrido guiado:</b> carteles con flechas que explican cada paso, con archivos inventados. Está en
+        <b>Ayuda</b>.</li>
+        <li><b>Pregunta antes de perder trabajo:</b> al quitar archivos, vaciar la lista o empezar un lote nuevo, dice qué se
+        va a perder.</li>
+        <li><b>Calidad más clara:</b> tarjetas con el estado de las reglas, y las filas que no cumplen a la vista, con el
+        motivo.</li>
+        <li><b>Sugerir…</b> muestra las reglas propuestas para que elijas cuáles agregar.</li>
+        <li><b>Filtrar con recuentos:</b> cuántas filas cumplen, cuántas quedan fuera y cuántas cumple cada condición. La
+        combinación se explica en palabras.</li>
+        <li><b>Resultados:</b> ya no muestra el detalle de otro archivo cuando el elegido no se convirtió.</li>
+        <li><b>Convertir:</b> el pie muestra el tamaño estimado de lo que se va a guardar.</li>
+        <li><b>Consultar:</b> un buscador de tablas y campos. Las tablas empiezan cerradas: se abren con la flecha.</li>
+        <li><b>Tipo de cada campo:</b> los desplegables de campos muestran si es número, texto o fecha.</li>
+        <li><b>Archivos originales:</b> se convierten los marcados en la lista. Antes iban todos.</li>
+        <li><b>Calendario:</b> en Filtrar y en Calidad, la fecha se elige o se escribe sin poner las barras.</li>
+        <li><b>Informe de calidad:</b> incluye valores de ejemplo solo si lo pedís.</li>
+        <li><b>Tus QVD no se pisan:</b> ninguna ventana de guardar acepta escribir sobre un archivo .qvd.</li>
+        <li><b>QVD regenerado:</b> si QlikView vuelve a escribir un archivo de la lista, se lee de nuevo solo.</li>
+        <li><b>Vacíos y repetidos:</b> Estadísticas, Filtrar y Calidad cuentan con el mismo criterio. Un texto con solo
+        espacios es vacío.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.4.1</span><time>31 de diciembre de 2026</time></header>
       <ul>
         <li><b>Actualizar no toca tus archivos:</b> si guardaste algo en la carpeta del programa, queda ahí. Si una
@@ -1045,13 +1097,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet, CSV o DuckDB, paso a paso.</p>
-  <span class="version">Versión 1.4.1</span>
+  <span class="version">Versión 1.5.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.4.1 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.5.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

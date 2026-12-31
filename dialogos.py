@@ -115,7 +115,6 @@ class FieldDialog(QDialog):
         lay.addWidget(self.lbl_error)
         buttons = QHBoxLayout()
         btn_reset = QPushButton("Restablecer")
-        btn_reset.setObjectName("GhostBtn")
         btn_reset.setToolTip("Vuelve al nombre original y al texto.")
         btn_reset.clicked.connect(self._reset)
         btn_cancel = QPushButton("Cancelar")

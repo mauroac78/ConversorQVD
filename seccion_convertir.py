@@ -35,9 +35,9 @@ DEFAULT_NAMES = ("consulta", "datos")
 SOURCES = (
     ("files", "Archivos procesados",
      "Los marcados en la lista, con los campos, filtros y limpiezas elegidos."),
-    ("query", "Consulta", "El resultado completo de la última, no solo las filas que se ven."),
+    ("query", "Consulta", "Todas las filas de la última, no solo las que se ven. Se ejecuta de nuevo al guardar."),
     ("originals", "Archivos originales",
-     "Toda la lista, marcados o no, con todas las filas y los campos."),
+     "Los marcados en la lista, sin ningún cambio: todas las filas y los campos, sin filtros ni limpiezas."),
 )
 QUERY_INFO = (
     "Al guardar, la consulta se ejecuta otra vez: si usa valores al azar o la hora actual, puede dar algo distinto. No hay "
@@ -300,9 +300,12 @@ class ConvertPage(ColumnsPage):
 
         self.w_csv_opts = QWidget()
         self.w_csv_opts.setObjectName("InlineOpts")
-        sep_lay = field(lbl_sep, self.cmb_csv_sep, self.txt_csv_sep_custom)
-        sep_lay.insertWidget(sep_lay.count() - 1, self.lbl_sep_error, 100)
-        self.w_csv_opts.setLayout(sep_lay)
+        sep_lay = QVBoxLayout(self.w_csv_opts)
+        sep_lay.setContentsMargins(0, 0, 0, 0)
+        sep_lay.setSpacing(4)
+        sep_lay.addLayout(field(lbl_sep, self.cmb_csv_sep, self.txt_csv_sep_custom))
+        self.lbl_sep_error.setVisible(False)
+        sep_lay.addWidget(self.lbl_sep_error)
         self.w_csv_opts2 = QWidget()
         self.w_csv_opts2.setObjectName("InlineOpts")
         csv_lay2 = QVBoxLayout(self.w_csv_opts2)
@@ -323,7 +326,6 @@ class ConvertPage(ColumnsPage):
         self.lbl_sep_check.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.btn_use_sep = QPushButton("")
         self.btn_scan_ctl = QPushButton("Detener revisión")
-        self.btn_scan_ctl.setObjectName("GhostBtn")
         check_lay.addWidget(self.lbl_sep_check, 1)
         check_lay.addWidget(self.btn_use_sep, 0, Qt.AlignTop)
         check_lay.addWidget(self.btn_scan_ctl, 0, Qt.AlignTop)
