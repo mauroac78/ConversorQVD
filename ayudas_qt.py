@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from PyQt5.QtCore import QEvent, QObject, QSize, Qt
-from PyQt5.QtGui import QColor, QFont, QPalette
+import os
+import subprocess
+from pathlib import Path
+
+from PyQt5.QtCore import QEvent, QObject, QSize, Qt, QUrl
+from PyQt5.QtGui import QColor, QDesktopServices, QFont, QPalette
 from PyQt5.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QScrollArea, QSizePolicy, QStyle, QWidget
 
 import tema
@@ -35,6 +39,20 @@ def set_hint_color(widget: QWidget) -> None:
     """Texto de ayuda opaco, para que se lea bien."""
     widget.installEventFilter(_HintColor(widget))
     _HintColor.apply(widget)
+
+
+def show_in_folder(path: Path) -> bool:
+    """Abre la carpeta con el archivo ya seleccionado. Si el archivo no está, solo la carpeta; False si tampoco está.
+
+    Con una ruta relativa o que no existe, el Explorador abre otra carpeta sin avisar: por eso se revisa antes.
+    """
+    path = Path(os.path.abspath(path))
+    if os.name == "nt" and path.exists():
+        # El Explorador no acepta la opción y la ruta como argumentos separados: va todo en un texto.
+        explorer = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "explorer.exe")
+        subprocess.Popen(f'"{explorer}" /select,"{path}"')
+        return True
+    return path.parent.is_dir() and QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
 
 class _WheelGuard(QObject):

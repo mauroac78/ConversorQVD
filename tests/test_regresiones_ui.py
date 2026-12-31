@@ -3125,11 +3125,21 @@ def test_consultar_con_filtros_en_pantalla(tmp: Path, chico: Path, grande: Path)
     w.tabs.setCurrentWidget(p)
     assert "con filtro" in p.tree.topLevelItem(0).text(0) and "ORDEN" in p.tree.topLevelItem(0).toolTip(0)
     assert not p.tree.topLevelItem(0).isExpanded(), "cambiar un filtro no rearma el árbol"
+
+    def marcados() -> list[str]:
+        rama = p.tree.topLevelItem(0)
+        return [rama.child(k).text(0) for k in range(rama.childCount()) if not rama.child(k).icon(2).isNull()]
+
+    dibujo = lambda: p.tree.topLevelItem(0).icon(0).pixmap(18, 16).toImage()
+    naranja = dibujo()
+    assert marcados() == ["ORDEN"] and "\nFiltro: ORDEN" in next(
+        p.tree.topLevelItem(0).child(k) for k in range(20) if p.tree.topLevelItem(0).child(k).text(0) == "ORDEN").toolTip(0)
     con_filtro = contar()
     assert 0 < con_filtro < FILAS and "Con el filtro de" in p.lbl_status.text(), p.lbl_status.text()
     assert p.lbl_status.property("estado") == "ok", "usar un filtro no es un problema"
     p.cmb_rows.setCurrentIndex(p.cmb_rows.findData(False))
     assert "con filtro" not in p.tree.topLevelItem(0).text(0) and "todas sus filas" in p.lbl_tables.text()
+    assert marcados() == [] and dibujo() != naranja, "con los originales, nada figura como filtrado"
     assert contar() == FILAS and "Sin aplicar filtros" in p.lbl_status.text(), p.lbl_status.text()
 
 
@@ -3142,7 +3152,8 @@ def test_convertir_resultado_de_consulta(tmp: Path, chico: Path, grande: Path) -
     (tmp / "sal").mkdir(exist_ok=True)
     p, page = w.query_panel, w.convert_page
     F, C = filtros.RowFilter, filtros.Condition
-    listo = lambda: esperar(lambda: w._detect_worker is None and w._estimate_worker is None and not w._estimate_timer.isActive())
+    listo = lambda: esperar(lambda: w._worker is None and w._detect_worker is None and w._estimate_worker is None
+                            and w._tally_worker is None and not w._estimate_timer.isActive())
 
     def ejecutar(sql: str) -> None:
         w.tabs.setCurrentWidget(p)
@@ -3155,12 +3166,10 @@ def test_convertir_resultado_de_consulta(tmp: Path, chico: Path, grande: Path) -
     gui.QMessageBox.warning = staticmethod(lambda *a, **k: avisos.append(a[2]))
     respuesta = [QMessageBox.No]
     gui.QMessageBox.question = staticmethod(lambda *a, **k: respuesta[0])
-    lotes: list[int] = []
-    lote_original, w.start_batch = w.start_batch, lambda **k: lotes.append(1)
     try:
         # Al entrar por la barra se convierten los archivos, como siempre.
         w.tabs.setCurrentIndex(gui.CONVERT)
-        assert not w._from_query() and w.btn_convert.text() == "Convertir a Parquet" and page.w_name.isHidden()
+        assert page.selected() == ("files",) and w.btn_convert.text() == "Convertir a Parquet" and page.w_name.isHidden()
         assert p.btn_convert.isHidden(), "sin ejecutar no hay qué convertir"
         w._set_source("query")
         assert not w.btn_convert.isEnabled() and "ejecutá una consulta" in page.lbl_plan_empty.text()
@@ -3172,14 +3181,20 @@ def test_convertir_resultado_de_consulta(tmp: Path, chico: Path, grande: Path) -
         w._set_source("files")
         p.btn_convert.click()
         listo()
-        assert w.tabs.currentIndex() == gui.CONVERT and w._from_query() and w.btn_convert.text() == "Convertir resultado"
+        assert w.tabs.currentIndex() == gui.CONVERT and page.selected() == ("query",) and w.btn_convert.text() == "Convertir a Parquet"
         fila = [w.tbl_plan.item(0, c).text() for c in range(5)]
-        assert fila[:3] == ["consulta.parquet", "Más de 1.000", "2"] and fila[4] == "Archivo nuevo", fila
+        assert fila[:3] == ["consulta.parquet", "5.000", "2"] and fila[4] == "Archivo nuevo", fila
+        assert "5.000 filas · 2 columnas" in page.cards["query"].lbl_count.text(), "la cantidad se cuenta sola"
         w.btn_convert.click()
         listo()
         salida = tmp / "sal" / "consulta.parquet"
-        assert pq.read_metadata(salida).num_rows == 5000 and "5.000 filas" in page.lbl_done.text(), page.lbl_done.text()
-        assert w.lbl_header_badge.text() == "Completado" and w.tabs.currentIndex() == gui.CONVERT
+        assert pq.read_metadata(salida).num_rows == 5000 and w.lbl_header_badge.text() == "Completado"
+        assert w.tabs.currentIndex() == gui.RESULTS and w.kpi_rows.text() == "5.000" and w.kpi_size.text() != "—"
+        assert "Resultado de la consulta" in w.cmb_result_file.itemText(0) and w.btn_open_folder.isEnabled()
+        assert [w.tbl_results.item(f, 0).text() for f in range(w.tbl_results.rowCount())] == ["NRO", "CLIENTE"]
+        assert "Resultado de la consulta" in w._log_text() and sql in w.log.to_text(False) and sql not in w.log.to_text(True)
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        listo()
         assert "Ya existe" in w.tbl_plan.item(0, 4).text()
         # Ya existe: sin confirmar no se toca.
         antes = salida.stat().st_mtime_ns
@@ -3192,7 +3207,7 @@ def test_convertir_resultado_de_consulta(tmp: Path, chico: Path, grande: Path) -
             page.txt_name.setText(malo)
             assert not w.btn_convert.isEnabled() and w.tbl_plan.isHidden() and "nombre" in page.lbl_plan_empty.text(), malo
         page.txt_name.setText("mías.csv")
-        assert page.w_csv_opts.isVisibleTo(page) and page.lbl_done.text() == "", "lo guardado era otro archivo"
+        assert page.w_csv_opts.isVisibleTo(page)
         w.btn_convert.click()
         listo()
         assert len((tmp / "sal" / "mías.csv").read_text(encoding="utf-8-sig").splitlines()) == 5001
@@ -3208,10 +3223,11 @@ def test_convertir_resultado_de_consulta(tmp: Path, chico: Path, grande: Path) -
             avisos.clear()
             w._convert()
             listo()
-            assert avisos and texto in avisos[0] and not (tmp / "sal" / "otra.parquet").exists() and not lotes, texto
+            assert avisos and texto in avisos[0] and not (tmp / "sal" / "otra.parquet").exists() and w._worker is None, texto
             w.tabs.setCurrentWidget(p)
 
         w.tabs.setCurrentWidget(p)
+        antes = len(list((tmp / "sal").iterdir()))
         p.set_sql(sql + " WHERE NRO < 5")
         assert "Volvé a ejecutarla" in p.lbl_status.text() and p.btn_convert.isHidden()
         vencido("La consulta cambió")
@@ -3240,18 +3256,16 @@ def test_convertir_resultado_de_consulta(tmp: Path, chico: Path, grande: Path) -
         listo()
         w.btn_convert.click()
         listo()
-        assert pq.read_metadata(tmp / "sal" / "otra.parquet").num_rows == 7 and "Con el filtro de VENTAS_2024" in page.lbl_done.text()
+        assert pq.read_metadata(tmp / "sal" / "otra.parquet").num_rows == 7 and "Con el filtro de VENTAS_2024: NRO es menor que" in w.lbl_result_msg.text(), w.lbl_result_msg.text()
+        assert len(list((tmp / "sal").iterdir())) == antes + 1, "un resultado vencido no convierte nada en su lugar"
         # Una consulta que falla no deja vigente la anterior.
         ejecutar("SELECT NADA FROM VENTAS_2024")
         assert p.btn_convert.isHidden() and "Todavía no hay un resultado" in w._query_problem()
-        # Desde Preparar salida se vuelve a los archivos.
+        # Desde Preparar salida se vuelve a los archivos, sin la consulta que ya no vale.
         w.tabs.setCurrentIndex(gui.PREPARE)
         w._go_next()
-        assert not w._from_query() and w.btn_convert.isEnabled()
-        w.btn_convert.click()
-        assert lotes == [1]
+        assert page.selected() == ("files",) and w.btn_convert.isEnabled()
     finally:
-        w.start_batch = lote_original
         gui.QMessageBox.warning, gui.QMessageBox.question = original
 
 
@@ -3371,7 +3385,7 @@ def test_convertir_a_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
     w = ventana(tmp / "sal", *rutas)
     page, F, C = w.convert_page, filtros.RowFilter, filtros.Condition
     listo = lambda: esperar(lambda: w._worker is None and w._detect_worker is None and w._estimate_worker is None
-                            and not w._estimate_timer.isActive())
+                            and w._tally_worker is None and not w._estimate_timer.isActive())
     preguntas: list[str] = []
     respuesta = [QMessageBox.Yes]
     original = gui.QMessageBox.question, gui.QMessageBox.warning
@@ -3440,12 +3454,16 @@ def test_convertir_a_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
         w.tabs.setCurrentIndex(gui.CONVERT)
         w._set_source("originals")
         listo()
-        assert w.cmb_format.isHidden() and w.tbl_plan.rowCount() == 4 and w.tbl_plan.item(0, 1).text() == "5.000"
+        assert w.tbl_plan.rowCount() == 4 and not page.chk_verify.isHidden() and w.tbl_plan.item(0, 1).text() == "5.000"
         assert w.side_panel.isHidden() and w.btn_inspect.isHidden()
         w.btn_convert.click()
         listo()
         assert filas() == {"VENTAS_2024": 5000, "VENTAS_2025": 5000, "CLIENTES": 200, "T_3_zonas": 100}
-        assert "10.300 filas" in page.lbl_done.text() and w.lbl_stage.text() == "Base guardada."
+        assert [r["status"] for r in w.results] == ["OK"] * 4 and w.tabs.currentIndex() == gui.RESULTS
+        con = duckdb.connect(str(base), read_only=True)
+        assert "IMPORTE_NUMERO" in [c[0] for c in con.execute("DESCRIBE VENTAS_2024").fetchall()], "un original no pierde el número"
+        con.close()
+        assert "10.300 filas" in page.cards["originals"].lbl_count.text(), page.cards["originals"].lbl_count.text()
 
         # El resultado de una consulta también puede ir a una base.
         w.tabs.setCurrentWidget(w.query_panel)
@@ -3466,12 +3484,131 @@ def test_convertir_a_duckdb(tmp: Path, chico: Path, grande: Path) -> None:
         w._save_recipe(tmp / "x.receta.json")
         assert "Parquet o CSV" in preguntas[0] and not (tmp / "x.receta.json").exists()
         # Al volver a Parquet, todo como siempre.
+        w.tabs.setCurrentIndex(gui.CONVERT)
         w.cmb_format.setCurrentIndex(0)
         listo()
         assert w.tbl_plan.horizontalHeaderItem(0).text() == "Archivo de salida" and not page.w_existing.isHidden()
         w.btn_convert.click()
         listo()
         assert (tmp / "sal" / "CLIENTES.parquet").exists() and [r["status"] for r in w.results] == ["OK"] * 3
+    finally:
+        gui.QMessageBox.question, gui.QMessageBox.warning = original
+
+
+def test_convertir_varias_cosas(tmp: Path, chico: Path, grande: Path) -> None:
+    """Con las tres casillas tildadas sale todo junto, sin pisarse, y todo se ve en Resultados."""
+    import duckdb
+    import pyarrow.parquet as pq
+
+    rutas = tienda(tmp)[:3]
+    w = ventana(tmp / "sal", *rutas)
+    page, F, C = w.convert_page, filtros.RowFilter, filtros.Condition
+    listo = lambda: esperar(lambda: w._worker is None and w._detect_worker is None and w._estimate_worker is None
+                            and w._tally_worker is None and not w._estimate_timer.isActive())
+    preguntas: list[str] = []
+    original = gui.QMessageBox.question, gui.QMessageBox.warning
+    gui.QMessageBox.question = staticmethod(lambda *a, **k: preguntas.append(a[2]) or QMessageBox.Yes)
+    gui.QMessageBox.warning = staticmethod(lambda *a, **k: preguntas.append(a[2]))
+    w._ask_existing_outputs = lambda rutas: preguntas.append(str(len(rutas))) or "replace"
+    try:
+        w.items[0].row_filter = F((C("NRO", "lt", "10"),))
+        w.items[1].included = False
+        w.tabs.setCurrentWidget(w.query_panel)
+        w.query_panel.set_sql("SELECT CLIENTE, count(*) AS N FROM VENTAS_2025 GROUP BY 1 ORDER BY 1 LIMIT 3")
+        w._run_query(w.query_panel.editor.toPlainText())
+        listo()
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        w._refresh_files_table()
+        listo()
+        textos = {k: t.lbl_count.text() for k, t in page.cards.items()}
+        assert textos["files"] == "2 archivos · 210 filas · Con cambios", textos
+        assert textos["query"].startswith("3 filas · 2 columnas") and textos["originals"].startswith("3 archivos · 10.200 filas"), textos
+        assert w.items[0].matched is not None, "las filas del filtro se cuentan solas"
+        assert w.tbl_plan.isColumnHidden(5)
+
+        # Nada tildado: no se puede convertir y se explica.
+        page.cards["files"].check.click()
+        assert page.selected() == () and not w.btn_convert.isEnabled() and "tildá" in page.lbl_plan_empty.text()
+        for tarjeta in page.cards.values():
+            tarjeta.check.click()
+        listo()
+        assert page.selected() == ("files", "query", "originals") and w.btn_convert.isEnabled()
+        plan = {w.tbl_plan.item(f, 0).text(): (w.tbl_plan.item(f, 5).text(), w.tbl_plan.item(f, 1).text()) for f in range(w.tbl_plan.rowCount())}
+        esperado = {
+            "VENTAS 2024_filtrado.parquet": ("Procesado", "10"), "CLIENTES.parquet": ("Procesado", "200"),
+            "VENTAS 2024_original.parquet": ("Original", "5.000"), "VENTAS_2025_original.parquet": ("Original", "5.000"),
+            "CLIENTES_original.parquet": ("Original", "200"), "consulta.parquet": ("Consulta", "3"),
+        }
+        assert plan == esperado and not w.tbl_plan.isColumnHidden(5), plan
+        # La consulta no puede llamarse como otra salida.
+        page.txt_name.setText("clientes")
+        assert not w.btn_convert.isEnabled() and "también se llama" in page.lbl_plan_empty.text()
+        page.txt_name.setText("consulta")
+        listo()
+        w.btn_convert.click()
+        listo()
+        assert not preguntas and w.tabs.currentIndex() == gui.RESULTS, preguntas
+        escritos = {p.name: pq.read_metadata(p).num_rows for p in (tmp / "sal").glob("*.parquet")}
+        assert escritos == {n: int(f.replace(".", "")) for n, (_q, f) in esperado.items()}, escritos
+        assert [r["status"] for r in w.results] == ["OK"] * 6 and w.tbl_batch.rowCount() == 6
+        assert w.tbl_batch.item(2, 0).text() == "VENTAS 2024.qvd (original)" and w.tbl_batch.item(5, 0).text() == "Resultado de la consulta"
+        # El filtro de cada archivo, y la consulta con el suyo aunque otras tablas de la lista estén filtradas.
+        assert not w.tbl_batch.isColumnHidden(7)
+        assert [w.tbl_batch.item(f, 7).text() for f in range(6)] == ["NRO es menor que 10"] + ["Sin filtro"] * 5
+        w.cmb_result_file.setCurrentIndex(5)
+        assert "Sin filtros" in w.lbl_result_msg.text() and w.btn_show_sql.isVisibleTo(w) and w.txt_result_sql.isHidden()
+        w.btn_show_sql.click()
+        assert w.txt_result_sql.isVisibleTo(w) and "FROM VENTAS_2025" in w.txt_result_sql.toPlainText() and w.txt_result_sql.isReadOnly()
+        # Elegir el original no salta al procesado del mismo archivo.
+        w.tbl_batch.selectRow(2)
+        assert w.cmb_result_file.currentIndex() == 2 and w.kpi_rows.text() == "5.000"
+        assert w.btn_show_sql.isHidden() and w.txt_result_sql.isHidden(), "un archivo no tiene consulta"
+
+        # Lo mismo a una sola base; si la consulta falla, no se guarda.
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData("duckdb"))
+        listo()
+        assert page.txt_name.text() == "datos", page.txt_name.text()
+        w.btn_convert.click()
+        listo()
+        base = tmp / "sal" / "datos.duckdb"
+        con = duckdb.connect(str(base), read_only=True)
+        tablas = {t: con.execute(f'SELECT count(*) FROM "{t}"').fetchall()[0][0] for t, in con.execute("SHOW TABLES").fetchall()}
+        con.close()
+        assert tablas == {"VENTAS_2024": 10, "CLIENTES": 200, "VENTAS_2024_original": 5000, "VENTAS_2025_original": 5000,
+                          "CLIENTES_original": 200, consultas.RESULT_TABLE: 3}, tablas
+        antes, exportar = base.read_bytes(), consultas.export
+
+        def fallar(*a, **k):
+            raise consultas.QueryError("prueba")
+
+        consultas.export = fallar
+        try:
+            w.tabs.setCurrentIndex(gui.CONVERT)
+            listo()
+            w.btn_convert.click()
+            listo()
+        finally:
+            consultas.export = exportar
+        assert base.read_bytes() == antes and [r["status"] for r in w.results] == ["NOT_SAVED"] * 5 + ["ERROR"]
+        w.cmb_result_file.setCurrentIndex(5)
+        assert "prueba" in w.lbl_result_msg.text() and w.lbl_header_badge.text() == "Con errores"
+
+        # CSV: el separador se revisa en todo lo que sale; reemplazar se pregunta una vez.
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData("parquet"))
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        page.cards["originals"].check.click()
+        listo()
+        preguntas.clear()
+        w.btn_convert.click()
+        listo()
+        assert preguntas == ["3"] and [r["status"] for r in w.results] == ["OK"] * 3
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+        assert len(w._delim_targets()) == 2
+        page.cards["originals"].check.click()
+        assert len(w._delim_targets()) == 3
+        page.set_selected("query")
+        assert w._delim_targets() == [] and page.w_existing.isHidden()
     finally:
         gui.QMessageBox.question, gui.QMessageBox.warning = original
 
@@ -4425,13 +4562,13 @@ def test_pantalla_chica(tmp: Path, chico: Path, grande: Path) -> None:
                 assert sobra == 0, f"{w.tabs.tabText(i)} a {ancho} px: sobran {sobra} px a lo ancho"
         for c in (w.btn_recipes, w.btn_help):
             assert w.rect().contains(c.rect().translated(c.mapTo(w, QPoint(0, 0)))), (ancho, c.text())
-    w.resize(1040, 700)
+    w.resize(1040, 820)
     esperar(lambda: w._scan_worker is None and not w._delim_timer.isActive())  # el aviso del separador cambia de alto
     for _ in range(3):
         app.processEvents()
     w.tabs.setCurrentIndex(gui.CONVERT)
     app.processEvents()
-    assert w.tab_convert.verticalScrollBar().maximum() == 0, f"donde antes entraba todo, no hace falta desplazarse: sobran {w.tab_convert.verticalScrollBar().maximum()} px"
+    assert w.tab_convert.verticalScrollBar().maximum() == 0, f"con el alto inicial de la ventana no hace falta desplazarse: sobran {w.tab_convert.verticalScrollBar().maximum()} px"
     # Desplazarse con la rueda no cambia el formato por pasar sobre la lista.
     w.txt_out_dir.setFocus()
     centro = QPointF(w.cmb_format.rect().center())
@@ -4649,14 +4786,14 @@ def test_acciones_segun_el_resultado(tmp: Path, chico: Path, grande: Path) -> No
     acciones = lambda: (w.btn_open_folder.isEnabled(), w.btn_export_csv.isEnabled(), w.txt_res_filter.isEnabled())
     assert acciones() == (False, True, True), "al inspeccionar hay tabla, pero ninguna salida"
     abiertas: list = []
-    original, gui.QDesktopServices.openUrl = gui.QDesktopServices.openUrl, staticmethod(lambda u: abiertas.append(u.toLocalFile()))
+    original, gui.ayudas_qt.show_in_folder = gui.ayudas_qt.show_in_folder, lambda p: abiertas.append(p) or True
     try:
         w._open_result_folder()
         assert not abiertas, "no abre la carpeta del QVD"
         convertir(w)
         assert acciones() == (True, True, True)
         w._open_result_folder()
-        assert [Path(a) for a in abiertas] == [tmp / "s"], abiertas
+        assert abiertas == [tmp / "s" / f"{chico.stem}.parquet"], "el archivo, para que quede seleccionado"
         # Un lote cancelado: cada archivo ofrece solo lo que tiene.
         bueno = w.results[0]
         cancelado = {"qvd_path": str(chico), "status": "CANCELLED", "inspect_only": False, "output_path": str(tmp / "s" / "x.parquet")}
@@ -4672,7 +4809,38 @@ def test_acciones_segun_el_resultado(tmp: Path, chico: Path, grande: Path) -> No
         w._open_result_folder()
         assert len(abiertas) == 1
     finally:
-        gui.QDesktopServices.openUrl = original
+        gui.ayudas_qt.show_in_folder = original
+
+
+def test_abrir_carpeta_con_el_archivo(tmp: Path, chico: Path, grande: Path) -> None:
+    """El Explorador abre otra carpeta, sin avisar, si la ruta es relativa o no existe."""
+    ayudas = gui.ayudas_qt
+    archivo = tmp / "con espacio, y coma" / "salida.parquet"
+    archivo.parent.mkdir()
+    archivo.write_bytes(b"")
+    ordenes: list[str] = []
+    carpetas: list[str] = []
+    originales = ayudas.subprocess.Popen, ayudas.QDesktopServices.openUrl, gui.QMessageBox.warning, os.getcwd()
+    ayudas.subprocess.Popen = lambda orden: ordenes.append(orden)
+    ayudas.QDesktopServices.openUrl = staticmethod(lambda u: carpetas.append(u.toLocalFile()) or True)
+    try:
+        assert ayudas.show_in_folder(archivo) and ordenes[-1].endswith(f'/select,"{archivo}"'), ordenes
+        os.chdir(tmp)
+        assert ayudas.show_in_folder(Path(archivo.parent.name) / archivo.name) and ordenes[1] == ordenes[0], ordenes
+        archivo.unlink()
+        assert ayudas.show_in_folder(archivo) and Path(carpetas[0]) == archivo.parent and len(ordenes) == 2
+        archivo.parent.rmdir()
+        assert not ayudas.show_in_folder(archivo) and len(ordenes) == 2 and len(carpetas) == 1
+        # La ventana avisa en lugar de no hacer nada.
+        avisos: list[str] = []
+        gui.QMessageBox.warning = staticmethod(lambda *a, **k: avisos.append(a[2]))
+        w = ventana(tmp, chico)
+        w._on_worker_file_finished(0, {"qvd_path": str(chico), "status": "OK", "output_path": str(archivo)})
+        w.btn_open_folder.click()
+        assert len(avisos) == 1 and str(archivo.parent) in avisos[0], avisos
+    finally:
+        ayudas.subprocess.Popen, ayudas.QDesktopServices.openUrl, gui.QMessageBox.warning = originales[:3]
+        os.chdir(originales[3])
 
 
 def test_contraste_de_textos_de_ayuda(tmp: Path, chico: Path, grande: Path) -> None:

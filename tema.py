@@ -21,11 +21,12 @@ DISABLED, DISABLED_TEXT = "#F2F4F3", "#697873"
 # Acciones, selección y foco
 ACTION, ACTION_DARK, ACTION_TEXT = "#087653", "#086436", "#FFFFFF"
 SELECTED, SELECTED_TEXT, SELECTED_EDGE = "#EAF8F1", "#08583C", "#89CBB0"
-FOCUS, FOCUS_DARK = "#1668AD", "#92FFD2"
+FOCUS, FOCUS_DARK = ACTION, "#92FFD2"
 
 # Estados. El color acompaña siempre a un texto o un símbolo.
 POSITIVE, POSITIVE_TEXT = "#E7F6EE", "#087653"
 CAUTION_SOFT, CAUTION = "#FFF3DF", "#8A5400"
+FILTERED = "#C2570C"  # tablas y campos con un filtro de filas
 CRITICAL_SOFT, CRITICAL, CRITICAL_EDGE = "#FFF0EE", "#982E29", "#C98B86"
 PROGRESS, PROGRESS_WARNING, PROGRESS_ERROR = "#7FCBA6", "#E8C07A", "#E3A39E"
 NOTICE, NOTICE_TEXT, NOTICE_HOVER, NOTICE_ARROW, NOTICE_DISABLED = "#FFE3A6", "#4A2C00", "#FFF1CF", "#FFD98A", "#C9D8CF"
@@ -143,6 +144,31 @@ QFrame.Card, QFrame.KpiCard {
 }
 QFrame.Card QLabel, QFrame.Card QCheckBox, QFrame.KpiCard QLabel, QWidget#InlineOpts, QFrame.Card QSplitter {
     background-color: transparent;
+}
+QFrame#SourceCard {
+    background-color: @PANEL@;
+    border: 1px solid @BORDER@;
+    border-radius: @RADIUS_PANEL@;
+}
+QFrame#SourceCard:hover {
+    border-color: @ACTION@;
+}
+QFrame#SourceCard[elegida="true"] {
+    background-color: @SELECTED@;
+    border-color: @ACTION@;
+}
+QFrame#SourceCard QCheckBox, QFrame#SourceCard QLabel {
+    background-color: transparent;
+}
+QFrame#SourceCard QCheckBox {
+    font-size: @PT_GROUP@pt;
+    font-weight: 600;
+}
+QLabel#SourceCount {
+    font-weight: 600;
+}
+QLabel#SourceCount[estado="aviso"], QLabel#PlanProblem[estado="aviso"] {
+    color: @CAUTION@;
 }
 QLabel.CardTitle {
     font-size: @PT_GROUP@pt;
@@ -522,7 +548,7 @@ QLineEdit[invalido="true"] {
     border: 2px solid @CRITICAL@;
     padding: 2px 7px;
 }
-QTreeWidget, QPlainTextEdit#SqlEditor {
+QTreeWidget, QPlainTextEdit#SqlEditor, QPlainTextEdit#SqlView {
     background-color: @PANEL@;
     color: @TEXT@;
     border: 1px solid @BORDER@;
@@ -530,7 +556,7 @@ QTreeWidget, QPlainTextEdit#SqlEditor {
     selection-background-color: @SELECTED@;
     selection-color: @SELECTED_TEXT@;
 }
-QPlainTextEdit#SqlEditor {
+QPlainTextEdit#SqlEditor, QPlainTextEdit#SqlView {
     background-color: @SQL@;
     color: @SQL_TEXT@;
     border-color: @CONTROL_EDGE@;
@@ -544,12 +570,12 @@ QTreeWidget::item:selected {
     border-top: 1px solid @SELECTED_EDGE@;
     border-bottom: 1px solid @SELECTED_EDGE@;
 }
-QPlainTextEdit#SqlEditor {
+QPlainTextEdit#SqlEditor, QPlainTextEdit#SqlView {
     font-family: "Cascadia Mono", Consolas, monospace;
     font-size: @PT_EDITOR@pt;
     padding: 6px;
 }
-QTreeWidget:focus, QPlainTextEdit#SqlEditor:focus {
+QTreeWidget:focus, QPlainTextEdit#SqlEditor:focus, QPlainTextEdit#SqlView:focus {
     border-color: @FOCUS@;
 }
 QLabel#lbl_query_status[estado="ok"] {

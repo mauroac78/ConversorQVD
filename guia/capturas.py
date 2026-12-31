@@ -290,11 +290,14 @@ t.a_csv(w)
 w.tabs.setCurrentIndex(gui.CONVERT)
 w.cmb_csv_compression.setCurrentIndex(w.cmb_csv_compression.findData("zip"))
 t.revisado(w)
+w.resize(1260, 960)
+tarjetas = w.convert_page.cards
 guardar(w, "04_opciones", [
-    w.cmb_source, w.cmb_format, w.cmb_csv_sep,
+    union(w, tarjetas["files"], tarjetas["originals"]), w.cmb_format, w.cmb_csv_sep,
     w.cmb_csv_compression, w.cmb_csv_quoting, union(w, w.lbl_sep_check, w.btn_use_sep),
     w.txt_out_dir, w.btn_out_clear, w.chk_skip_existing, union(w, w.chk_verify, w.chk_verify_full), w.lbl_estimate, w.tbl_plan,
 ])
+w.resize(1260, 840)
 
 # 11 · Pregunta al convertir con un separador que aparece en los datos
 w._ask_delimiter_conflict = gui.MainWindow._ask_delimiter_conflict.__get__(w)
@@ -389,13 +392,13 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="1.4.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="1.5.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 
 
 w.resize(1260, 840)
-w.update_notice.show_version("1.4.0")
+w.update_notice.show_version("1.5.0")
 guardar(w, "21_aviso", [w.update_notice], recorte=QRect(0, 0, 1260, 100))
 
 
@@ -422,6 +425,9 @@ p.crear_qvd(p.Path({str(categorias)!r}), {{
 w = t.ventana(W / "out20", tip, categorias)
 w.resize(1260, 840)
 panel = w.query_panel
+w.items[0].row_filter = gui.filtros.RowFilter((gui.filtros.Condition("PRECIO", "gt", "1000"),))
+w.items[0].load_kinds()
+w._refresh_files_table()
 w.tabs.setCurrentWidget(panel)
 panel.set_sql("SELECT c.CATEGORIA, count(*) AS PRODUCTOS, avg(p.PRECIO) AS PRECIO_PROMEDIO\nFROM PRODUCTOS p\n"
               "JOIN CATEGORIAS c ON p.COD_CATEGORIA = c.COD_CATEGORIA\nGROUP BY ALL\nORDER BY PRODUCTOS DESC")
@@ -433,13 +439,28 @@ guardar(w, "20_consultar", [
     panel.btn_export,
 ])
 
-# 27 · Convertir a una base DuckDB
+# 27 · Convertir a una base DuckDB, con la consulta
 w.tabs.setCurrentIndex(gui.CONVERT)
 w.cmb_format.setCurrentIndex(w.cmb_format.findData("duckdb"))
-w.resize(1260, 640)
+w.convert_page.set_selected("files", "query")
+t.esperar(lambda: w._tally_worker is None)
 real = ocultar_rutas(w)
+pausa()  # las tarjetas cambian de alto al llegar los conteos
+tarjetas = w.convert_page.cards
 guardar(w, "27_duckdb", [
-    w.cmb_source, w.cmb_format, w.convert_page.txt_name, w.tbl_plan, w.btn_convert,
+    union(w, tarjetas["files"], tarjetas["originals"]), w.cmb_format, w.convert_page.txt_name, w.tbl_plan, w.btn_convert,
+])
+restaurar(w, real)
+
+# 28 · La consulta en Resultados
+w.cmb_format.setCurrentIndex(0)
+t.convertir(w)
+real = ocultar_rutas(w)
+w.cmb_result_file.setCurrentIndex(w.cmb_result_file.count() - 1)
+w.btn_show_sql.click()
+pausa()
+guardar(w, "28_consulta_resultado", [
+    w.btn_show_sql, (w.lbl_result_msg, w.lbl_result_msg.rect()), w.txt_result_sql, w.tbl_batch,
 ])
 restaurar(w, real)
 w.close()

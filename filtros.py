@@ -570,6 +570,14 @@ def describe(rf: RowFilter, kinds: Optional[dict[str, str]] = None, values: bool
     return lines
 
 
+def summary(rf: RowFilter, kinds: Optional[dict[str, str]] = None) -> str:
+    """El filtro en un solo renglón."""
+    if rf.mode == "formula":
+        return "; ".join(describe(rf, kinds))
+    parts = [describe_condition(c, (kinds or {}).get(c.field, TEXTO)) for c in rf.conditions]
+    return (" y " if rf.mode == "all" else " o ").join(parts)
+
+
 CLI_HELP = (
     "Condición para filtrar filas; se puede repetir y se numeran en orden. Formas: \"CAMPO > 2024-01-01\" "
     "(también >=, <, <=, =, !=), \"CAMPO contiene texto\", \"CAMPO empieza texto\", \"CAMPO termina texto\", "

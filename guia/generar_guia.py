@@ -283,8 +283,8 @@ CUERPO = f"""
   <p>Todo se elige en la sección <b>Convertir</b>.</p>
   {img("04_opciones", "La sección Convertir, con el formato CSV elegido.")}
   {leyenda(
-      "<b>Qué convertir:</b> los archivos marcados en la lista, el resultado de una consulta o todos los originales. "
-      "Abajo se explica cada uno.",
+      "<b>Qué convertir:</b> tildá una, dos o las tres opciones. Cada una dice qué se exporta y cuántas filas tiene. "
+      "Abajo se explican.",
       "<b>Formato:</b> Parquet, CSV o una base DuckDB. Mirá la tabla de abajo para decidir.",
       "<b>Separador</b> (solo CSV): el carácter que separa las columnas. <b>Punto y coma</b> es el que usa Excel "
       "en español.",
@@ -308,6 +308,16 @@ CUERPO = f"""
       "<b>Qué se va a escribir:</b> cada archivo que se va a generar, con sus filas y columnas. <b>Qué va a pasar</b> avisa si es "
       "nuevo o si ya existe uno con ese nombre.",
   )}
+  <h3>Qué se puede convertir</h3>
+  <ul>
+    <li><b>Archivos procesados:</b> los marcados en la lista, con los campos, nombres, filtros y limpiezas de <b>Preparar
+    salida</b>.</li>
+    <li><b>Consulta:</b> el resultado completo de la última consulta que ejecutaste en <b>Consultar</b>.</li>
+    <li><b>Archivos originales:</b> toda la lista, aunque no estén marcados, con todas las filas y los campos. Si los
+    convertís junto con los procesados, llevan <code>_original</code> en el nombre.</li>
+  </ul>
+  <p>Si hay un filtro o una consulta larga, la cantidad de filas puede tardar un poco en aparecer. Podés convertir sin
+  esperarla.</p>
   <h3>¿Parquet, CSV o DuckDB?</h3>
   <table class="comparar">
     <thead><tr><th></th><th>Parquet</th><th>CSV</th><th>DuckDB</th></tr></thead>
@@ -324,26 +334,25 @@ CUERPO = f"""
       <tr><th>Archivos grandes</th><td>Sin problema</td>
           <td>Excel muestra como máximo 1.048.576 filas por hoja</td>
           <td>Sin problema</td></tr>
-      <tr><th>Qué se genera</th><td>Un archivo por cada QVD</td><td>Un archivo por cada QVD</td>
-          <td>Una sola base, con una tabla por cada QVD</td></tr>
+      <tr><th>Qué se genera</th><td>Un archivo por cada elemento</td><td>Un archivo por cada elemento</td>
+          <td>Una sola base, con una tabla por cada elemento</td></tr>
     </tbody>
   </table>
   <p><b>Si no estás seguro, elegí Parquet.</b> Elegí CSV cuando lo vayas a abrir en Excel o cuando te lo pidan
   así.</p>
   <h3>Guardar todo en una base DuckDB</h3>
-  <p>Con el formato <b>Base DuckDB</b>, los archivos marcados quedan juntos en un único archivo <code>.duckdb</code>:</p>
-  {img("27_duckdb", "Dos archivos que van a quedar como dos tablas de la misma base.")}
+  <p>Con el formato <b>Base DuckDB</b>, todo lo que tildaste queda junto en un único archivo <code>.duckdb</code>:</p>
+  {img("27_duckdb", "Dos archivos y una consulta, que van a quedar como tres tablas de la misma base.")}
   {leyenda(
-      "<b>Qué convertir:</b> con <b>Archivos incluidos</b>, cada tabla respeta los campos, nombres, filtros y limpiezas de "
-      "<b>Preparar salida</b>. Con <b>Originales, a DuckDB</b>, van todos los archivos de la lista completos, aunque no "
-      "estén marcados.",
+      "<b>Qué convertir:</b> acá van los archivos procesados y la consulta.",
       "<b>Formato:</b> elegí <b>Base DuckDB</b>.",
-      "<b>Nombre del archivo:</b> el de la base. Si ya existe, se pregunta antes de reemplazarla entera.",
-      "Cada renglón es una <b>tabla</b>. El nombre sale del archivo; es el mismo que se usa en <b>Consultar</b>.",
+      "<b>Nombre de la base.</b> Si ya existe, se pregunta antes de reemplazarla entera.",
+      "Cada renglón es una <b>tabla</b>. El nombre sale del archivo; es el mismo que se usa en <b>Consultar</b>. El "
+      "resultado de la consulta queda en la tabla <code>RESULTADO</code>.",
       "<b>Convertir a DuckDB</b> arma la base.",
   )}
   <ul>
-    <li>Si un archivo falla o cancelás, <b>la base no se guarda</b> y la anterior queda como estaba. En <b>Resultados</b> se
+    <li>Si algo falla o cancelás, <b>la base no se guarda</b> y la anterior queda como estaba. En <b>Resultados</b> se
     ve cuál falló.</li>
     <li>Cerrá la base en los otros programas antes de reemplazarla. Si está abierta, la aplicación avisa.</li>
     <li>Mientras se arma, hace falta lugar en el disco para los datos dos veces. El tamaño final se sabe al terminar.</li>
@@ -412,13 +421,25 @@ CUERPO = f"""
       "<b>Estado general</b> del último proceso. Abajo, en esta guía, se explica qué significa cada uno.",
       "<b>Archivo:</b> elegí de cuál querés ver el detalle. También podés elegirlo en la lista de la izquierda.",
       "<b>Indicadores</b> del archivo elegido: filas, tamaño, verificación, tiempo y columnas limpiadas.",
-      "<b>Resumen del lote:</b> una fila por archivo, con su estado. Aparece cuando convertís más de uno. Un clic "
+      "<b>Resumen del lote:</b> una fila por cada elemento convertido, con su estado y su filtro, si tiene. Aparece cuando convertís más de uno. Un clic "
       "en una fila muestra ese archivo; doble clic abre sus columnas.",
       "<b>Resumen</b> del proceso, y abajo, la carpeta donde quedó guardado.",
       "<b>Volver a configuración:</b> regresa a <b>Convertir</b>, con los mismos archivos, por ejemplo para "
       "convertirlos a otro formato.",
       "<b>Nuevo lote:</b> vacía la lista para empezar con otros archivos. Conserva la carpeta y el formato elegidos.",
   )}
+
+  <h3>El resultado de una consulta</h3>
+  <p>Al elegirlo, se ve con qué consulta y con qué filtros se obtuvo:</p>
+  {img("28_consulta_resultado", "El resultado de una consulta, con su SQL desplegado.")}
+  {leyenda(
+      "<b>Ver consulta</b> muestra el SQL y lo vuelve a ocultar. Podés seleccionarlo y copiarlo.",
+      "<b>Filtro</b> de cada tabla que usó la consulta. También dice si no tenía, o si se usaron los originales completos.",
+      "La <b>consulta</b> tal como se ejecutó.",
+      "En el <b>Resumen del lote</b>, la columna <b>Filtro</b> lo dice para cada elemento. Si no entra, dejá el mouse encima "
+      "para leerlo completo.",
+  )}
+  <p>Figura <i>Sin verificar</i> porque no hay un QVD contra el cual comparar una consulta.</p>
 
   <h3>El detalle de cada columna</h3>
   <p>En la pestaña <b>Tabla de campos</b> está la descripción de cada columna del archivo elegido:</p>
@@ -433,7 +454,7 @@ CUERPO = f"""
       "<b>Tipo sugerido:</b> el tipo que mejor le quedaría según sus datos. Es solo una recomendación; no cambia "
       "el archivo.",
       "<b>Detalle:</b> información útil, como el rango de valores, el largo de los textos o los valores posibles.",
-      "<b>Abrir carpeta:</b> abre en el Explorador la carpeta donde quedó el archivo.",
+      "<b>Abrir carpeta:</b> abre en el Explorador la carpeta donde quedó el archivo, con el archivo ya seleccionado.",
       "<b>Guardar campos…</b> guarda esta tabla de columnas en un archivo CSV, por ejemplo para documentar los datos.",
   )}
   <p>Las etiquetas de colores ayudan a reconocer el tipo de dato de un vistazo. Son las mismas en toda la aplicación. Si pasás el mouse por encima,
@@ -482,7 +503,8 @@ CUERPO = f"""
       "puede ser una clave. Con doble clic en una tabla o un campo, su nombre se agrega a la consulta. También podés seleccionar "
       "varios campos, con <b>Ctrl</b> o <b>Mayús</b>, y arrastrarlos: se agregan separados por comas.",
       "<b>Con filtros de filas:</b> si un archivo tiene un filtro en <b>Preparar salida</b>, la consulta usa solo las filas "
-      "que cumplen. Elegí <b>Originales completos</b> para usar todas.",
+      "que cumplen. Esa tabla tiene el ícono en naranja, y sus campos filtrados, tres rayas: al pasar el mouse se ve la "
+      "condición. Elegí <b>Originales completos</b> para usar todas.",
       "En <b>Ejemplos</b> elegí qué querés averiguar. Después podés cambiar el texto. Si la consulta tiene un error, se marca "
       "dónde está y, cuando se sabe cómo arreglarlo, aparece <b>Corregir</b>.",
       "Apretá <b>Ejecutar</b>, o <b>Ctrl+Enter</b>.",
@@ -498,6 +520,7 @@ CUERPO = f"""
   )}
   <h3>Convertir el resultado de una consulta</h3>
   <p>Primero ejecutala y después apretá <b>Convertir resultado</b>. Se guardan todas las filas, no solo las primeras 1.000.
+  También podés tildar <b>Consulta</b> en <b>Convertir</b>, sola o junto con los archivos.
   Si cambiás la consulta, un filtro o la lista de archivos, hay que <b>ejecutarla de nuevo</b>: la aplicación te lo avisa.</p>
   <div class="nota">Al guardar, la consulta se ejecuta otra vez. Si usa valores al azar o la hora actual, puede dar algo distinto
   de lo que viste.</div>
@@ -714,6 +737,17 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.4.0</span><time>31 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Elegir qué convertir con casillas:</b> archivos procesados, consulta y archivos originales, solos o juntos.
+        Cada opción dice qué se exporta y cuántas filas tiene.</li>
+        <li><b>Archivos originales</b> también en Parquet y CSV, y no solo en DuckDB.</li>
+        <li><b>Todo en Resultados:</b> también la consulta, con su SQL y los filtros que se aplicaron.</li>
+        <li><b>Abrir carpeta</b> muestra el archivo ya seleccionado.</li>
+        <li><b>Consultar:</b> las tablas y los campos con filtro se distinguen a simple vista.</li>
+        <li>El contorno del <b>control activo</b> es verde.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.3.0</span><time>30 de diciembre de 2026</time></header>
       <ul>
         <li><b>Consultas con filtros:</b> usan solo las filas que cumplen los filtros de <b>Preparar salida</b>. Si un archivo
@@ -997,13 +1031,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet, CSV o DuckDB, paso a paso.</p>
-  <span class="version">Versión 1.3.0</span>
+  <span class="version">Versión 1.4.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.3.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.4.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

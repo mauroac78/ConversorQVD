@@ -105,10 +105,10 @@ def table_name(path: Path) -> str:
     return f"T_{name}" if name[0].isdigit() else name
 
 
-def table_names(paths: Iterable[Path]) -> list[str]:
-    """Los nombres que `make_tables` les da a esos archivos."""
-    taken: set[str] = set()
-    return [_unique(table_name(p), taken) for p in paths]
+def table_names(paths: Iterable[Path], suffix: str = "", taken: Optional[set[str]] = None) -> list[str]:
+    """Los nombres que `make_tables` les da a esos archivos. `taken`: los que ya están en uso; se completa con estos."""
+    taken = set() if taken is None else taken
+    return [_unique(table_name(p) + suffix, taken) for p in paths]
 
 
 def make_tables(
@@ -597,6 +597,13 @@ def preview(
     return Preview(names, types, rows[:limit], len(rows) > limit, time.perf_counter() - start, notices, filtered)
 
 
+def count(tables: list[Table], sql: str, cancel: Optional[threading.Event] = None) -> int:
+    """Cuántas filas da la consulta completa."""
+    with _sandbox() as con:
+        query = _statement(con, sql).strip().rstrip(";")
+    return int(preview(tables, f"SELECT count(*) FROM (\n{query}\n)", 1, cancel).rows[0][0])
+
+
 @dataclass
 class Exported:
     path: Path
@@ -606,6 +613,7 @@ class Exported:
     seconds: float
     notices: list[str] = field(default_factory=list)
     filtered: list[str] = field(default_factory=list)
+    fields: list[tuple[str, str, int]] = field(default_factory=list)  # nombre, tipo y vacíos de cada columna
 
 
 class _DuckWriter:
@@ -693,12 +701,16 @@ def export(
             if kind == "csv" and nested:
                 raise QueryError(f"Un CSV no admite listas: convertí a texto {', '.join(nested)} o guardá en Parquet.")
             columns, notices, filtered = len(run.schema), run.notices, run.filtered
+            nulls = [0] * columns
+            schema = run.schema
 
             def counted() -> Iterator[pa.RecordBatch]:
                 done = 0
                 for batch in run.batches():
                     if cancel is not None and cancel.is_set():
                         raise cqvd.ConversionCancelledError("Consulta cancelada.")
+                    for i, values in enumerate(batch.columns):
+                        nulls[i] += values.null_count
                     yield batch
                     done += batch.num_rows
                     progress(f"Guardando {path.name}: {cqvd.format_number(done)} filas")
@@ -724,7 +736,8 @@ def export(
                     writer.close()
                 if kind == "parquet" and pq.read_metadata(partial).num_rows != rows:
                     raise QueryError("El Parquet no tiene la cantidad de filas esperada: no se guardó.")
-    return Exported(path, rows, columns, path.stat().st_size, time.perf_counter() - start, notices, filtered)
+    fields = [(f.name, str(f.type), n) for f, n in zip(schema, nulls)]
+    return Exported(path, rows, columns, path.stat().st_size, time.perf_counter() - start, notices, filtered, fields)
 
 
 def export_database(

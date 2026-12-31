@@ -1,5 +1,16 @@
 # Cambios de ConversorQVD
 
+## 1.4.0 (31/12/2026)
+
+- **Convertir con casillas:** **Archivos procesados**, **Consulta** y **Archivos originales** reemplazan a la lista **Qué convertir**. Se puede tildar una, dos o las tres. Cada tarjeta dice qué se exporta y cuántas filas tiene; las que faltan saber se cuentan solas, en segundo plano.
+- **Archivos originales en cualquier formato:** también a Parquet y CSV, y no solo a DuckDB. Se verifican contra el QVD, igual que los procesados. Si van junto con los procesados, llevan `_original` en el nombre.
+- **Todo en Resultados:** la consulta y los originales también muestran sus filas, tamaño, campos y registro al terminar.
+- **Abrir carpeta** muestra el archivo ya seleccionado. Antes solo abría la carpeta, sin señalar cuál era. Si la carpeta ya no existe, avisa.
+- **Resultados dice qué filtro se aplicó** a cada archivo y a cada tabla de la consulta, también en **Resumen del lote**. **Ver consulta** despliega el SQL.
+- **Una sola base DuckDB** con todo lo elegido: procesados, originales y el resultado de la consulta (tabla `RESULTADO`).
+- **Consultar:** las tablas con filtro tienen el ícono en naranja, y sus campos filtrados, una marca de tres rayas. Al pasar el mouse se ve la condición.
+- **Foco en verde:** el contorno del control activo ya no es azul.
+
 ## 1.3.0 (30/12/2026)
 
 - **Consultar con filtros:** las consultas usan solo las filas que cumplen los filtros de **Preparar salida**. **La misma consulta puede dar otro resultado que en la 1.2.0** si un archivo tiene filtro. El resultado dice qué filtros se aplicaron, y con **Originales completos** se usan todas las filas, como antes. Los campos y las limpiezas elegidos no cambian las consultas. En la línea de comandos, `--query` sigue usando todas las filas.

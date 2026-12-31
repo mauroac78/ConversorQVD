@@ -7,13 +7,13 @@ import re
 import threading
 import time
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from PyQt5.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
-    QDesktopServices,
     QFont,
     QFontMetrics,
     QIcon,
@@ -54,7 +54,7 @@ import corrector
 import conversor_qvd as cqvd
 import iconos
 import tema
-from ayudas_qt import ignore_wheel, set_hint_color
+from ayudas_qt import ignore_wheel, set_hint_color, show_in_folder
 
 SAVE_FILTERS = {
     "Parquet (*.parquet)": ".parquet",
@@ -128,10 +128,20 @@ def paint_type(p: QPainter, kind: str) -> None:
         p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
 
 
-def paint_table(p: QPainter) -> None:
+def paint_filter(p: QPainter) -> None:
+    """Tres rayas, de la más larga y gruesa a la más corta y fina, como un embudo."""
+    p.setRenderHint(QPainter.Antialiasing)
+    for y, half, width in ((3.5, 6, 2.6), (8, 3.8, 2.0), (12, 1.6, 1.5)):
+        pen = QPen(QColor(tema.FILTERED), width)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(8 - half, y), QPointF(8 + half, y))
+
+
+def paint_table(p: QPainter, color: str = tema.ACTION) -> None:
     """Grilla de una tabla, solo con contorno para distinguirla de los tipos de los campos."""
     p.setRenderHint(QPainter.Antialiasing)
-    green = QColor(tema.ACTION)
+    green = QColor(color)
     p.setPen(Qt.NoPen)
     p.setBrush(green)
     p.drawRect(QRectF(1.5, 2, 15, 3.5))
@@ -160,8 +170,20 @@ def type_icon(kind: str, ratio: float = 1.0) -> QIcon:
     return _icon(TYPE_ICON_SIZE, ratio, lambda p: paint_type(p, kind))
 
 
-def table_icon(ratio: float = 1.0) -> QIcon:
-    return _icon(QSize(18, 16), ratio, paint_table)
+def table_icon(ratio: float = 1.0, filtered: bool = False) -> QIcon:
+    return _icon(QSize(18, 16), ratio, lambda p: paint_table(p, tema.FILTERED if filtered else tema.ACTION))
+
+
+def filter_icon(ratio: float = 1.0) -> QIcon:
+    return _icon(QSize(16, 16), ratio, paint_filter)
+
+
+@dataclass(frozen=True)
+class FilterInfo:
+    """El filtro de un archivo: su descripción y, por campo, las condiciones que lo usan."""
+
+    text: str
+    fields: dict[str, str]
 
 
 class TypeHeader(QHeaderView):
@@ -480,7 +502,7 @@ class QueryPanel(QWidget):
     def __init__(self, results: DataTable) -> None:
         super().__init__()
         self.tables: list[consultas.Table] = []
-        self._filters: dict[Path, str] = {}  # archivo -> descripción de su filtro
+        self._filters: dict[Path, FilterInfo] = {}
         self.folder: Callable[[], str] = lambda: ""  # carpeta que se propone al guardar
         self._busy = False
         self._result_path: Optional[Path] = None
@@ -510,7 +532,7 @@ class QueryPanel(QWidget):
         self.tree.setDragEnabled(True)
         self.tree.setDragDropMode(QAbstractItemView.DragOnly)
         self.tree.setHeaderHidden(True)
-        self.tree.setColumnCount(2)  # campo y posible clave
+        self.tree.setColumnCount(3)  # campo, posible clave y marca de filtro
         self.tree.setIconSize(TYPE_ICON_SIZE)
         self.tree.setIndentation(16)
         header = self.tree.header()
@@ -518,6 +540,7 @@ class QueryPanel(QWidget):
         header.setMinimumSectionSize(24)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.tree.setAccessibleName("Tablas y campos disponibles")
         self.tree.setExpandsOnDoubleClick(False)
         self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -683,10 +706,8 @@ class QueryPanel(QWidget):
         icons = {k: type_icon(k, self.devicePixelRatioF()) for k in TYPE_NAMES}
         key_font = QFont(self.tree.font())
         key_font.setBold(True)
-        grid = table_icon(self.devicePixelRatioF())
         for t in tables:
             top = QTreeWidgetItem([""])
-            top.setIcon(0, grid)
             top.setData(0, Qt.UserRole, consultas.ident(t.name))
             top.setData(0, Qt.UserRole + 1, (t.name, ""))
             for c in t.columns:
@@ -704,8 +725,7 @@ class QueryPanel(QWidget):
                     tips.append(f"Campo {c.source}: SQL no distingue mayúsculas y ya había otro igual")
                 if key:
                     tips.append(key.detail)
-                for column in (0, 1):
-                    child.setToolTip(column, "\n".join(tips))
+                child.setData(0, Qt.UserRole + 2, "\n".join(tips))
                 top.addChild(child)
             self.tree.addTopLevelItem(top)
             top.setFirstColumnSpanned(True)
@@ -729,22 +749,32 @@ class QueryPanel(QWidget):
     def use_filters(self) -> bool:
         return bool(self.cmb_rows.currentData())
 
-    def set_filters(self, filters: dict[Path, str]) -> None:
-        """Descripción del filtro de cada archivo que tiene uno. No rearma el árbol: conserva lo que estaba abierto."""
+    def set_filters(self, filters: dict[Path, FilterInfo]) -> None:
+        """Los archivos que tienen un filtro. No rearma el árbol: conserva lo que estaba abierto."""
         if filters != self._filters:
             self._filters = filters
             self._show_filters()
 
     def _show_filters(self) -> None:
         active = self._filters if self.use_filters() else {}
+        ratio = self.devicePixelRatioF()
+        plain, filtered, mark = table_icon(ratio), table_icon(ratio, True), filter_icon(ratio)
         for i, t in enumerate(self.tables):
-            top, rule = self.tree.topLevelItem(i), active.get(t.path)
-            top.setText(0, f"{t.name}  ({cqvd.format_number(t.rows)} filas{', con filtro' if rule else ''})")
-            top.setToolTip(0, str(t.path) + (f"\nFiltro: {rule}" if rule else ""))
+            top, info = self.tree.topLevelItem(i), active.get(t.path)
+            top.setIcon(0, filtered if info else plain)
+            top.setText(0, f"{t.name}  ({cqvd.format_number(t.rows)} filas{', con filtro' if info else ''})")
+            top.setToolTip(0, str(t.path) + (f"\nFiltro: {info.text}" if info else ""))
+            for k, c in enumerate(t.columns):
+                child, rule = top.child(k), info.fields.get(c.source) if info and not c.number else None
+                child.setIcon(2, mark if rule else QIcon())
+                child.setData(2, Qt.AccessibleTextRole, "con filtro" if rule else "")
+                tip = child.data(0, Qt.UserRole + 2) + (f"\nFiltro: {rule}" if rule else "")
+                for column in range(3):
+                    child.setToolTip(column, tip)
         if not self.tables:
             text = "Agregá archivos en la sección Archivos para consultarlos."
         elif any(t.path in active for t in self.tables):
-            text = "Cada archivo es una tabla. En los que dicen «con filtro», la consulta usa solo las filas que cumplen."
+            text = "Las tablas en naranja tienen un filtro: la consulta usa solo las filas que cumplen. Las tres rayas marcan los campos filtrados."
         else:
             text = "Cada archivo de la lista es una tabla, con todas sus filas y campos."
         self.lbl_tables.setText(text + (" PK y FK son posibles claves." if self.tables and self._has_keys else ""))
@@ -917,4 +947,5 @@ class QueryPanel(QWidget):
 
     def _open_folder(self) -> None:
         if self._result_path is not None:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._result_path.parent)))
+            if not show_in_folder(self._result_path):
+                self.show_message(f"No se encontró la carpeta {self._result_path.parent}.", "error")
