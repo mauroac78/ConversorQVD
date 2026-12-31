@@ -25,7 +25,7 @@ WORDS = (
 # Funciones de otros motores y de Excel, con lo que hay que escribir en DuckDB.
 OTHER_NAMES = {
     "isnull": "coalesce", "nvl": "coalesce", "ifnull": "coalesce", "len": "length", "getdate": "now", "sysdate": "now",
-    "to_char": "strftime", "charindex": "instr", "ucase": "upper", "lcase": "lower", "promedio": "avg", "average": "avg",
+    "ucase": "upper", "lcase": "lower", "promedio": "avg", "average": "avg",
     "suma": "sum", "contar": "count", "minimo": "min", "maximo": "max", "stdev": "stddev", "redondear": "round",
 }
 TYPES = "VARCHAR INTEGER BIGINT DOUBLE DATE TIMESTAMP BOOLEAN TIME".split()
@@ -157,8 +157,9 @@ def _candidates(sql: str, toks: list[Token], at: int, names: set[str]) -> Iterat
         yield f"Falta BY después de {word}.", before.start, before.end, _replace(sql, before.end, before.end, " BY")
     if here and before and before.low == "top" and here.text.isdigit():
         clean = sql.rstrip().rstrip(";")
+        after = toks[at + 1].start if at + 1 < len(toks) else here.end
         yield (f"DuckDB no usa TOP: la cantidad de filas va al final, con LIMIT {here.text}.", before.start, here.end,
-               re.sub(r"[ \t]{2,}", " ", _replace(clean, before.start, here.end, "")) + f"\nLIMIT {here.text}")
+               _replace(clean, before.start, after, "") + f"\nLIMIT {here.text}")
     # «CAST(campo, tipo)» y «OVER PARTITION BY campo» sin paréntesis.
     if here and here.text == ",":
         opened = max((k for k in range(at) if toks[k].text == "(" and _close_paren(toks, k) > at), default=-1)
@@ -286,6 +287,26 @@ def _swap(sql: str, name: str, new: str, call: bool = False) -> str:
     return _replace(sql, start, end, new) if start >= 0 else ""
 
 
+def _swap_charindex(sql: str) -> str:
+    """`charindex(buscado, texto)` como `instr(texto, buscado)`; "" si no tiene exactamente dos valores."""
+    toks = tokens(sql)
+    start, _end = _find(sql, "charindex", True)
+    i = next((k for k, t in enumerate(toks) if t.start == start), -1)
+    close = _close_paren(toks, i + 1) if i >= 0 else -1
+    if close < 0:
+        return ""
+    depth, commas = 0, []
+    for k in range(i + 1, close + 1):
+        depth += {"(": 1, ")": -1, "[": 1, "]": -1}.get(toks[k].text, 0)
+        if toks[k].text == "," and depth == 1:
+            commas.append(k)
+    if len(commas) != 1:
+        return ""
+    comma = commas[0]
+    wanted, text = sql[toks[i + 1].end : toks[comma].start].strip(), sql[toks[comma].end : toks[close].start].strip()
+    return _replace(sql, start, toks[close].end, f"instr({text}, {wanted})")
+
+
 def explain_binding(
     sql: str, error: str, tables: dict[str, list[str]], functions: Callable[[], list[str]], ident: Callable[[str], str]
 ) -> Optional[Problem]:
@@ -317,6 +338,14 @@ def explain_binding(
         name = m[1]
         if name.casefold() in WINDOW:
             return without_over(sql) or build(f"{name.upper()} es una función de ventana: necesita OVER (…).", name, call=True)
+        if name.casefold() == "charindex":  # recibe lo mismo que instr, pero al revés
+            return build("No existe la función «charindex». En DuckDB es instr(texto, buscado): primero va el texto donde se "
+                         "busca.", name, call=True) if not (fixed := _swap_charindex(sql)) else Problem(
+                "No existe la función «charindex». En DuckDB es instr, con el orden cambiado: instr(texto, buscado).",
+                *_find(sql, name, True), fixed)
+        if name.casefold() == "to_char":  # el formato también se escribe distinto: no alcanza con cambiar el nombre
+            return build("No existe la función «to_char». En DuckDB es strftime, y el formato se escribe de otra manera: "
+                         "strftime(campo, '%d/%m/%Y').", name, call=True)
         good = OTHER_NAMES.get(name.casefold())
         near = [good] if good else _near(name, sorted({*functions(), *WINDOW}), 0.72)
         return build(f"No existe la función «{name}».{options(near)}", name, near[0] if near else "", True)
@@ -394,6 +423,8 @@ def _equals_null(sql: str) -> Optional[Problem]:
         first = i - 1
         while toks[first - 1].text in "=!<>":
             first -= 1
+        if toks[first - 1].text == ":":  # «parámetro := NULL» no compara
+            continue
         operator = sql[toks[first].start : toks[i - 1].end]
         good = {"=": "IS NULL", "==": "IS NULL", "<>": "IS NOT NULL", "!=": "IS NOT NULL"}.get(operator)
         if good:

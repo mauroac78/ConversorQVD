@@ -463,6 +463,11 @@ def _type_notices(sources: list[_Source]) -> list[str]:
             where = ", ".join(f"{k} en {t}" for t, (_n, k) in kinds.items())
             notices.append(f"«{name}» no tiene el mismo tipo en todos los archivos ({where}). Al cruzarlos o unirlos, "
                            "puede haber valores iguales que no coincidan.")
+    for s in sources:
+        bad = [c.header.name for c in s.reader.columns if c.bad_dates is not None]
+        if bad:
+            notices.append(f"{s.table.name} tiene fechas fuera de rango (antes del año 1 o después del 9999), que se leen "
+                           f"vacías: {', '.join(bad)}.")
     return notices
 
 
@@ -600,7 +605,10 @@ def preview(
 def count(tables: list[Table], sql: str, cancel: Optional[threading.Event] = None) -> int:
     """Cuántas filas da la consulta completa."""
     with _sandbox() as con:
-        query = _statement(con, sql).strip().rstrip(";")
+        query = _statement(con, sql)
+    # Sin el punto y coma ni los comentarios del final, que no pueden ir entre paréntesis.
+    last = [t for t in corrector.tokens(query) if t.text != ";"][-1]
+    query = query[: last.end]
     return int(preview(tables, f"SELECT count(*) FROM (\n{query}\n)", 1, cancel).rows[0][0])
 
 

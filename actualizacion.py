@@ -2,8 +2,8 @@
 
 Flujo: `fetch_latest` consulta el último release publicado; `download_asset` baja el ZIP y comprueba su
 SHA-256 contra el que informa GitHub; `prepare_update` lo descomprime y valida; `launch_updater` deja
-corriendo un script de PowerShell que espera a que la aplicación se cierre, reemplaza la carpeta del
-programa (guardando antes una copia para restaurarla si algo falla) y la vuelve a abrir. El resultado
+corriendo un script de PowerShell que espera a que la aplicación se cierre, reemplaza los archivos del
+programa (guardando antes una copia para restaurarlos si algo falla; lo demás no se toca) y la vuelve a abrir. El resultado
 queda en `RESULT_FILE`, que la aplicación lee al volver a abrirse.
 """
 from __future__ import annotations
@@ -294,9 +294,38 @@ def prepare_update(zip_path: Path, work_dir: Path) -> Path:
     return folder
 
 
+OWN_ITEMS = (EXE_NAME, "ConversorQVD-consola.exe", GUIDE_NAME, "_internal")  # lo que trae el programa en su carpeta
+BACKUP_SUFFIX = ".anterior"
+
+
+def left_behind(backup: Path) -> list[Path]:
+    """Archivos de la persona que quedaron en la copia anterior y ya no están en la carpeta del programa.
+
+    Hasta la 1.4.0, actualizar vaciaba la carpeta del programa: lo ajeno quedaba solo en esa copia.
+    """
+    app_dir = backup.with_name(backup.name.removesuffix(BACKUP_SUFFIX))
+    own = {n.casefold() for n in OWN_ITEMS}
+    try:
+        return sorted(p for p in backup.iterdir() if p.name.casefold() not in own and not (app_dir / p.name).exists())
+    except OSError:
+        return []
+
+
+def bring_back(items: list[Path]) -> list[Path]:
+    """Mueve lo que devolvió `left_behind` a la carpeta del programa, sin pisar nada. Devuelve lo que no se pudo."""
+    failed = []
+    for item in items:
+        dest = item.parent.with_name(item.parent.name.removesuffix(BACKUP_SUFFIX)) / item.name
+        try:
+            item.rename(dest)  # las dos carpetas están juntas: no copia; en Windows, falla si el destino existe
+        except OSError:
+            failed.append(item)
+    return failed
+
+
 UPDATER_SCRIPT = r"""
 param([int]$ProcessId, [string]$AppDir, [string]$NewDir, [string]$Version, [string]$ResultFile, [string]$LogFile,
-      [switch]$NoRelaunch)
+      [string]$Own, [switch]$NoRelaunch)
 $ErrorActionPreference = 'Stop'
 $log = $LogFile
 function Write-Log([string]$text) { Add-Content -LiteralPath $log -Value ("{0:HH:mm:ss} {1}" -f (Get-Date), $text) -Encoding UTF8 }
@@ -304,23 +333,51 @@ function Save-Result([string]$status, [string]$detail) {
     @{ status = $status; version = $Version; detail = $detail; log = $log } | ConvertTo-Json |
         Set-Content -LiteralPath $ResultFile -Encoding UTF8
 }
+# Copia un archivo o una carpeta del programa. Devuelve si salió bien.
+function Copy-Part([string]$name, [string]$from, [string]$to) {
+    $source = Join-Path $from $name
+    if (Test-Path -LiteralPath $source -PathType Container) {
+        & robocopy $source (Join-Path $to $name) /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+    } else {
+        & robocopy $from $to $name /IS /IT /R:5 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+    }
+    return ($LASTEXITCODE -lt 8)
+}
 $backup = "$AppDir.anterior"
+$fresh = "$AppDir.respaldo"
+$closed = $false
 try {
     Write-Log "Esperando que se cierre ConversorQVD (proceso $ProcessId)."
     $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     if ($p) { if (-not $p.WaitForExit(120000)) { throw 'La aplicación no se cerró en 2 minutos.' } }
+    $closed = $true
     Start-Sleep -Milliseconds 500
-    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+    # Solo se toca lo que es del programa: en su carpeta puede haber archivos de la persona.
+    $new = @(Get-ChildItem -LiteralPath $NewDir -Force | ForEach-Object { $_.Name })
+    $parts = @(@($Own -split '\|') + $new | Select-Object -Unique | Where-Object { Test-Path -LiteralPath (Join-Path $AppDir $_) })
     Write-Log "Copia de seguridad en $backup."
-    & robocopy $AppDir $backup /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) { throw "No se pudo hacer la copia de seguridad (robocopy $LASTEXITCODE)." }
+    # La copia que ya había se reemplaza recién cuando la nueva está completa.
+    if (Test-Path -LiteralPath $fresh) { Remove-Item -LiteralPath $fresh -Recurse -Force }
+    New-Item -ItemType Directory -Path $fresh | Out-Null
+    foreach ($name in $parts) {
+        if (-not (Copy-Part $name $AppDir $fresh)) { throw "No se pudo hacer la copia de seguridad de $name. No se cambió nada." }
+    }
+    if (-not (Test-Path -LiteralPath $backup)) { New-Item -ItemType Directory -Path $backup | Out-Null }
+    foreach ($name in $parts) {
+        $old = Join-Path $backup $name
+        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+        Move-Item -LiteralPath (Join-Path $fresh $name) -Destination $old
+    }
+    Remove-Item -LiteralPath $fresh -Recurse -Force
     Write-Log "Instalando la versión $Version."
-    & robocopy $NewDir $AppDir /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) {
-        $code = $LASTEXITCODE
-        Write-Log "Falló la instalación (robocopy $code). Restaurando la versión anterior."
-        & robocopy $backup $AppDir /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-        throw "No se pudieron copiar los archivos nuevos (robocopy $code). Se restauró la versión anterior."
+    foreach ($name in $new) {
+        if (Copy-Part $name $NewDir $AppDir) { continue }
+        Write-Log "No se pudo copiar $name. Restaurando la versión anterior."
+        $bad = @($parts | Where-Object { -not (Copy-Part $_ $backup $AppDir) })
+        if ($bad.Count) {
+            throw "No se pudo copiar $name, y tampoco restaurar $($bad -join ', '). La versión anterior está completa en $backup."
+        }
+        throw "No se pudo copiar $name. Se restauró la versión anterior."
     }
     # La copia no se borra: permite volver a la versión anterior. La reemplaza la próxima actualización.
     Save-Result 'ok' $backup
@@ -329,14 +386,15 @@ try {
     Write-Log "Error: $($_.Exception.Message)"
     Save-Result 'error' $_.Exception.Message
 }
-if (-not $NoRelaunch) { Start-Process -FilePath (Join-Path $AppDir 'ConversorQVD.exe') -WorkingDirectory $AppDir }
+if ($closed -and -not $NoRelaunch) { Start-Process -FilePath (Join-Path $AppDir 'ConversorQVD.exe') -WorkingDirectory $AppDir }
 """
 
 
 def launch_updater(
     app_dir: Path, new_dir: Path, version: str, pid: int, work_dir: Path = WORK_DIR, relaunch: bool = True
 ) -> subprocess.Popen:
-    """Deja corriendo, sin ventana, el script que reemplaza la carpeta cuando la aplicación se cierra."""
+    """Deja corriendo, sin ventana, el script que reemplaza el programa cuando la aplicación se cierra."""
+    work_dir.mkdir(parents=True, exist_ok=True)
     script = work_dir / "actualizar.ps1"
     script.write_text(UPDATER_SCRIPT, encoding="utf-8-sig")
     RESULT_FILE.unlink(missing_ok=True)
@@ -344,7 +402,7 @@ def launch_updater(
     args = [
         "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(script),
         "-ProcessId", str(pid), "-AppDir", str(app_dir), "-NewDir", str(new_dir), "-Version", version,
-        "-ResultFile", str(RESULT_FILE), "-LogFile", str(LOG_FILE),
+        "-ResultFile", str(RESULT_FILE), "-LogFile", str(LOG_FILE), "-Own", "|".join(OWN_ITEMS),
     ]
     if not relaunch:
         args.append("-NoRelaunch")

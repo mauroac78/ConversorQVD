@@ -1,5 +1,23 @@
 # Cambios de ConversorQVD
 
+## 1.4.1 (31/12/2026)
+
+- **Actualizar no toca los archivos propios:** reemplaza solo los del programa. Antes vaciaba su carpeta: una receta o una salida guardada ahí quedaba solo en la copia `.anterior`, y la actualización siguiente la borraba. **El cambio vale para las actualizaciones que se hagan desde esta versión**: al pasar a la 1.4.1 todavía trabaja el actualizador viejo. Por eso, al abrirse, la 1.4.1 ofrece devolver los archivos propios que hayan quedado en esa copia.
+- **Actualizar, más seguro:** la copia anterior se reemplaza recién cuando la nueva está completa, y si no se puede restaurar, lo dice.
+- **Fechas fuera de rango:** una fecha anterior al año 1 o posterior al 9999 ya no frena la conversión, la consulta ni las estadísticas. Queda vacía, y Resultados avisa en qué campo y en cuántas filas.
+- **Estadísticas, un solo porcentaje:** el del valor **Más frecuente** se calculaba sobre todas las filas en la tabla y en los informes, y sobre las que tienen dato en el gráfico. Ahora es siempre sobre las filas con dato, y el gráfico dice cuántas son y cuántas están vacías. **En los campos con nulos, la tabla y los informes dan un porcentaje más alto que en la 1.4.0.** En el CSV, la columna pasa a llamarse `% del más frecuente (sobre filas con dato)`.
+- **Registro sin valores:** **Ocultar valores** también tapa los datos y la consulta que citan los errores de DuckDB, y los números sin comillas.
+- **Verificación de los CSV grandes:** con más de 200.000 filas miraba solo las primeras 500 y daba por buena la cantidad. Ahora cuenta todas las filas, y la muestra incluye el centro y el final. Tarda unos segundos más por cada GB.
+- **Filtros con listas de números:** `1,5, 2,5` buscaba 1, 5 y 2 sin avisar. Ahora pide separarlos con punto y coma: `1,5; 2,5`. Si falta el valor, dice qué falta, y las condiciones de números ya no dicen «es posterior a».
+- **Limpieza:** quitar HTML ya no borra el texto de `a < b y c > d`. Un número de más de 15 cifras que termina en ceros ya no se convierte, porque suele ser un código.
+- **Corrector SQL:** `charindex` se corrige con los valores en el orden de `instr`; para `to_char` explica qué usar, sin cambiar solo el nombre. Al reemplazar `TOP` no toca los textos entre comillas, y `parámetro := NULL` ya no se marca como error.
+- **Consultar:** se cuentan bien las filas de una consulta que termina en `; -- comentario`.
+- **Bases DuckDB:** no poder borrar un archivo temporal ya no descarta la base. Si no se guarda, ninguna tabla figura en ella.
+- **CSV con infinitos:** la verificación ya no los toma como diferencias.
+- **Convertir, sin contradicciones:** **Ir a Convertir** ya no cambia lo tildado, igual que la solapa. El pie no cuenta un archivo que el filtro deja sin filas. Con un separador inválido, el botón se desactiva. Si van los originales, un archivo desmarcado dice **Solo original**, y la tarjeta, cuántos desmarcados incluye.
+- **Limpieza y buscador:** un campo que el buscador oculta deja de estar elegido.
+- **CSV de estadísticas, de comparación y de campos:** un texto que Excel tomaría como fórmula lleva un apóstrofo adelante. Los datos convertidos no cambian.
+
 ## 1.4.0 (31/12/2026)
 
 - **Convertir con casillas:** **Archivos procesados**, **Consulta** y **Archivos originales** reemplazan a la lista **Qué convertir**. Se puede tildar una, dos o las tres. Cada tarjeta dice qué se exporta y cuántas filas tiene; las que faltan saber se cuentan solas, en segundo plano.

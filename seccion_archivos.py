@@ -21,8 +21,8 @@ FILE_ROLE = Qt.UserRole + 20  # (nombre, filas y tamaño, marcas)
 Mark = tuple[str, tuple[str, str]]  # texto y sus colores: fondo y letra
 
 
-def file_marks(it: Any) -> list[Mark]:
-    """Qué tiene de particular un archivo de la lista."""
+def file_marks(it: Any, originals: bool = False) -> list[Mark]:
+    """Qué tiene de particular un archivo de la lista. `originals`: si se van a convertir también los originales."""
     marks: list[Mark] = []
     if it.active_filter is not None:
         marks.append(("Con filtro", tema.TYPE_COLORS["fecha"]))
@@ -34,7 +34,7 @@ def file_marks(it: Any) -> list[Mark]:
     if it.clean_cols:
         marks.append((f"{len(it.clean_cols)} con limpieza", (tema.POSITIVE, tema.POSITIVE_TEXT)))
     if not it.included:
-        marks.append(("Fuera del lote", tema.NEUTRAL))
+        marks.append(("Solo original" if originals else "Fuera del lote", tema.NEUTRAL))
     return marks
 
 

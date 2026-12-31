@@ -209,6 +209,8 @@ def split_list(text: str) -> list[str]:
 def _numbers_in_list(text: str) -> list[float]:
     # En una sola línea la coma puede ser decimal: ahí solo separa el punto y coma, salvo que sean todos enteros.
     one_line = text.strip()
+    if ";" not in one_line and "\n" not in one_line and re.search(r",\s", one_line) and re.search(r"\d,\d", one_line):
+        raise FilterError("No se sabe qué comas separan y cuáles son decimales. Separá los números con punto y coma: 1,5; 2,5.")
     if ";" not in one_line and not re.search(r"[\r\n\t]", one_line) and not re.fullmatch(r"[\d\s,+-]+,[\d\s,+-]+,[\d\s,+-]+", one_line):
         parts = re.split(r",\s+", one_line) if re.search(r",\s", one_line) else [one_line]
     else:
@@ -531,6 +533,11 @@ def _loose_kind(rf: RowFilter, name: str) -> str:
                     return kind
                 except FilterError:
                     continue
+            # No sirve para ninguno: el del operador, para que el error diga qué le falta al valor.
+            dated = re.search(r"\d[/-]\d", f"{cond.value} {cond.value2}")
+            for kind in (FECHA, NUMERO) if dated else (TEXTO, NUMERO, FECHA):
+                if cond.op in dict(OPERATORS[kind]):
+                    return kind
     return TEXTO
 
 

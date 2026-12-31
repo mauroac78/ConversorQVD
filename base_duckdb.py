@@ -95,7 +95,10 @@ def build(
             except (duckdb.Error, pa.ArrowException, consultas.QueryError, OSError, MemoryError) as exc:
                 res.update(status="ERROR", error=f"{type(exc).__name__}: {exc}", user_message=_explain(exc))
         if source.name:
-            source.unlink(missing_ok=True)
+            try:
+                source.unlink(missing_ok=True)
+            except OSError:  # por ejemplo, el antivirus lo está mirando: se borra al final, con toda la carpeta temporal
+                pass
         return res
 
     try:
@@ -116,7 +119,7 @@ def build(
                 raise _Discard
     except _Discard:
         pass
-    except (duckdb.Error, OSError, consultas.QueryError) as exc:
+    except (duckdb.Error, OSError, consultas.QueryError, MemoryError) as exc:
         problem = _explain(exc)
     else:
         size = path.stat().st_size
@@ -127,6 +130,8 @@ def build(
     for res in results:
         if res["status"] == "OK":
             res["status"] = NOT_SAVED
+            res.pop("database_table", None)
+            res.pop("database_renamed", None)
             if problem:
                 res.update(status="ERROR", error=problem, user_message=f"No se pudo guardar la base. {problem}")
     return results if not problem else results + [

@@ -20,7 +20,7 @@ import shutil
 import threading
 import xml.etree.ElementTree as ET
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -107,6 +107,7 @@ class FieldStats:
     box: Optional[Box] = None  # solo números continuos
     source: str = ""  # de una columna _LIMPIO, el campo original
     clean: tuple[str, ...] = ()  # y las limpiezas con que se calculó
+    bad_dates: int = 0  # filas con una fecha fuera de los años 1 a 9999; están contadas en `nulls`
 
     @property
     def repeated(self) -> list[tuple[Any, int]]:
@@ -123,13 +124,28 @@ class FieldStats:
         return 100.0 * self.nulls / self.rows if self.rows else 0.0
 
     @property
+    def used(self) -> int:
+        """Filas con dato. Los porcentajes de los valores se calculan sobre ellas; las vacías tienen el suyo."""
+        return self.rows - self.nulls
+
+    @property
     def top_pct(self) -> float:
-        return 100.0 * self.top_count / self.rows if self.rows else 0.0
+        return 100.0 * self.top_count / self.used if self.used else 0.0
+
+    @property
+    def used_note(self) -> str:
+        """Sobre qué filas se calculan los porcentajes, o "" si no hay vacías."""
+        if not self.nulls or not self.used:
+            return ""
+        share = "menos de 0,1" if self.null_pct < 0.1 else "más de 99,9" if self.null_pct > 99.9 else cqvd.format_number(self.null_pct, 1)
+        return f"Sobre {cqvd.format_number(self.used)} filas con dato; {cqvd.format_number(self.nulls)} vacías ({share}\u00a0%)"
 
     @property
     def notice(self) -> str:
         if not self.rows:
             return ""
+        if self.bad_dates:
+            return "Fechas fuera de rango"
         if self.nulls == self.rows:
             return "Vacío"
         if self.rows > 1 and self.distinct == 1:
@@ -458,6 +474,11 @@ def compute_field_stats(
                 col = cqvd.prepare_symbol_column(mm, hdr, fh)
                 before = done
                 try:
+                    if col.bad_dates is not None:  # se exportan vacías
+                        st.bad_dates = int(cnt[col.bad_dates].sum())
+                        st.nulls += st.bad_dates
+                        cnt[col.bad_dates] = 0
+                        st.distinct = int(np.count_nonzero(cnt))
                     _fill_stats(st, col, cnt, cancelled, lambda n, name=fh.name: tick(n, f"Analizando {name}"))
                     ops = specs.get(fh.name)
                     if ops and pa.types.is_string(col.arrow_type) and (
@@ -1024,8 +1045,13 @@ def format_value(v: Any, thousands: bool = True) -> str:
 EXPORT_HEADERS = [
     "Campo", "Tipo", "Aviso", "Filas", "Distintos", "Nulos", "% nulos", "Mínimo", "Mediana", "Promedio", "Máximo",
     "Ceros", "Negativos", "Largo mínimo", "Largo promedio", "Largo máximo", "Textos vacíos", "Más frecuente",
-    "Apariciones", "% del más frecuente",
+    "Apariciones", "% del más frecuente (sobre filas con dato)",
 ]
+
+
+def safe_cell(value: Any) -> Any:
+    """Un texto que Excel tomaría como fórmula, con un apóstrofo adelante. Solo para informes: los datos no se tocan."""
+    return f"'{value}" if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
 
 
 def _export_row(s: FieldStats, thousands: bool) -> list[str]:
@@ -1037,12 +1063,16 @@ def _export_row(s: FieldStats, thousands: bool) -> list[str]:
     return [s.name, KIND_LABELS[s.kind], s.notice, *(format_value(v, thousands) for v in values)]
 
 
+def _safe_stats(s: FieldStats) -> FieldStats:
+    return replace(s, name=safe_cell(s.name), top_value=safe_cell(s.top_value))
+
+
 def export_stats_csv(stats: list[FieldStats], out_path: Path) -> None:
     """CSV con punto y coma, coma decimal y marca UTF-8, para abrir con doble clic en Excel en español."""
     with open(out_path, "w", newline="", encoding="utf-8-sig") as fp:
         writer = csv.writer(fp, delimiter=";")
         writer.writerow(EXPORT_HEADERS)
-        writer.writerows(_export_row(s, thousands=False) for s in stats)
+        writer.writerows(_export_row(_safe_stats(s), thousands=False) for s in stats)
 
 
 def export_diff_csv(diffs: list[FieldDiff], out_path: Path, first: str, second: str) -> None:
@@ -1050,15 +1080,15 @@ def export_diff_csv(diffs: list[FieldDiff], out_path: Path, first: str, second: 
     metrics = list(range(1, len(EXPORT_HEADERS)))
     with open(out_path, "w", newline="", encoding="utf-8-sig") as fp:
         writer = csv.writer(fp, delimiter=";")
-        writer.writerow(["Primer archivo", first])
-        writer.writerow(["Segundo archivo", second])
+        writer.writerow(["Primer archivo", safe_cell(first)])
+        writer.writerow(["Segundo archivo", safe_cell(second)])
         writer.writerow([])
         writer.writerow(
             ["Campo", "Resultado", "Qué cambió", *(f"{EXPORT_HEADERS[i]} ({n}.º)" for i in metrics for n in (1, 2))]
         )
         for d in diffs:
-            rows = [_export_row(s, thousands=False) if s is not None else [""] * len(EXPORT_HEADERS) for s in (d.first, d.second)]
-            writer.writerow([d.name, d.status, "; ".join(d.notes), *(row[i] for i in metrics for row in rows)])
+            rows = [_export_row(_safe_stats(s), thousands=False) if s is not None else [""] * len(EXPORT_HEADERS) for s in (d.first, d.second)]
+            writer.writerow([safe_cell(d.name), d.status, "; ".join(d.notes), *(row[i] for i in metrics for row in rows)])
 
 
 def _export_details(stats: list[FieldStats]) -> str:
@@ -1075,13 +1105,14 @@ def _export_details(stats: list[FieldStats]) -> str:
         return f'<div><h3>{title}</h3><table class="g">{lines}</table></div>'
 
     for s in stats:
-        used = s.rows - s.nulls
+        used = s.used
         blocks = []
         if s.bars:
             title = "Filas por fecha" if s.kind == "fecha" else "Distribución de los valores"
             blocks.append(block(title, [(b.detail, b.count) for b in s.bars], used))
         if s.repeated:
-            blocks.append(block("Valores más frecuentes", [(format_value(v), n) for v, n in s.repeated[:10]], used))
+            title = "Valores más frecuentes" + (f"<br><small>{esc(s.used_note)}</small>" if s.used_note else "")
+            blocks.append(block(title, [(format_value(v), n) for v, n in s.repeated[:10]], used))
         if blocks:
             parts.append(f'<details><summary>{esc(s.name)}</summary><div class="gs">{"".join(blocks)}</div></details>')
     return "<h2>Detalle por campo</h2>\n" + "\n".join(parts) if parts else ""

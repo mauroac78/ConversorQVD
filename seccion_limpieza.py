@@ -261,6 +261,7 @@ class CleanPanel(QSplitter):
     def filter_fields(self, query: str) -> None:
         for r, row in enumerate(self._rows):
             self.table.setRowHidden(r, query not in row.name.lower())
+        self._show_chosen()  # un campo que quedó oculto deja de estar elegido
 
     def suggested(self) -> dict[str, tuple[str, ...]]:
         """Los campos con algo sugerido que todavía no tienen, y cómo quedarían. Lo que ya se eligió manda."""

@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 import argparse
 import csv
@@ -186,7 +186,8 @@ _RE_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _RE_HTML_BLOCK_BREAK = re.compile(
     r"<(?:br\s*/?|/(?:p|div|li|tr|h[1-6]|blockquote))>", re.IGNORECASE
 )
-_RE_HTML_TAG = re.compile(r"<[^>]+>")
+# Como en un navegador, una etiqueta empieza pegada al «<»: en «a < b y c > d» no hay ninguna.
+_RE_HTML_TAG = re.compile(r"</?[A-Za-z][^>]*>|<[!?][^>]*>")
 _RE_HORIZ_WS = re.compile(r"[ \t]+")
 _RE_NL_SURROUND_WS = re.compile(r"[ \t]*\r?\n[ \t]*")
 _RE_MULTI_NL = re.compile(r"\n{3,}")
@@ -1046,6 +1047,61 @@ def verify_parquet_vs_qvd(
     }
 
 
+@contextmanager
+def _open_csv_bytes(csv_path: Path, comp: str, inner_name: str) -> Iterator[Any]:
+    """El CSV descomprimido, para leerlo por bloques."""
+    if comp == "none":
+        with csv_path.open("rb") as fp:
+            yield fp
+    elif comp == "gzip":
+        with gzip.open(csv_path, "rb") as fp:
+            yield fp
+    elif comp == "zip":
+        with zipfile.ZipFile(csv_path) as zf, zf.open(inner_name) as fp:
+            yield fp
+    elif comp == "zstd":
+        with pa.CompressedInputStream(str(csv_path), "zstd") as fp:
+            yield fp
+    else:
+        raise ValueError(f"Compresión CSV no soportada para verificar: {comp}")
+
+
+def _scan_csv_rows(
+    stream: Any, wanted: list[int], check: Optional[Callable[[], None]] = None, block_size: int = 1 << 19
+) -> tuple[int, dict[int, bytes]]:
+    """Cuántos renglones tiene un CSV y el contenido de los pedidos (en orden; el 0 es el encabezado).
+
+    Un salto de línea entre comillas es parte del valor. Las comillas duplicadas se anulan de a pares.
+    """
+    row, inside, pending = 0, 0, bytearray()
+    found: dict[int, bytes] = {}
+    k, tail = 0, False
+    while block := stream.read(block_size):
+        if check is not None:
+            check()
+        data = np.frombuffer(block, dtype=np.uint8)
+        quotes = (np.cumsum(data == 34, dtype=np.uint8) + np.uint8(inside)) & 1
+        ends = np.flatnonzero((data == 10) & (quotes == 0))
+        inside = int(quotes[-1])
+        while k < len(wanted) and wanted[k] < row + ends.size:
+            i = wanted[k] - row
+            start = int(ends[i - 1]) + 1 if i else 0
+            found[wanted[k]] = (bytes(pending) if i == 0 else b"") + block[start : int(ends[i]) + 1]
+            k += 1
+        if ends.size:
+            pending.clear()
+            row += int(ends.size)
+        last = int(ends[-1]) + 1 if ends.size else 0
+        tail = last < len(block)
+        if k < len(wanted) and wanted[k] == row:
+            pending += block[last:]
+    if tail:  # el último renglón no termina con un salto
+        if k < len(wanted) and wanted[k] == row:
+            found[row] = bytes(pending)
+        row += 1
+    return row, found
+
+
 def _csv_value_matches(qvd_val: Any, csv_str: str) -> bool:
     """Compara un valor decodificado del QVD contra la celda serializada en texto CSV."""
     if qvd_val is None:
@@ -1058,7 +1114,7 @@ def _csv_value_matches(qvd_val: Any, csv_str: str) -> bool:
         if np.isnan(qvd_val):
             return csv_str == "" or csv_str.lower() == "nan"
         try:
-            return abs(float(csv_str) - qvd_val) <= 1e-9
+            return float(csv_str) == qvd_val if np.isinf(qvd_val) else abs(float(csv_str) - qvd_val) <= 1e-9
         except ValueError:
             return False
     if isinstance(qvd_val, datetime.datetime):
@@ -1086,6 +1142,7 @@ def verify_csv_vs_qvd(
     clean_html_cols: Optional[list[str] | limpieza.Specs] = None,
     hidden: frozenset[str] = frozenset(),
     rows: Optional[np.ndarray] = None,
+    check: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
     """Verifica encabezado, estructura con saltos de línea y valores del CSV contra el QVD."""
     csv.field_size_limit(min(sys.maxsize, 128 * 1024 * 1024))
@@ -1100,7 +1157,11 @@ def verify_csv_vs_qvd(
     text_stream: Any = None
 
     try:
-        if comp == "none":
+        n_records = header.no_of_records if rows is None else len(rows)
+        full_scan = n_records <= 200_000
+        if not full_scan:
+            pass  # se recorre en binario, más abajo
+        elif comp == "none":
             text_stream = csv_path.open("r", encoding="utf-8-sig", newline="")
         elif comp == "gzip":
             text_stream = gzip.open(csv_path, "rt", encoding="utf-8-sig", newline="")
@@ -1114,7 +1175,18 @@ def verify_csv_vs_qvd(
         else:
             raise ValueError(f"Compresión CSV no soportada para verificar: {csv_compression}")
 
-        reader = csv.reader(text_stream, delimiter=delim, quotechar='"', doublequote=True)
+        # Hasta 200.000 filas se interpreta el archivo entero. En los más grandes se cuentan todas las filas, pero se
+        # interpretan solo las de la muestra: las dos formas miran el comienzo, el centro y el final.
+        sample = _sample_indices(n_records, max_samples)
+        row_count = 0
+        if full_scan:
+            reader = csv.reader(text_stream, delimiter=delim, quotechar='"', doublequote=True)
+        else:
+            with _open_csv_bytes(csv_path, comp, inner_csv_name) as stream:
+                row_count, found = _scan_csv_rows(stream, [0, *(i + 1 for i in sample)], check)
+            row_count -= 1  # el encabezado
+            text = (found[k].decode("utf-8-sig" if k == 0 else "utf-8") for k in sorted(found))
+            reader = csv.reader(text, delimiter=delim, quotechar='"', doublequote=True)
         try:
             csv_header = next(reader)
         except StopIteration as exc:
@@ -1125,7 +1197,6 @@ def verify_csv_vs_qvd(
                 f"Columnas distintas en {csv_path.name}: CSV={csv_header}, Esperadas={expected_names}"
             )
 
-        n_records = header.no_of_records if rows is None else len(rows)
         if n_records == 0:
             extra_rows = sum(1 for _ in reader)
             if extra_rows != 0:
@@ -1139,25 +1210,20 @@ def verify_csv_vs_qvd(
                 "details": [],
             }
 
-        # Para <=200k filas verificamos todo el stream (conteo + muestreo inicio/centro/fin);
-        # en tablas de millones de filas muestreamos las primeras filas en O(1) para evitar descomprimir GBs.
-        full_scan = n_records <= 200_000
-        sample_set = (
-            set(_sample_indices(n_records, max_samples))
-            if full_scan
-            else set(range(min(n_records, min(max_samples, 500))))
-        )
-        max_needed = max(sample_set) if not full_scan else n_records
+        if not full_scan and row_count != n_records:
+            raise AssertionError(
+                f"Cantidad de filas distinta en {csv_path.name}: CSV={row_count}, QVD={n_records}"
+            )
+        sample_set = set(sample)
 
         mismatches = 0
         details: list[str] = []
         checked = 0
-        row_count = 0
         rec_sz = header.record_byte_size
         rec_off = header.record_offset
 
-        for idx_r, csv_row in enumerate(reader):
-            row_count += 1
+        for idx_r, csv_row in enumerate(reader) if full_scan else zip(sample, reader):
+            row_count += full_scan
             if idx_r in sample_set:
                 checked += 1
                 if not csv_row and len(expected_names) == 1:
@@ -1192,9 +1258,6 @@ def verify_csv_vs_qvd(
                                 )
                         pos_c += 1
 
-            if not full_scan and idx_r >= max_needed:
-                break
-
         if full_scan and row_count != n_records:
             raise AssertionError(
                 f"Cantidad de filas distinta en {csv_path.name}: CSV={row_count}, QVD={n_records}"
@@ -1203,7 +1266,7 @@ def verify_csv_vs_qvd(
         return {
             "status": "OK" if mismatches == 0 else "FAIL",
             "parquet_rows": n_records,
-            "output_rows": row_count if full_scan else n_records,
+            "output_rows": row_count,
             "checked_rows": checked,
             "mismatches": mismatches,
             "details": details,
@@ -1949,12 +2012,15 @@ def _output_columns(
     cleaner: Optional[HtmlCleanPool],
     timings: Optional[dict[str, float]] = None,
     failed: Optional[dict[str, set[int]]] = None,
+    bad_dates: Optional[dict[str, int]] = None,
 ) -> Callable[[PreparedColumn, pa.Array, np.ndarray], list[pa.Array]]:
     """Qué columnas de salida genera cada campo leído: el original, su versión `_LIMPIO` o ambas."""
 
     def derive(col: PreparedColumn, arr: pa.Array, idx: np.ndarray) -> list[pa.Array]:
         name = col.header.name
         out = [] if name in hidden else [arr]
+        if bad_dates is not None and col.bad_dates is not None:
+            bad_dates[name] = bad_dates.get(name, 0) + int(col.bad_dates[idx[idx >= 0]].sum())
         if name in clean_set:
             t_clean = time.perf_counter()
             out.append(clean_html_chunk_from_indices(
@@ -2011,6 +2077,13 @@ def describe_not_converted(counts: dict[str, int]) -> str:
     """Aviso para las limpiezas a número o a fecha con valores que no se pudieron convertir."""
     detail = ", ".join(f"{name}{limpieza.SUFFIX} ({format_number(n)})" for name, n in counts.items())
     return f"Hay valores que no se pudieron convertir y quedan vacíos en: {detail}. Entre paréntesis, cuántos distintos."
+
+
+def describe_bad_dates(counts: dict[str, int]) -> str:
+    """Aviso para los campos con fechas que no se pueden representar."""
+    detail = ", ".join(f"{name} ({format_number(n)})" for name, n in counts.items())
+    return (f"Hay fechas fuera de rango (antes del año 1 o después del 9999) y quedan vacías en: {detail}. "
+            "Entre paréntesis, cuántas filas.")
 
 
 def _apply_field_changes(
@@ -2181,6 +2254,7 @@ def process_qvd_file(
     active_clean_cols: list[str] = []
     clean_caches: dict[str, dict[int, Any]] = {}
     not_converted: dict[str, set[int]] = {}
+    bad_dates: dict[str, int] = {}
     cleaner: Optional[HtmlCleanPool] = None
     plan = plan_parallelism(workers)
     null_counts: dict[str, int] = {}
@@ -2273,7 +2347,7 @@ def process_qvd_file(
                     )
                     _check_cancel()
                     out_rows = len(rows)
-                    lines = filtros.describe(row_filter)
+                    lines = filtros.describe(row_filter, {n: filtros._real_kind(c) for n, c in by_name.items()})
                     report["row_filter"] = {
                         "conditions": [asdict(c) for c in row_filter.conditions],
                         "mode": row_filter.mode,
@@ -2419,7 +2493,7 @@ def process_qvd_file(
                 try:
                     total_chunks = max(1, (out_rows + chunk_rows - 1) // chunk_rows)
                     done = 0
-                    derive = _output_columns(clean_set, hidden, clean_caches, cleaner, timings, not_converted)
+                    derive = _output_columns(clean_set, hidden, clean_caches, cleaner, timings, not_converted, bad_dates)
                     with closing(reader.batches(rows, chunk_rows, schema, derive)) as batches:
                         _check_cancel()
                         for batch in batches:
@@ -2472,6 +2546,10 @@ def process_qvd_file(
                 if report["clean_not_converted"]:
                     print(f"[AVISO] {describe_not_converted(report['clean_not_converted'])}")
 
+                if any(bad_dates.values()):
+                    report["bad_dates"] = {name: n for name, n in bad_dates.items() if n}
+                    print(f"[AVISO] {describe_bad_dates(report['bad_dates'])}")
+
                 if not skip_verify:
                     _check_cancel()
                     _emit("verifying", 0.86, f"Verificando integridad QVD vs {fmt.upper()}...")
@@ -2500,6 +2578,7 @@ def process_qvd_file(
                             clean_html_cols=clean_set,
                             hidden=hidden,
                             rows=rows,
+                            check=_check_cancel,
                         )
                     if verify_full:
                         if with_html and plan.clean_processes:
@@ -2625,6 +2704,7 @@ def process_qvd_file(
                     },
                     "filtro": (report.get("row_filter") or {}).get("description", []),
                     "campos_no_exportados": report.get("excluded_columns", []),
+                    **({"fechas_fuera_de_rango": report["bad_dates"]} if report.get("bad_dates") else {}),
                     "verificacion": {
                         "estado": ver.get("status", "NO"),
                         "nivel": ver.get("level", VERIFY_NONE),

@@ -124,12 +124,13 @@ class ChartPanel(QFrame):
             self.lbl_note.setText("Calculá las estadísticas y elegí un campo de la tabla para ver su gráfico.")
             self.lbl_note.setVisible(True)
             return
-        used = s.rows - s.nulls
+        used = s.used
         bars = s.bars or s.length_bars
         self.lbl_bars.setText(graficos.bars_title(s) if s.bars else graficos.LENGTH_TITLE)
         self.histogram.show_bars(bars, used)
         self.box_plot.show_box(s.box, s.minimum, s.maximum, used)
         top = s.repeated[: self.TOP]
+        self.lbl_top.setText("Valores más frecuentes" + (f"\n{s.used_note}" if s.used_note else ""))
         self.top_values.show_values(top, used)
         for widgets, visible in (
             ((self.lbl_bars, self.histogram), bool(bars)), ((self.lbl_box, self.box_plot), s.box is not None),
@@ -216,7 +217,7 @@ class FieldExplorer(QDialog):
         if not 0 <= row < len(self._stats):
             return
         s = self._stats[row]
-        used = s.rows - s.nulls
+        used = s.used
         self.lbl_name.setText(s.name)
         self.lbl_summary.setText(graficos.field_summary(s))
         self.lbl_bars.setText(graficos.bars_title(s))
@@ -233,7 +234,7 @@ class FieldExplorer(QDialog):
         self.lengths.show_bars(s.length_bars, used)
         for widget in (self.lbl_lengths, self.lengths):
             widget.setVisible(bool(s.length_bars))
-        self.lbl_top.setText("Valores más frecuentes")
+        self.lbl_top.setText("Valores más frecuentes" + (f"\n{s.used_note}" if s.used_note else ""))
         top = s.repeated
         self.top_values.show_values(top, used)
         rest = used - sum(n for _v, n in top)

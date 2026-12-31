@@ -1009,11 +1009,18 @@ def test_actualizacion_red_lenta(tmp: Path, chico: Path, grande: Path) -> None:
 
 
 def test_actualizacion_conserva_anterior(tmp: Path, chico: Path, grande: Path) -> None:
-    """Corre el reemplazo real sobre carpetas de prueba: instala la nueva y deja la anterior al lado."""
+    """Corre el reemplazo real sobre carpetas de prueba: instala la nueva, deja la anterior al lado y no toca lo ajeno."""
+    import ctypes
+    from ctypes import wintypes
+
     act = gui.actualizacion
     app_dir, anterior = tmp / "Mi programa", tmp / "Mi programa.anterior"
     app_dir.mkdir()
     (app_dir / "propio.txt").write_text("mío")
+    (app_dir / "Mis salidas").mkdir()
+    (app_dir / "Mis salidas" / "datos.parquet").write_text("datos")
+    anterior.mkdir()
+    (anterior / "rescatado.txt").write_text("de otra actualización")
     trabajo = tmp / "trabajo"
     trabajo.mkdir()
     previo = None
@@ -1024,17 +1031,318 @@ def test_actualizacion_conserva_anterior(tmp: Path, chico: Path, grande: Path) -
         assert r["status"] == "ok" and Path(r["detail"]) == anterior, r
         assert (app_dir / "ConversorQVD.exe").read_text() == f"exe {version}"
         if previo is None:
-            assert [p.name for p in anterior.iterdir()] == ["propio.txt"], "conserva también lo ajeno al programa"
+            assert [p.name for p in anterior.iterdir()] == ["rescatado.txt"], "no había programa que copiar"
         else:
             assert (anterior / "ConversorQVD.exe").read_text() == f"exe {previo}" and not (anterior / "propio.txt").exists()
+        assert (app_dir / "propio.txt").read_text() == "mío" and (app_dir / "Mis salidas" / "datos.parquet").exists()
+        assert (anterior / "rescatado.txt").exists(), "lo ajeno que había en la copia tampoco se borra"
+        assert not (tmp / "Mi programa.respaldo").exists()
         previo = version
-    mensajes.clear()
-    gui._show_update_result(None, r)
-    assert str(anterior) in mensajes[-1][1], mensajes
+    # Ofrece recuperar lo que una actualización vieja dejó solo en la copia, sin pisar lo que ya está.
+    (anterior / "propio.txt").write_text("viejo")
+    preguntas, original = [], gui.QMessageBox.question
+    try:
+        gui.QMessageBox.question = staticmethod(lambda *a, **k: preguntas.append(a[2]) or respuesta)
+        mensajes.clear()
+        respuesta = QMessageBox.No
+        gui._show_update_result(None, r)
+        assert str(anterior) in mensajes[-1][1] and (anterior / "rescatado.txt").exists(), mensajes
+        assert "rescatado.txt" in preguntas[0] and "propio.txt" not in preguntas[0], preguntas
+        respuesta = QMessageBox.Yes
+        gui._show_update_result(None, r)
+        assert (app_dir / "rescatado.txt").exists() and (app_dir / "propio.txt").read_text() == "mío"
+        gui._show_update_result(None, r)
+        assert len(preguntas) == 2, "sin nada para recuperar no pregunta"
+    finally:
+        gui.QMessageBox.question = original
     # Si no se puede instalar, vuelve a la que estaba.
     act.launch_updater(app_dir, tmp / "no existe", "10.0.0", 0x7FFFFFFC, trabajo, relaunch=False).wait(60)
     r = json.loads(act.RESULT_FILE.read_text(encoding="utf-8-sig"))
     assert r["status"] == "error" and (app_dir / "ConversorQVD.exe").read_text() == "exe 9.0.0", r
+    assert (anterior / "ConversorQVD.exe").read_text() == "exe 8.0.0", "si no empezó, la copia anterior sigue"
+    # Falla a mitad de camino, por un archivo en uso: restaura lo que ya había cambiado.
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateFileW.restype, k32.CloseHandle.argtypes = wintypes.HANDLE, [wintypes.HANDLE]
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                wintypes.DWORD, wintypes.HANDLE]
+    for donde, comparte, dice in (("nueva", 0, "Se restauró"), ("programa", 1, "Se restauró")):
+        nueva = act.prepare_update(zip_portable(tmp, "11.0.0"), trabajo)
+        ruta = (nueva if donde == "nueva" else app_dir) / gui.GUIDE_NAME
+        ruta.write_text(f"otra guía, de {donde}")
+        bloqueo = k32.CreateFileW(str(ruta), 0x80000000, comparte, None, 3, 0, None)
+        try:
+            act.launch_updater(app_dir, nueva, "11.0.0", 0x7FFFFFFC, trabajo, relaunch=False).wait(60)
+        finally:
+            k32.CloseHandle(bloqueo)
+        r = json.loads(act.RESULT_FILE.read_text(encoding="utf-8-sig"))
+        assert r["status"] == "error" and dice in r["detail"], (donde, r)
+        assert (app_dir / "ConversorQVD.exe").read_text() == "exe 9.0.0" and (app_dir / "propio.txt").exists(), donde
+
+
+def test_fechas_fuera_de_rango(tmp: Path, chico: Path, grande: Path) -> None:
+    """Una fecha que no se puede representar queda vacía y se avisa; antes frenaba el archivo entero."""
+    import datetime
+
+    import calidad
+    import pyarrow.parquet as pq
+
+    tope = 2958465  # 31/12/9999
+    casos = {
+        "DATE": [45000, tope, tope + 1, 99_999_999, -693_593, -693_594, tope + 1],
+        "TIMESTAMP": [45000.5, tope + 0.5, tope + 1.0, 1e12, -693_593.0, -693_594.0, tope + 1.0],
+        "DUAL": [(45000, "a"), (tope, "b"), (tope + 1, "c"), (99_999_999, "d"), (-693_593, "e"), (-693_594, "f"), (tope + 1, "c")],
+    }
+    for caso, valores in casos.items():
+        q = crear_qvd(tmp / f"{caso}.qvd", {"F": ("DATE" if caso == "DUAL" else caso, valores), "N": ("INTEGER", list(range(7)))})
+        for fmt in ("parquet", "csv"):
+            r = procesar(q, tmp / caso, fmt, verify_full=True, save_receipt=True)
+            assert r["status"] == "OK" and r["bad_dates"] == {"F": 4} and r["verification"]["status"] == "OK", (caso, fmt, r)
+            assert json.loads(Path(r["receipt_path"]).read_text(encoding="utf-8"))["fechas_fuera_de_rango"] == {"F": 4}
+        leido = pq.read_table(tmp / caso / f"{caso}.parquet")["F"].to_pylist()
+        assert [v is None for v in leido] == [False, False, True, True, False, True, True], (caso, leido)
+        assert leido[1].year == 9999 and leido[4].year == 1
+        st = gui.analisis.compute_field_stats(q)[0]
+        assert (st.nulls, st.distinct, st.bad_dates, st.notice) == (4, 3, 4, "Fechas fuera de rango") and st.maximum.year == 9999, st
+        tabla = consultas.make_tables([q])
+        vista = consultas.preview(tabla, f"SELECT count(F), count(*) FROM {consultas.ident(tabla[0].name)}", 5)
+        assert vista.rows == [(3, 7)] and any("fuera de rango" in n and "F" in n for n in vista.notices), vista
+        vacias = filtros.RowFilter((filtros.Condition("F", "empty"),))
+        assert procesar(q, tmp / f"{caso}_f", row_filter=vacias)["no_of_records"] == 4
+        assert calidad.check_file(q, [calidad.Rule("F", calidad.NOT_EMPTY)]).results[0].failed == 4
+    assert gui._has_warning({"bad_dates": {"F": 4}}) and "F (4)" in gui.cqvd.describe_bad_dates({"F": 4})
+    # Todas fuera de rango: el campo queda vacío.
+    q = crear_qvd(tmp / "todas.qvd", {"F": ("DATE", [tope + 1, tope + 2]), "N": ("INTEGER", [1, 2])})
+    assert procesar(q, tmp / "t")["status"] == "OK" and gui.analisis.compute_field_stats(q)[0].nulls == 2
+    # La ventana lo cuenta en Resultados.
+    w = ventana(tmp / "v", tmp / "DATE.qvd")
+    convertir(w)
+    assert "avisos" in w.lbl_header_badge.text().lower(), w.lbl_header_badge.text()
+
+
+def test_ocultar_valores_de_errores(tmp: Path, chico: Path, grande: Path) -> None:
+    """El registro sin valores no deja ver datos ni la consulta en ningún error, y sigue diciendo de qué archivo es."""
+    import registro
+
+    for texto in (
+        "QueryError: Could not convert string value 'PEREZ' to DOUBLE",
+        "[ERROR] VENTAS_2025.qvd: DuckDB no pudo resolver la consulta: Could not convert string 'O''PEREZ' to INT32",
+        "Detalle técnico: OutOfRangeException: Type INT64 with value 98765432100 can't be cast",
+        "duckdb.duckdb.ConversionException: Conversion Error: PEREZ\n\nLINE 1: SELECT 'PEREZ', 98765432100 FROM T\n               ^".replace(": PEREZ", ": 'PEREZ'"),
+        "[ERROR] VENTAS_2025.qvd: el valor «9» no es una fecha",
+    ):
+        oculto = registro.hide_values(texto)
+        assert "PEREZ" not in oculto and "98765432100" not in oculto and "«9»" not in oculto and registro.HIDDEN in oculto, oculto
+        assert ("VENTAS_2025.qvd" in texto) == ("VENTAS_2025.qvd" in oculto), oculto
+    igual = "VENTAS_2025.qvd: 1.200 filas en 3,5 s"
+    assert registro.hide_values(igual) == igual
+
+
+def test_filtros_textos_y_listas(tmp: Path, chico: Path, grande: Path) -> None:
+    F, C = filtros.RowFilter, filtros.Condition
+    q = crear_qvd(tmp / "n.qvd", {"N": ("REAL", [1.0, 1.5, 2.5, 5.0]), "F": ("DATE", [45000, 45001, 45002, 45003])})
+    for lista, espera in (("1,5; 2,5", [1.5, 2.5]), ("1, 5", [1.0, 5.0]), ("1,5", [1.5]), ("1,2,5", [1.0, 2.0, 5.0]), ("1,5\n2,5", [1.5, 2.5])):
+        assert filtros._numbers_in_list(lista) == espera, lista
+    for campo, op, valor, dice in (("N", "in", "1,5, 2,5", "punto y coma"), ("N", "gt", "", "Falta el número"),
+                                   ("F", "gt", "31/13/2024", "no es una fecha")):
+        try:
+            procesar(q, tmp / "s", row_filter=F((C(campo, op, valor),)))
+        except filtros.FilterError as exc:
+            assert dice in str(exc), (valor, exc)
+        else:
+            raise AssertionError(f"tenía que fallar: {valor}")
+    r = procesar(q, tmp / "s", row_filter=F((C("N", "gt", "2"), C("F", "gt", "01/01/2000"))))
+    assert r["row_filter"]["description"][:2] == ["1. N es mayor que 2", "2. F es posterior a 01/01/2000"], r["row_filter"]
+
+
+def test_limpieza_no_pierde_texto(tmp: Path, chico: Path, grande: Path) -> None:
+    import limpieza
+
+    limpio = cqvd.clean_html_text
+    assert limpio("si a < b y c > d fin") == "si a < b y c > d fin" and limpio("1<2 y 3>2") == "1<2 y 3>2"
+    assert limpio("<p class='x'>Hola</p><br/><!-- no --><o:p>fin</o:p>") == "Hola\n\nfin"
+    n = lambda t: limpieza.to_number(t, "numero_coma")
+    assert n("10000000000000000000000") is None and n("1234567890123456") is None
+    assert n("100000000000000") == 1e14 and n("1500,000000000000000000") == 1500 and n("0,000000000000000005") == 5e-18
+
+
+def test_corrector_no_cambia_el_resultado(tmp: Path, chico: Path, grande: Path) -> None:
+    q = crear_qvd(tmp / "T1.qvd", {"N": ("INTEGER", [1, 2, 3]), "T": ("ASCII", ["xxa", "b", "c"])})
+    tablas = consultas.make_tables([q])
+    revisor = consultas.corrector.Checker(tablas, consultas.ident)
+    try:
+        def fijo(sql: str) -> str:
+            return revisor.check(sql).fixed
+        sql = fijo("SELECT charindex(concat('a', ''), T) AS P FROM T1 WHERE N = 1")
+        assert "instr(T, concat('a', ''))" in sql and consultas.preview(tablas, sql, 5).rows == [(3,)], sql
+        assert fijo("SELECT charindex('a', T, 2) FROM T1") == ""
+        p = revisor.check("SELECT to_char(N, 'YYYY') FROM T1")
+        assert p.fixed == "" and "strftime" in p.message, p
+        assert fijo("SELECT TOP 5  'a   b' AS X FROM T1") == "SELECT 'a   b' AS X FROM T1\nLIMIT 5"
+        assert revisor.check("SELECT * FROM T1 WHERE struct_pack(a := NULL) IS NOT NULL") is None
+        assert "IS NULL" in fijo("SELECT * FROM T1 WHERE T = NULL")
+    finally:
+        revisor.close()
+    for fin in ("", ";", " ; -- comentario", "; /* fin */ ;", " -- comentario", "\n-- a;b\n"):
+        assert consultas.count(tablas, "SELECT * FROM T1 WHERE T <> ';'" + fin) == 3, repr(fin)
+
+
+def test_verificar_csv_grande(tmp: Path, chico: Path, grande: Path) -> None:
+    """Un CSV de más de 200.000 filas se cuenta entero, y la muestra mira también el centro y el final."""
+    import csv
+    import io
+
+    rnd = random.Random(7)
+    for _ in range(300):  # el contador rápido coincide con el lector común, corte donde corte cada bloque
+        filas = [[rnd.choice(["", "a", 'x"y', "l\nm", '"', "\r\n", "ñ;", '""\n'])] * 2 for _ in range(rnd.randint(1, 12))]
+        texto = io.StringIO()
+        csv.writer(texto, delimiter=";", lineterminator="\n").writerows(filas)
+        crudo = texto.getvalue().encode()[: -1 if rnd.random() < 0.3 else None]
+        quiere = sorted(rnd.sample(range(len(filas)), rnd.randint(1, len(filas))))
+        total, hallado = cqvd._scan_csv_rows(io.BytesIO(crudo), quiere, block_size=rnd.randint(1, 9))
+        assert total == len(filas) and sorted(hallado) == quiere, (filas, total)
+        for k in quiere:
+            assert next(csv.reader(io.StringIO(hallado[k].decode(), newline=""), delimiter=";")) == filas[k], (k, filas)
+
+    n = 200_500
+    q = crear_qvd(tmp / "g.qvd", {"N": ("INTEGER", list(range(n))), "T": ("ASCII", ["a\nb", 'c"d'] * (n // 2)),
+                                  "R": ("REAL", [float("inf"), float("-inf"), 1.5, None] * (n // 4))})
+    for comp in ("none", "gzip", "zip", "zstd"):
+        r = procesar(q, tmp / comp, "csv", comp)
+        v = r["verification"]
+        assert r["status"] == "OK" and v["output_rows"] == n and v["checked_rows"] == 1000, (comp, r["status"], v)
+    with cqvd.QvdReader(q) as lector_qvd:
+        def verificar(contenido: bytes) -> dict:
+            (tmp / "malo.csv").write_bytes(contenido)
+            return cqvd.verify_csv_vs_qvd(lector_qvd.header, lector_qvd.mm, lector_qvd.columns, tmp / "malo.csv", ";", "none", "")
+        bueno = (tmp / "none" / "g.csv").read_bytes()
+        assert verificar(bueno)["status"] == "OK"
+        fin = f"\n{n - 1};".encode()
+        assert fin in bueno and verificar(bueno.replace(fin, b"\n7;"))["mismatches"] == 1, "mira el final"
+        try:
+            verificar(bueno[: len(bueno) // 2])
+        except AssertionError as exc:
+            assert "Cantidad de filas" in str(exc), exc
+        else:
+            raise AssertionError("un CSV cortado no puede verificar bien")
+
+
+def test_base_tolera_temporal_en_uso(tmp: Path, chico: Path, grande: Path) -> None:
+    """No poder borrar un archivo temporal no descarta la base. Si la base no se guarda, ninguna tabla dice estar en ella."""
+    import base_duckdb
+
+    q = crear_qvd(tmp / "x.qvd", {"N": ("INTEGER", [1, 2, 3])})
+    original = Path.unlink
+
+    def en_uso(self, missing_ok=False):
+        if self.suffix == ".parquet":
+            raise PermissionError(13, "en uso")
+        return original(self, missing_ok=missing_ok)
+
+    def armar(nombre: str, falla: bool) -> list[dict]:
+        convertir_uno = lambda i, work: {"status": "ERROR", "error": "x"} if i and falla else procesar(q, work, save_receipt=False)
+        return base_duckdb.build(tmp / nombre, ["A", "B"], convertir_uno, lambda *_a: None, lambda: False)
+
+    Path.unlink = en_uso
+    try:
+        assert [r["status"] for r in armar("si.duckdb", False)] == ["OK", "OK"]
+    finally:
+        Path.unlink = original
+    assert (tmp / "si.duckdb").exists() and sorted(p.name for p in tmp.iterdir()) == ["si.duckdb", "x.qvd"], list(tmp.iterdir())
+    r = armar("no.duckdb", True)
+    assert r[0]["status"] == base_duckdb.NOT_SAVED and "database_table" not in r[0] and not (tmp / "no.duckdb").exists(), r
+
+
+def test_informes_sin_formulas(tmp: Path, chico: Path, grande: Path) -> None:
+    """En el CSV de estadísticas, un texto que Excel tomaría como fórmula lleva un apóstrofo. Los números no cambian."""
+    q = crear_qvd(tmp / "f.qvd", {"=T": ("ASCII", ["=1+1", "=1+1", "b"]), "N": ("INTEGER", [-1, -1, 3])})
+    st = analisis.compute_field_stats(q)
+    analisis.export_stats_csv(st, tmp / "s.csv")
+    texto = (tmp / "s.csv").read_text(encoding="utf-8-sig")
+    assert "\n'=T;" in texto and ";'=1+1;" in texto and ";-1;" in texto and st[0].top_value == "=1+1", texto
+
+
+def test_convertir_sin_contradicciones(tmp: Path, chico: Path, grande: Path) -> None:
+    """Lo que dicen la lista, las tarjetas, el pie y el botón de Convertir coincide con lo que se va a escribir."""
+    F, C = filtros.RowFilter, filtros.Condition
+    w = ventana(tmp / "sal", *tienda(tmp)[:3])
+    page = w.convert_page
+    listo = lambda: esperar(lambda: w._worker is None and w._detect_worker is None and w._estimate_worker is None
+                            and w._tally_worker is None and not w._estimate_timer.isActive())
+    marcas = lambda i: [t for t, _c in w.tbl_files.item(i, 1).data(gui.FILE_ROLE)[2]]
+    w.items[0].row_filter = F((C("NRO", "lt", "-5"),))
+    w.items[1].included = False
+    w.tabs.setCurrentIndex(gui.CONVERT)
+    w._refresh_files_table()
+    listo()
+    assert w.lbl_stage.text() == "Se va a escribir 1 archivo Parquet." and w.btn_convert.isEnabled(), w.lbl_stage.text()
+    # Un filtro que no deja filas y nada más: no hay qué convertir.
+    w.tbl_files.item(2, 0).setCheckState(Qt.Unchecked)
+    listo()
+    assert not w.items[2].included
+    assert "no hay nada para convertir" in w.lbl_stage.text() and not w.btn_convert.isEnabled(), w.lbl_stage.text()
+    # Originales: lleva también los desmarcados, y se dice en la lista y en la tarjeta.
+    assert marcas(1) == ["Fuera del lote"]
+    page.cards["originals"].check.click()
+    page.cards["files"].check.click()
+    listo()
+    assert page.selected() == ("originals",) and marcas(1) == ["Solo original"], marcas(1)
+    assert "Incluye 2 desmarcados" in page.cards["originals"].lbl_count.text(), page.cards["originals"].lbl_count.text()
+    assert "Archivos procesados no está tildado" in w.lbl_note.text(), w.lbl_note.text()
+    # «Ir a Convertir» no cambia lo tildado.
+    w.tabs.setCurrentIndex(gui.FILES)
+    w.btn_next.click()
+    assert w.tabs.currentIndex() == gui.CONVERT and page.selected() == ("originals",)
+    # Con un separador que no sirve, el botón no se puede usar.
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+    w.cmb_csv_sep.setCurrentIndex(w.cmb_csv_sep.findData("__custom__"))
+    w.txt_csv_sep_custom.setText("ab")
+    assert not w.btn_convert.isEnabled() and "separador" in w.lbl_stage.text(), w.lbl_stage.text()
+    w.txt_csv_sep_custom.setText("#")
+    assert w.btn_convert.isEnabled() and "Se van a escribir 3 archivos CSV" in w.lbl_stage.text(), w.lbl_stage.text()
+
+
+def test_buscador_y_limpieza(tmp: Path, chico: Path, grande: Path) -> None:
+    """Un campo que el buscador oculta deja de estar elegido en Limpieza. Y el filtro se describe según el tipo."""
+    w = ventana(tmp / "sal", *tienda(tmp)[:1])
+    w.tabs.setCurrentIndex(gui.PREPARE)
+    w.tbl_files.selectRow(0)
+    w.fields_stack.setCurrentIndex(gui.CLEAN_VIEW)
+    w._load_clean_panel()
+    esperar(lambda: w._sample_worker is None and w.clean_panel._rows)
+    p = w.clean_panel
+    p.table.selectRow(0)
+    nombre = p.lbl_name.text()
+    assert p.page.isEnabled() and nombre == p._rows[0].name
+    w.txt_field_filter.setText("zzz")
+    assert not p.page.isEnabled() and p.lbl_name.text() == "Limpiezas"
+    w.txt_field_filter.setText("")
+    assert p.page.isEnabled() and p.lbl_name.text() == nombre
+    w.items[0].row_filter = filtros.RowFilter((filtros.Condition("NRO", "gt", "5"),))
+    w.fields_stack.setCurrentIndex(gui.OUTPUT_VIEW)
+    w._show_output_summary()
+    assert "NRO es mayor que 5" in w.lbl_out_filter.text(), w.lbl_out_filter.text()
+
+
+def test_porcentaje_sobre_filas_con_dato(tmp: Path, chico: Path, grande: Path) -> None:
+    """La tabla, los gráficos y los informes calculan el porcentaje del más frecuente sobre las mismas filas."""
+    import ventanas_datos
+
+    q = crear_qvd(tmp / "v.qvd", {"V": ("INTEGER", [3] * 8 + [2] * 2 + [None] * 90), "N": ("INTEGER", [7] * 50 + list(range(50)))})
+    st = analisis.compute_field_stats(q)
+    v, n = st
+    assert (v.top_pct, v.used, v.used_note) == (80.0, 10, "Sobre 10 filas con dato; 90 vacías (90,0\u00a0%)") and n.used_note == ""
+    texto, ayuda = gui._stats_cells(v)[-1]
+    assert texto == "80,0 % · 3" and v.used_note in ayuda, (texto, ayuda)
+    analisis.export_stats_csv(st, tmp / "s.csv")
+    assert ";3;8;80\n" in (tmp / "s.csv").read_text(encoding="utf-8-sig").replace("\r", "")
+    analisis.export_stats_html(st, tmp / "s.html", "v")
+    assert "80,0 %" in (h := (tmp / "s.html").read_text(encoding="utf-8")) and v.used_note in h
+    ventana_graficos = ventanas_datos.FieldExplorer(None, "v", st, "V")
+    assert v.used_note in ventana_graficos.lbl_top.text()
+    ventana_graficos._show_field(1)
+    assert ventana_graficos.lbl_top.text() == "Valores más frecuentes"
+    vacio = analisis.compute_field_stats(crear_qvd(tmp / "z.qvd", {"V": ("INTEGER", [None, None]), "N": ("INTEGER", [1, 2])}))[0]
+    assert vacio.top_pct == 0 and vacio.used_note == ""
 
 
 def test_portable_liviano(tmp: Path, chico: Path, grande: Path) -> None:
@@ -3261,10 +3569,12 @@ def test_convertir_resultado_de_consulta(tmp: Path, chico: Path, grande: Path) -
         # Una consulta que falla no deja vigente la anterior.
         ejecutar("SELECT NADA FROM VENTAS_2024")
         assert p.btn_convert.isHidden() and "Todavía no hay un resultado" in w._query_problem()
-        # Desde Preparar salida se vuelve a los archivos, sin la consulta que ya no vale.
+        # «Ir a Convertir» hace lo mismo que la solapa: no cambia lo tildado, y dice qué falta.
+        antes = page.selected()
         w.tabs.setCurrentIndex(gui.PREPARE)
         w._go_next()
-        assert page.selected() == ("files",) and w.btn_convert.isEnabled()
+        assert w.tabs.currentIndex() == gui.CONVERT and page.selected() == antes == ("query",) and not w.btn_convert.isEnabled()
+        assert "Todavía no hay un resultado" in w.lbl_stage.text(), w.lbl_stage.text()
     finally:
         gui.QMessageBox.warning, gui.QMessageBox.question = original
 

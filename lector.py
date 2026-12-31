@@ -93,6 +93,7 @@ class PreparedColumn:
     str_array: Optional[pa.LargeBinaryArray] = None
     fallback_values: Optional[list[Any]] = None
     null_symbols: Optional[np.ndarray] = None  # símbolos que se exportan vacíos (textos sin número)
+    bad_dates: Optional[np.ndarray] = None  # símbolos de fecha fuera de los años 1 a 9999, que se leen vacíos
 
 
 def _xml_text(parent: ET.Element, tag: str, default: str = "") -> str:
@@ -217,7 +218,10 @@ def _serial_days_to_date(val: float) -> Optional[datetime.date]:
     """Convierte días seriales desde la época Qlik (1899-12-30) a datetime.date."""
     if not np.isfinite(val):
         return None
-    return QLIK_EPOCH_DATE + datetime.timedelta(days=int(round(val)))
+    try:
+        return QLIK_EPOCH_DATE + datetime.timedelta(days=int(round(val)))
+    except OverflowError:  # fuera de los años 1 a 9999
+        return None
 
 
 def _serial_days_to_datetime(val: float) -> Optional[datetime.datetime]:
@@ -226,7 +230,37 @@ def _serial_days_to_datetime(val: float) -> Optional[datetime.datetime]:
         return None
     # Redondear a microsegundos evita errores de ±1 µs por representación binaria IEEE-754.
     us = int(round((float(val) - QLIK_EPOCH_OFFSET_DAYS) * US_PER_DAY))
-    return datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=us)
+    try:
+        return datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=us)
+    except OverflowError:
+        return None
+
+
+def _drop_bad_dates(col: PreparedColumn) -> PreparedColumn:
+    """Deja vacías las fechas fuera de los años 1 a 9999, que Python y otros programas no pueden representar.
+
+    Se hace al leer: así la salida, su verificación, las consultas, los filtros y las estadísticas coinciden.
+    """
+    is_date = pa.types.is_date32(col.arrow_type)
+    if not is_date and not pa.types.is_timestamp(col.arrow_type):
+        return col
+    if col.numeric_values is not None:
+        values = np.asarray(col.numeric_values, dtype=np.float64)
+        first, last = (datetime.date.min - QLIK_EPOCH_DATE).days, (datetime.date.max - QLIK_EPOCH_DATE).days
+        with np.errstate(invalid="ignore", over="ignore"):
+            # Con el mismo redondeo que la lectura: 31/12/9999 23:59:59,9999999 pasa al año 10000.
+            days = np.round(values) if is_date else np.round((values - QLIK_EPOCH_OFFSET_DAYS) * US_PER_DAY) / US_PER_DAY + QLIK_EPOCH_OFFSET_DAYS
+            bad = np.isfinite(values) & ((days < first) | (days >= last + 1))
+        if bad.any():
+            col.numeric_values, col.storage_kind = np.where(bad, np.nan, values), "float64"
+    elif col.fallback_values is not None:
+        bad = np.array([v is None for v in col.fallback_values], dtype=bool)
+    else:
+        return col
+    if bad.any():
+        col.bad_dates = bad
+        col.warnings.append(f"{int(bad.sum())} valores distintos son fechas fuera de rango: quedan vacíos")
+    return col
 
 
 def _format_num_for_str(val: int | float) -> str:
@@ -598,6 +632,13 @@ def _parse_mixed_symbols(
 def prepare_symbol_column(
     mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader, check: Optional[Callable[[], None]] = None
 ) -> PreparedColumn:
+    """Columna lista para leer un campo, con las fechas fuera de rango vacías. Ver `_read_symbols`."""
+    return _drop_bad_dates(_read_symbols(mm, header, fh, check))
+
+
+def _read_symbols(
+    mm: mmap.mmap, header: QvdHeader, fh: QvdFieldHeader, check: Optional[Callable[[], None]] = None
+) -> PreparedColumn:
     """Inspecciona los símbolos binarios reales de un campo y elige la estrategia óptima.
 
     `check` se llama cada tanto al recorrer textos muy grandes: puede cancelar lanzando una excepción.
@@ -954,6 +995,7 @@ def release_prepared_columns(cols: list[PreparedColumn]) -> None:
         c.numeric_values = None
         c.fallback_values = None
         c.null_symbols = None
+        c.bad_dates = None
     gc.collect()
 
 

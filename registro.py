@@ -47,12 +47,20 @@ _LISTED = re.compile(r"\b(valores|símbolos|rango)=\[.*\]")
 _DIFF = re.compile(r"^(\s*\[DIFF\] Fila \d+, col .*?': ).*")
 _FILTER = re.compile(r"^(Filtro de filas: ).*")
 _ERROR_LINE = re.compile(r"^\[ERROR|^Detalle técnico|(Error|Exception|ArrowInvalid)\b.*:")
-_DATA_ERROR = re.compile(r"\b(ConversionException|InvalidInputException|ArrowInvalid|UnicodeDecodeError|ValueError)\b")
+# Errores que pueden citar datos o la consulta: los de DuckDB, los de PyArrow y los que explica la aplicación.
+_DATA_ERROR = re.compile(
+    r"\b(?:QueryError|ArrowInvalid|UnicodeDecodeError|ValueError|OverflowError"
+    r"|(?:Conversion|InvalidInput|OutOfRange|Binder|Parser|Syntax|Catalog|InvalidType|TypeMismatch|Constraint|Internal|Data)"
+    r"(?:Exception|Error))\b|DuckDB no pudo resolver|Could not convert|\bwith value\b|\b(?:Conversion|Binder|Parser|Catalog) Error:"
+)
+_QUOTED = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"")
+_NUMBER = re.compile(r"(?<![\w.,-])-?\d[\d.,]*(?!\w)")
+_SQL_LINE = re.compile(r"^(\s*LINE \d+: ).+")
 
 
 def _hide_quoted(line: str) -> str:
     """Los mensajes citan entre «» el valor que no se pudo interpretar (un separador es un solo símbolo)."""
-    return re.sub(r"«[^»]{2,}»", HIDDEN, line)
+    return re.sub(r"«(?:[^»]{2,}|\w)»", HIDDEN, line)
 
 
 def hide_values(text: str) -> str:
@@ -64,8 +72,10 @@ def hide_values(text: str) -> str:
         line = _FILTER.sub(rf"\1{HIDDEN}", line)
         if _ERROR_LINE.search(line):
             line = _hide_quoted(line)
-        if _DATA_ERROR.search(line):
-            line = re.sub(r"'[^']*'|\"[^\"]*\"", HIDDEN, line)
+        found = _DATA_ERROR.search(line)
+        if found:  # lo que está antes dice de qué archivo es el error
+            line = line[: found.start()] + _NUMBER.sub(HIDDEN, _QUOTED.sub(HIDDEN, _hide_quoted(line[found.start() :])))
+        line = _SQL_LINE.sub(rf"\1{HIDDEN}", line)
         out.append(line)
     return "\n".join(out)
 

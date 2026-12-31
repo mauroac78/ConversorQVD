@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 1.4.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.4.1** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -18,7 +18,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 
 ## Características principales
 
-- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), elegir limpiezas por campo, alternar salida Parquet o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú **Ayuda**). Tiene seis secciones: **Archivos**, **Explorar**, **Preparar salida**, **Consultar**, **Convertir** y **Resultados**. Al abrirse, consulta el número de la última versión y avisa en la cabecera si hay una nueva (se desactiva desde **Ayuda**). **Ayuda → Buscar actualizaciones…** consulta los releases de GitHub y, si la persona acepta, descarga la versión nueva, comprueba su SHA-256 y reemplaza la carpeta del programa. La versión anterior queda al lado, en una carpeta terminada en `.anterior`, hasta la próxima actualización.
+- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), elegir limpiezas por campo, alternar salida Parquet o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú **Ayuda**). Tiene seis secciones: **Archivos**, **Explorar**, **Preparar salida**, **Consultar**, **Convertir** y **Resultados**. Al abrirse, consulta el número de la última versión y avisa en la cabecera si hay una nueva (se desactiva desde **Ayuda**). **Ayuda → Buscar actualizaciones…** consulta los releases de GitHub y, si la persona acepta, descarga la versión nueva, comprueba su SHA-256 y reemplaza los archivos del programa, sin tocar los demás. La versión anterior queda al lado, en una carpeta terminada en `.anterior`, hasta la próxima actualización.
 - **Salida dual Parquet o CSV en streaming:**
   - **Parquet (`--format parquet`):** compresión `zstd`, `snappy`, `gzip` o sin compresión, respetando `int32`, `float64`, `date32`, `timestamp[us]` y `string`.
   - **CSV (`--format csv`):** permite elegir delimitador (`;`, `,`, `TAB`, `|` o personalizado), encierra texto entre comillas dobles RFC-4180 para que los saltos de línea o separadores dentro de un texto **no rompan filas ni columnas**, agrega la marca UTF-8 (BOM) para que Excel muestre bien tildes y eñes al abrirlo con doble clic, y soporta compresión directa a `.zip` (compatible con archivos > 4 GB vía Zip64), `.csv.gz` o `.csv.zst`.

@@ -128,7 +128,8 @@ def to_number(text: str, style: str) -> Optional[float]:
         return None
     decimal, thousands = (",", ".") if style == "numero_coma" else (".", ",")
     plain = re.sub(rf"[{re.escape(thousands)}' ]", "", body).replace(decimal, ".")
-    if len(plain.replace(".", "").strip("0")) > 15:
+    whole, _dot, fraction = plain.partition(".")
+    if len((whole + fraction.rstrip("0")).lstrip("0")) > 15:
         return None
     value = float(plain)
     return -value if value and (m["open"] or "-" in signs) else value

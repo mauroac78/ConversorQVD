@@ -157,7 +157,8 @@ CUERPO = f"""
       "Elegí el <b>campo</b> en la lista, con el mouse o con las flechas del teclado.",
       "La <b>distribución</b> muestra cuántas filas hay en cada tramo de números o en cada período. Dejá el mouse sobre "
       "una barra para ver el dato exacto.",
-      "Los <b>valores más frecuentes</b>, hasta 20, con su cantidad de filas y su porcentaje.",
+      "Los <b>valores más frecuentes</b>, hasta 20, con su cantidad de filas y su porcentaje. El porcentaje es siempre sobre "
+      "las filas con dato: si hay vacías, se indica cuántas.",
   )}
   <p>Si hay valores muy alejados del resto, como una fecha del año 9999, se juntan en una <b>barra más clara</b> en la punta.
   Suelen ser errores de carga: vale la pena mirarlos.</p>
@@ -709,7 +710,7 @@ CUERPO = f"""
   </ul>
   <p>Antes de reemplazar los archivos, la aplicación guarda una copia. Si algo falla, vuelve a la versión anterior.
   Si todo sale bien, la conserva en una carpeta al lado, terminada en <i>.anterior</i>: podés abrirla desde ahí o
-  borrarla si no la necesitás. Tus opciones (carpeta de salida, formato, separador) se conservan.</p>
+  borrarla si no la necesitás. Los archivos tuyos que estén en la carpeta del programa no se tocan. Tus opciones (carpeta de salida, formato, separador) se conservan.</p>
   <div class="nota">Si la carpeta del programa no se puede modificar (por ejemplo, en una unidad compartida de solo
   lectura), la aplicación ofrece abrir la página de descarga. Copiá la carpeta a Documentos para que pueda
   actualizarse sola.</div>
@@ -737,6 +738,19 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.4.1</span><time>31 de diciembre de 2026</time></header>
+      <ul>
+        <li><b>Actualizar no toca tus archivos:</b> si guardaste algo en la carpeta del programa, queda ahí. Si una
+        actualización anterior lo dejó solo en la copia, al abrirse la aplicación ofrece devolverlo.</li>
+        <li><b>Fechas fuera de rango:</b> una fecha posterior al año 9999 ya no frena el archivo. Queda vacía y se avisa.</li>
+        <li><b>Estadísticas:</b> el porcentaje del valor más frecuente es el mismo en la tabla, el gráfico y los
+        informes: sobre las filas con dato.</li>
+        <li><b>CSV grandes:</b> la verificación cuenta todas las filas y mira también el centro y el final.</li>
+        <li><b>Ocultar valores</b> tapa también los datos que aparecen en los errores de las consultas.</li>
+        <li><b>Listas de números con decimales:</b> se separan con punto y coma, por ejemplo <code>1,5; 2,5</code>.</li>
+        <li><b>Convertir:</b> la lista, las tarjetas, el pie y el botón dicen siempre lo mismo.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.4.0</span><time>31 de diciembre de 2026</time></header>
       <ul>
         <li><b>Elegir qué convertir con casillas:</b> archivos procesados, consulta y archivos originales, solos o juntos.
@@ -1031,13 +1045,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet, CSV o DuckDB, paso a paso.</p>
-  <span class="version">Versión 1.4.0</span>
+  <span class="version">Versión 1.4.1</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.4.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.4.1 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

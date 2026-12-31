@@ -381,7 +381,7 @@ STATS_COLUMNS: tuple[tuple[str, str], ...] = (
     ("Negativos", "Filas con valor menor que 0"),
     ("Largo", "Caracteres del texto más corto y del más largo (el promedio está en la ayuda de la celda)"),
     ("Vacíos", "Filas con un texto sin caracteres; no son nulos"),
-    ("Más frecuente", "Porcentaje de filas y valor que más se repite"),
+    ("Más frecuente", "Valor que más se repite y qué porcentaje es de las filas con dato (sin contar los nulos)"),
 )
 
 
@@ -420,7 +420,7 @@ def _stats_cells(s: "analisis.FieldStats") -> list[tuple[str, str]]:
         value = fmt(s.top_value)
         top = (
             f"{_pct(s.top_pct)} · {_one_line(value, 60) or '(texto vacío)'}",
-            _plain_tooltip(f"{value}\n\n{cqvd.format_number(s.top_count)} filas", 1500),
+            _plain_tooltip(f"{value}\n\n{cqvd.format_number(s.top_count)} filas" + (f"\n{s.used_note}" if s.used_note else ""), 1500),
         )
     nulls = "0" if not s.nulls else f"{cqvd.format_number(s.nulls)} · {_pct(s.null_pct)}"
     return [
@@ -1935,10 +1935,7 @@ class MainWindow(QMainWindow):
             self._show_result_of_item()
 
     def _go_next(self) -> None:
-        if self.tabs.currentIndex() != EXPLORE:
-            # Se viene de preparar archivos: van sí o sí. Una consulta que ya no vale trabaría la conversión.
-            kinds = {*self.convert_page.selected(), "files"} - ({"query"} if self._query_problem() else set())
-            self._set_source(*kinds)
+        # Hace lo mismo que la solapa: lo tildado en Convertir no cambia solo.
         self.tabs.setCurrentIndex(PREPARE if self.tabs.currentIndex() == EXPLORE else CONVERT)
 
     def _update_bottom_bar(self, busy: Optional[bool] = None) -> None:
@@ -2847,6 +2844,8 @@ class MainWindow(QMainWindow):
             problem = str(exc)
         self.lbl_sep_error.setText(problem)
         self._set_state(self.txt_csv_sep_custom, "invalido", "true" if problem else "")
+        self._sync_convert_button()
+        self._reset_status()
         self._update_delim_check()
 
     @staticmethod
@@ -2996,7 +2995,7 @@ class MainWindow(QMainWindow):
         elif self.tabs.currentIndex() == CONVERT:
             text = self._convert_problem(files=True)[0]
             if not text:
-                outputs = self._planned_outputs()
+                outputs = [o for o in self._planned_outputs() if not self._is_empty(o)]
                 verb = "Se va" if len(outputs) == 1 else "Se van"
                 if self.convert_page.is_base():
                     text = _plural(f"{verb} a guardar {{n}} tabla(s) en {outputs[0].path.name}.", len(outputs))
@@ -3006,6 +3005,8 @@ class MainWindow(QMainWindow):
                 note = "Hay filas sin contar" if None in counts else _plural("{n} fila(s)", sum(counts))
                 size = sum(o.item.header.file_size for o in outputs if o.item is not None)
                 note += f" · {cqvd._format_size(size)}" if size else ""
+                if not self._chosen("files") and any(it.is_partial or it.renames or it.duals or it.clean_cols for it in included):
+                    note += " · Archivos procesados no está tildado"
         elif not included:
             text = "Marcá al menos un archivo para convertir."
         else:
@@ -3082,7 +3083,7 @@ class MainWindow(QMainWindow):
                 cell = self.tbl_files.item(r, 1)
                 if cell is None:
                     continue
-                marks = file_marks(it)
+                marks = file_marks(it, self._chosen("originals"))
                 detail = f"{rows_text(it)} · {cqvd._format_size(it.header.file_size)}"
                 cell.setData(FILE_ROLE, (cell.text().replace("  · parcial", ""), detail, marks))
                 cell.setData(Qt.AccessibleDescriptionRole, ", ".join((detail, *(text for text, _colors in marks))))
@@ -3732,8 +3733,8 @@ class MainWindow(QMainWindow):
         lines: list[str] = []
         if it.active_filter is not None:
             try:
-                lines = filtros.describe(it.active_filter)
-            except filtros.FilterError as exc:
+                lines = filtros.describe(it.active_filter, it.load_kinds())
+            except (filtros.FilterError, OSError) as exc:
                 lines = [str(exc)]
         self.lbl_out_filter.setText("Filtro: " + (" · ".join(lines) or "ninguno, salen todas las filas."))
 
@@ -4400,6 +4401,7 @@ class MainWindow(QMainWindow):
 
     def _on_source_changed(self) -> None:
         self.convert_page.show_source()
+        self._sync_file_marks()
         self._show_side_panel()
         self._update_bottom_bar()
         self._schedule_delim_scan()
@@ -4469,6 +4471,13 @@ class MainWindow(QMainWindow):
             stale = self._query_problem(files=files)
             if stale:
                 return f"{stale} Volvé a ejecutarla para poder convertirla." if self._query_run is not None else stale, True
+        if kinds == ("files",) and all(self._is_empty(Output("files", it, "", it.path)) for it in self.items if it.included):
+            return "Ninguna fila cumple el filtro: no hay nada para convertir.", False
+        if self._is_csv():
+            try:
+                self._resolve_selected_csv_sep()
+            except ValueError as exc:
+                return f"Falta corregir el separador. {exc}", False
         if page.is_base() or "query" in kinds:
             problem = self._single_target()[1]
             if problem:
@@ -4519,6 +4528,10 @@ class MainWindow(QMainWindow):
             return it.header.no_of_records
         return None if it.matched is None else len(it.matched)
 
+    def _is_empty(self, output: Output) -> bool:
+        """Si ya se sabe que el filtro no deja ninguna fila: ese archivo no se crea."""
+        return output.kind == "files" and output.item.active_filter is not None and self._output_rows(output) == 0
+
     def _show_cards(self) -> None:
         """Qué se exporta y cuántas filas tiene cada opción, esté tildada o no."""
         num, cards = cqvd.format_number, self.convert_page.cards
@@ -4544,9 +4557,11 @@ class MainWindow(QMainWindow):
             rows = _plural("{n} fila(s)", total) if total is not None else f"Más de {num(run['rows'])} filas"
             cards["query"].set_count(
                 f"{rows} · {_plural('{n} columna(s)', run['columns'])}" + (" · Con filtros" if run["filtered"] else ""))
+        extra = len(self.items) - len(included)
         cards["originals"].set_count(
             f"{_plural('{n} archivo(s)', len(self.items))} · {_plural('{n} fila(s)', sum(it.header.no_of_records for it in self.items))}"
-            " · Sin cambios" if self.items else "Todavía no hay archivos en la lista")
+            + (f" · Incluye {_plural('{n} desmarcado(s)', extra)}" if extra else " · Sin cambios")
+            if self.items else "Todavía no hay archivos en la lista")
 
     def _tally_target(self) -> Optional[tuple[str, Any]]:
         """Lo próximo que falta contar: su clave y el archivo, o None si es la consulta."""
@@ -6162,6 +6177,9 @@ class MainWindow(QMainWindow):
         if res.get("clean_not_converted"):
             state = state or "aviso"
             parts.append(cqvd.describe_not_converted(res["clean_not_converted"]))
+        if res.get("bad_dates"):
+            state = state or "aviso"
+            parts.append(cqvd.describe_bad_dates(res["bad_dates"]))
         if status == "OK" and res.get("database_table") and res.get("output_path"):  # hasta el final no hay base
             parts.append(f"Es la tabla «{res['database_table']}» de {Path(res['output_path']).name}.")
         if res.get("database_renamed"):
@@ -6405,7 +6423,7 @@ class MainWindow(QMainWindow):
                 for p in profiles:
                     writer.writerow(
                         [
-                            p.get("name", ""),
+                            analisis.safe_cell(p.get("name", "")),
                             p.get("xml_format", ""),
                             p.get("symbol_summary", ""),
                             p.get("parquet_type", ""),
@@ -6622,12 +6640,34 @@ def _result_name(res: dict[str, Any]) -> str:
 
 def _has_warning(res: dict[str, Any]) -> bool:
     """Se convirtió, pero hay algo para revisar."""
-    return any(res.get(k) for k in ("clean_html_skipped", "dual_text_columns", "dual_only_text", "clean_not_converted", "receipt_error", "query_notices"))
+    return any(res.get(k) for k in ("clean_html_skipped", "dual_text_columns", "dual_only_text", "clean_not_converted", "bad_dates", "receipt_error", "query_notices"))
 
 
 def _level(ver: dict[str, Any]) -> str:
     """Nivel de verificación, siempre a la vista: «muestra» o «todas las filas»."""
     return str(ver.get("level") or cqvd.verification_level(ver))
+
+
+def _offer_left_behind(win: QWidget, backup: Path) -> None:
+    """Ofrece recuperar los archivos propios que una actualización vieja dejó solo en la copia anterior."""
+    items = actualizacion.left_behind(backup)
+    if not items:
+        return
+    names = "\n".join(f"• {p.name}" for p in items[:8]) + (f"\n… y {len(items) - 8} más" if len(items) > 8 else "")
+    answer = QMessageBox.question(
+        win, "Archivos tuyos en la copia anterior",
+        f"La carpeta del programa tenía archivos que no son de ConversorQVD, y quedaron solo en la copia anterior:\n\n{names}"
+        "\n\n¿Querés devolverlos a la carpeta del programa?",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+    )
+    if answer != QMessageBox.Yes:
+        return
+    failed = actualizacion.bring_back(items)
+    if failed:
+        QMessageBox.warning(
+            win, "Actualización",
+            "No se pudieron mover:\n\n" + "\n".join(f"• {p.name}" for p in failed[:8]) + f"\n\nSiguen en:\n{backup}",
+        )
 
 
 def _show_update_result(win: QWidget, result: dict) -> None:
@@ -6641,6 +6681,8 @@ def _show_update_result(win: QWidget, result: dict) -> None:
                 "Se reemplaza en la próxima actualización; si no la necesitás, podés borrar esa carpeta."
             )
         QMessageBox.information(win, "Actualización", text)
+        if backup:
+            _offer_left_behind(win, Path(backup))
     else:
         QMessageBox.warning(
             win,
