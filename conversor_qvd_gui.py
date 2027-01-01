@@ -4156,7 +4156,7 @@ class MainWindow(QMainWindow):
         arrow = {filtros.NUMERO: "double", filtros.FECHA: "date32", filtros.TEXTO: "string"}
         cleaned = {n: limpieza.kind_of(limpieza.result_type(ops, arrow[kinds.get(n, filtros.TEXTO)])) for n, ops in it.clean_specs.items()}
         self.rows_panel.load(kinds, it.drop, it.drop_clean, cleaned)
-        problem = error or self._filter_problem(it)
+        problem = error or self.rows_panel.keep_problem() or self._filter_problem(it)
         text = problem or ("Cambiaste algo desde la última búsqueda: apretá Buscar para actualizar." if it.found is None and it.looked[1] is not None else "")
         self.rows_panel.show_found(None if problem else it.found, text, "aviso" if problem else "")
         self.rows_panel.btn_search.setEnabled(not problem and not self._is_busy())

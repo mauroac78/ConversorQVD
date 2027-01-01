@@ -102,6 +102,10 @@ class RowsPanel(piezas.DetailPanel):
             combo.setMinimumContentsLength(10)
             combo.activated.connect(lambda _i: self._on_keep())
             lay.addWidget(combo)
+        self.lbl_keep_note = QLabel("")
+        self.lbl_keep_note.setObjectName("WarnBox")
+        self.lbl_keep_note.setWordWrap(True)
+        lay.addWidget(self.lbl_keep_note)
         side.add_section("Valores atípicos", "alerta")
         self.btn_outliers = ElidedButton("Campos numéricos en los que buscar valores que se alejan del resto: más de 1,5 veces el rango entre cuartiles.")
         self.btn_outliers.setObjectName("AccentBtn")
@@ -166,7 +170,11 @@ class RowsPanel(piezas.DetailPanel):
             self.cmb_by.setCurrentIndex(self.cmb_by.findText(drop.by) if drop.by else -1)
             for widget in (self.lbl_keep, self.cmb_keep):
                 widget.setVisible(drop.duplicates or drop.mark_duplicates)
-            self.cmb_by.setVisible((drop.duplicates or drop.mark_duplicates) and drop.keep == filas.GREATEST)
+            self.cmb_by.setVisible(self._by_greatest())
+            self.cmb_by.setEnabled(bool(names))
+            note = self.keep_problem() or self._keep_tie()
+            self.lbl_keep_note.setText(note)
+            self.lbl_keep_note.setVisible(bool(note))
             self.btn_outliers.set_text(_and(drop.outliers) or "Elegir campos…", drop.outliers)
             self.odd.set(MARK if drop.mark_outliers else drop.drop_outliers)
             self.odd.setVisible(bool(drop.outliers))
@@ -180,6 +188,25 @@ class RowsPanel(piezas.DetailPanel):
 
     def rules(self) -> tuple[filas.RowDrop, bool]:
         return self._drop, self.chk_clean.isChecked()
+
+    def _by_greatest(self) -> bool:
+        return (self._drop.duplicates or self._drop.mark_duplicates) and self._drop.keep == filas.GREATEST
+
+    def keep_problem(self) -> str:
+        """Por qué no hay ningún campo que pueda decidir cuál queda ('' si hay, o si no hace falta)."""
+        if not self._kinds or not self._by_greatest() or self._drop.by or self._ranked:
+            return ""
+        return ("Ningún campo es numérico ni fecha, así que no se puede saber cuál es el mayor. Elegí la primera o la última, o convertí "
+                "un campo en Valores y tildá «Usar los valores limpios».")
+
+    def _keep_tie(self) -> str:
+        """Aviso si el campo que decide también tiene que coincidir: las repetidas empatan siempre."""
+        by = self._drop.by
+        if not self._by_greatest() or not by or self._drop.keys and by not in self._drop.keys:
+            return ""
+        # Sin el nombre del campo, que está justo arriba: uno largo no se puede cortar y ensancharía el panel.
+        return ("Este campo también tiene que coincidir, así que las repetidas siempre empatan y queda la primera del archivo. "
+                + ("Para que decida, sacalo de los campos que coinciden." if self._drop.keys else "Para que decida, elegí «Algunos campos» y no lo incluyas."))
 
     def set_busy(self, busy: bool) -> None:
         self._busy = busy

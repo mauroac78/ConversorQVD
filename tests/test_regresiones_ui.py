@@ -7406,6 +7406,40 @@ def test_reglas_de_filas_entran_en_el_panel(tmp: Path, chico: Path, grande: Path
             assert boton.text().endswith("…") and all(n in boton.toolTip() for n in nombres), boton.text()
 
 
+def test_avisos_de_cual_repetida_queda(tmp: Path, chico: Path, grande: Path) -> None:
+    """Se avisa si ningún campo puede decidir cuál queda, y si el que decide empata siempre porque también tiene que coincidir."""
+    import filas
+
+    w = ventana(tmp / "s", crear_qvd(tmp / "T.qvd", {"A": ("ASCII", ["x", "x", "y"]), "MONTO": ("ASCII", ["1,5", "2,5", "3,5"])}))
+    p, it, r = abrir_limpieza(w), w.items[0], w.rows_panel
+    w.clean_mode.buttons[True].click()
+    nota = r.lbl_keep_note
+    assert not nota.isVisibleTo(r)
+    for how in ("duplicates", "mark_duplicates"):
+        r._change(**{"keys": ("A",), "keep": filas.GREATEST, "duplicates": False, "mark_duplicates": False, how: True})
+        assert r.cmb_by.count() == 0 and not r.cmb_by.isEnabled() and not r.btn_search.isEnabled()
+        assert nota.isVisibleTo(r) and nota.text().startswith("Ningún campo es numérico ni fecha") and r.lbl_status.text() == nota.text()
+    r._change(keep=filas.LAST)
+    assert not nota.isVisibleTo(r) and r.btn_search.isEnabled()
+    # Lo que propone el aviso lo resuelve.
+    r._change(keep=filas.GREATEST)
+    it.clean_cols.add("MONTO")
+    it.clean_ops["MONTO"] = ("numero_coma",)
+    it.drop_clean = True
+    w._load_rows_panel()
+    assert not nota.isVisibleTo(r) and r.cmb_by.isEnabled() and r.cmb_by.findText("MONTO") == 0, nota.text()
+
+    w = ventana(tmp / "s2", crear_qvd(tmp / "N.qvd", {"A": ("ASCII", ["x", "x", "y"]), "N": ("INTEGER", [1, 2, 3])}))
+    abrir_limpieza(w)
+    w.clean_mode.buttons[True].click()
+    r, nota = w.rows_panel, w.rows_panel.lbl_keep_note
+    for keys, dice in ((("A", "N"), "sacalo de los campos"), ((), "elegí «Algunos campos»"), (("A",), "")):
+        r._change(keys=keys, keep=filas.GREATEST, by="N", duplicates=True)
+        assert nota.isVisibleTo(r) == bool(dice) and dice in nota.text() and r.btn_search.isEnabled(), (keys, nota.text())
+    r._change(keys=("A", "N"), keep=filas.FIRST)
+    assert not nota.isVisibleTo(r)
+
+
 def test_marcar_filas(tmp: Path, chico: Path, grande: Path) -> None:
     """Marcar agrega columnas y no quita nada; lo marcado es justo lo que se quitaría, en todos los formatos."""
     import itertools
