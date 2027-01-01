@@ -1,7 +1,7 @@
 """Busca versiones nuevas de ConversorQVD en GitHub y actualiza la versión portable.
 
-Flujo: `fetch_latest` consulta el último release publicado; `download_asset` baja el ZIP y comprueba su
-SHA-256 contra el que informa GitHub; `prepare_update` lo descomprime y valida; `launch_updater` deja
+Flujo: `fetch_latest` averigua la última versión publicada; `download_asset` baja el ZIP y comprueba su SHA-256 contra
+el de la ficha que se publica al lado (`<zip>.json`) o, si no está, contra el que informa la API de GitHub; `prepare_update` lo descomprime y valida; `launch_updater` deja
 corriendo un script de PowerShell que espera a que la aplicación se cierre, reemplaza los archivos del
 programa (guardando antes una copia para restaurarlos si algo falla; lo demás no se toca) y la vuelve a abrir. El resultado
 queda en `RESULT_FILE`, que la aplicación lee al volver a abrirse.
@@ -29,6 +29,7 @@ from typing import Callable, Optional
 REPO = "mauroac78/ConversorQVD"
 RELEASES_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
+DOWNLOADS = f"https://github.com/{REPO}/releases/download"
 ASSET_PATTERN = re.compile(r"^ConversorQVD-(\d+\.\d+\.\d+)-portable-win64\.zip$")
 EXE_NAME = "ConversorQVD.exe"
 GUIDE_NAME = "Guia_de_uso_ConversorQVD.html"
@@ -95,13 +96,76 @@ def release_from_json(data: dict) -> ReleaseInfo:
     raise UpdateError("La última versión publicada no tiene el ZIP portable para Windows.")
 
 
+def asset_name(version: str) -> str:
+    return f"ConversorQVD-{version}-portable-win64.zip"
+
+
+def sheet_name(version: str) -> str:
+    """La ficha de la versión: un JSON chico publicado junto al ZIP, con su SHA-256, su tamaño y las novedades."""
+    return asset_name(version).removesuffix(".zip") + ".json"
+
+
+def make_sheet(version: str, zip_path: Path, notes: str) -> dict:
+    """La escribe `compilar_portable.py --publicar` y la lee `release_from_sheet`."""
+    digest = hashlib.sha256()
+    with zip_path.open("rb") as fp:
+        while block := fp.read(1 << 20):
+            digest.update(block)
+    return {"version": version, "archivo": zip_path.name, "bytes": zip_path.stat().st_size, "sha256": digest.hexdigest(), "novedades": notes}
+
+
+def release_from_sheet(version: str, data: object) -> ReleaseInfo:
+    """El ZIP se baja siempre de la versión `version`: la ficha no puede mandar a otra dirección."""
+    wrong = UpdateError("La ficha de la última versión publicada no se entiende. No se instala nada.")
+    if not isinstance(data, dict) or data.get("version") != version or data.get("archivo") != asset_name(version):
+        raise wrong
+    sha, size, notes = data.get("sha256"), data.get("bytes"), data.get("novedades", "")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha) or type(size) is not int or size <= 0 or not isinstance(notes, str):
+        raise wrong
+    return ReleaseInfo(version, notes, f"https://github.com/{REPO}/releases/tag/v{version}", asset_name(version),
+                       f"{DOWNLOADS}/v{version}/{asset_name(version)}", size, sha)
+
+
 def fetch_latest(timeout: float = 15.0) -> ReleaseInfo:
+    """La última versión publicada. Usa la API de GitHub solo si esa versión no trae su ficha: la API admite pocas
+    consultas por hora y por conexión. Si el límite se agotó, devuelve la versión sin `asset_url`: no se puede instalar sola.
+    """
+    version = latest_version(timeout)
+    if version:
+        try:
+            request = urllib.request.Request(f"{DOWNLOADS}/v{version}/{sheet_name(version)}", headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return release_from_sheet(version, json.loads(response.read(1 << 20)))
+        except urllib.error.HTTPError as exc:  # no tiene ficha: las versiones anteriores a la 1.9.0
+            exc.close()
+        except (OSError, ValueError):
+            pass
+    try:
+        return _fetch_from_api(timeout)
+    except _ApiLimit:
+        if version:
+            return ReleaseInfo(version, "", RELEASES_PAGE, "", "", 0, "")
+        raise
+
+
+class _ApiLimit(UpdateError):
+    """GitHub no acepta más consultas de esta conexión por un rato."""
+
+
+def _fetch_from_api(timeout: float) -> ReleaseInfo:
     request = urllib.request.Request(
         RELEASES_API, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code in (403, 429):
+            raise _ApiLimit(
+                "GitHub no acepta más consultas desde esta conexión por ahora. Probá de nuevo en una hora o entrá a la página de descarga."
+            ) from exc
+        raise UpdateError(f"GitHub respondió con un error ({exc.code}). Probá de nuevo más tarde.") from exc
     except OSError as exc:
         raise UpdateError(f"No se pudo consultar GitHub. Revisá la conexión a internet. ({exc})") from exc
     except ValueError as exc:
@@ -259,22 +323,23 @@ def download_asset(
 
 
 def check_writable(app_dir: Path) -> None:
-    """La actualización reemplaza la carpeta del programa: tiene que poder escribirse."""
-    probe = app_dir / f".prueba_escritura_{os.getpid()}"
+    """La actualización reemplaza la carpeta del programa y deja la anterior al lado: tiene que poder escribirse en las dos."""
+    folder = app_dir
     try:
-        probe.write_bytes(b"")
-        probe.unlink()
+        for folder in (app_dir, app_dir.parent):
+            os.rmdir(tempfile.mkdtemp(prefix=".prueba_escritura_", dir=folder))
     except OSError as exc:
         raise UpdateError(
-            f"No se puede escribir en la carpeta del programa ({app_dir}). "
-            "Copiala a una carpeta propia, como Documentos, o descargá la versión nueva a mano."
+            f"No se puede escribir en la carpeta {folder}. "
+            "Copiá la del programa a un lugar propio, como Documentos, o descargá la versión nueva a mano."
         ) from exc
 
 
 def prepare_update(zip_path: Path, work_dir: Path) -> Path:
     """Descomprime el ZIP y devuelve la carpeta con el programa nuevo, después de validarla."""
-    target = work_dir / "nueva"
-    shutil.rmtree(target, ignore_errors=True)
+    # Carpeta nueva cada vez: si de un intento anterior quedó un archivo en uso, no se mezcla con esta versión.
+    work_dir.mkdir(parents=True, exist_ok=True)
+    target = Path(tempfile.mkdtemp(prefix="nueva_", dir=work_dir))
     try:
         with zipfile.ZipFile(zip_path) as archive:
             for name in archive.namelist():
@@ -344,7 +409,7 @@ function Copy-Part([string]$name, [string]$from, [string]$to) {
     return ($LASTEXITCODE -lt 8)
 }
 $backup = "$AppDir.anterior"
-$fresh = "$AppDir.respaldo"
+$fresh = "$AppDir.copia_$([guid]::NewGuid().ToString('N'))"  # un nombre que no puede ser de una carpeta de la persona
 $closed = $false
 $broken = $false  # quedó una mezcla de versiones: no se abre
 try {
@@ -358,7 +423,6 @@ try {
     $parts = @(@($Own -split '\|') + $new | Sort-Object -Unique | Where-Object { Test-Path -LiteralPath (Join-Path $AppDir $_) })
     Write-Log "Copia de seguridad en $backup."
     # La copia que ya había se reemplaza recién cuando la nueva está completa.
-    if (Test-Path -LiteralPath $fresh) { Remove-Item -LiteralPath $fresh -Recurse -Force }
     New-Item -ItemType Directory -Path $fresh | Out-Null
     foreach ($name in $parts) {
         if (-not (Copy-Part $name $AppDir $fresh)) { throw "No se pudo hacer la copia de seguridad de $name. No se cambió nada." }
@@ -392,6 +456,7 @@ try {
 } catch {
     Write-Log "Error: $($_.Exception.Message)"
     Save-Result 'error' $_.Exception.Message
+    Remove-Item -LiteralPath $fresh -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($closed -and -not $broken -and -not $NoRelaunch) { Start-Process -FilePath (Join-Path $AppDir 'ConversorQVD.exe') -WorkingDirectory $AppDir }
 """
