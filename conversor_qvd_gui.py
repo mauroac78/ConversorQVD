@@ -777,7 +777,7 @@ class HelpDialog(QDialog):
                   <li><b>Qué convertir:</b> se puede tildar una opción o varias. <b>Archivos procesados</b> son los
                   marcados, como quedaron en <i>Preparar salida</i>; <b>Consulta</b>, el resultado completo de la última;
                   <b>Archivos originales</b>, los marcados, completos y sin cambios. Cada tarjeta dice cuántas filas
-                  tiene.</li>
+                  tiene. Un archivo que no cambiaste sale una sola vez, aunque pidas las dos formas.</li>
                   <li><b>Qué se va a escribir</b> muestra cada archivo que se va a generar, si ya existe uno con ese
                   nombre, el <b>tamaño estimado</b> y el espacio libre en el disco.</li>
                 </ul>
@@ -955,6 +955,11 @@ class QvdFileItem:
         return bool(self.excluded or self.row_filter.conditions)
 
     @property
+    def is_untouched(self) -> bool:
+        """Si la salida no tiene nada distinto del QVD: ni campos de menos, filtros, limpiezas, nombres o formatos elegidos."""
+        return not (self.is_partial or self.clean_cols or self.renames or any(mode != "ambos" for mode in self.duals.values()))
+
+    @property
     def matched_each(self) -> list[int]:
         """Filas que cumplen cada condición por separado; vacía si no se contaron con el filtro actual."""
         return self.counted[1] if self.matched is not None and self.counted[0] == self.active_filter else []
@@ -1087,8 +1092,10 @@ class Output:
     item: Optional[QvdFileItem]  # None en la consulta
     stem: str  # nombre sin extensión; en una base, el de la tabla
     path: Path
+    single: bool = False  # se pidió procesado y original, pero no tiene cambios: va una sola vez
 
 
+APP_ID = "ConversorQVD.Aplicacion"
 QUERY_LABEL = "Resultado de la consulta"
 
 
@@ -1256,7 +1263,8 @@ class BatchWorker(QThread):
             extra = {"csv_sep": options["csv_sep"], "csv_quoting": options["csv_quoting"]}
         try:
             done = consultas.export(
-                consultas.make_tables(item["paths"], item["row_filters"]), item["sql"], path, self.cancel_event, report, **extra
+                consultas.make_tables(item["paths"], item["row_filters"]), item["sql"], path, self.cancel_event, report,
+                kept=item.get("kept"), **extra
             )
         except cqvd.ConversionCancelledError as exc:
             return {**res, "status": "CANCELLED", "error": str(exc), "elapsed_seconds": time.perf_counter() - start}
@@ -5168,7 +5176,7 @@ class MainWindow(QMainWindow):
         self._query_kind = kind
         self._query_status = None
         if kind == "ver":
-            self._query_run = None
+            self._drop_query_run()
             self._query_started = {
                 "identity": self._query_identity(sql), "stamps": [self._scan_key(it.path) for it in self.items]
             }
@@ -5199,10 +5207,16 @@ class MainWindow(QMainWindow):
         self._update_action_buttons(detecting=True)
         worker.start()
 
+    def _drop_query_run(self) -> None:
+        """Olvida el último resultado y borra lo que se había reservado de él."""
+        run, self._query_run = self._query_run, None
+        if run is not None and run["kept"] is not None:
+            run["kept"].close()
+
     def _run_query(self, sql: str) -> None:
         self._start_query(
             "ver", "Ejecutando la consulta", sql,
-            lambda tables, cancel, report: consultas.preview(tables, sql, cancel=cancel, progress=report),
+            lambda tables, cancel, report: consultas.preview(tables, sql, cancel=cancel, progress=report, keep=True),
         )
 
     def _export_query(self, sql: str, path: Path) -> None:
@@ -5214,6 +5228,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Separador CSV inválido", str(exc))
                 return
             opts = {"csv_sep": sep, "csv_quoting": self.cmb_csv_quoting.currentData() or "needed"}
+        if not self._query_problem(files=True):
+            opts["kept"] = self._query_run["kept"]  # se guarda lo que se está viendo
         self._start_query(
             "exportar", f"Exportando a {path.name}", sql,
             lambda tables, cancel, report: consultas.export(tables, sql, path, cancel, report, **opts),
@@ -5254,6 +5270,9 @@ class MainWindow(QMainWindow):
                     f"Primeras {num(rows)} filas, en {secs}. Para guardar todas, usá Convertir resultado o Exportar." if result.more
                     else _plural("{n} fila(s)", rows) + f", en {secs}."
                 )
+                if result.more and result.kept is not None:
+                    text += (f"\nEl resultado completo, de {num(result.kept.rows)} filas, quedó reservado: se guarda sin repetir "
+                             "la consulta, que podría dar algo distinto.")
             else:
                 path = result.path
                 text = f"{path.name}: {num(result.rows)} filas, {cqvd._format_size(result.size)}, en {secs}."
@@ -5280,7 +5299,8 @@ class MainWindow(QMainWindow):
             self._fit_data_columns(self.query_panel.results)
             self._query_run = {
                 **self._query_started, "rows": len(result.rows), "more": result.more, "columns": len(result.names),
-                "filtered": result.filtered,
+                "filtered": result.filtered, "kept": result.kept,
+                "total": result.kept.rows if result.kept is not None else None,
             }
         self.query_panel.show_message(text, state, path)
         if error:
@@ -5320,6 +5340,9 @@ class MainWindow(QMainWindow):
         included, originals = (marked if kind in kinds else [] for kind in ("files", "originals"))
         # Si va el mismo archivo de las dos formas, el nombre dice cuál es el original.
         suffix = "_original" if "files" in kinds else ""
+        # Sin cambios, las dos serían lo mismo: va una sola, la original, que además conserva el número y el texto.
+        once = [bool(originals) and it.is_untouched for it in included]
+        originals = [it for it in originals if not (included and it.is_untouched)]
         outputs: list[Output] = []
         target = self._single_target()[0]
         if self.convert_page.is_base():
@@ -5328,7 +5351,8 @@ class MainWindow(QMainWindow):
             taken: set[str] = set()
             for kind, items, end in (("files", included, ""), ("originals", originals, suffix)):
                 names = consultas.table_names((it.path for it in items), end, taken)
-                outputs += [Output(kind, it, name, target) for it, name in zip(items, names)]
+                singles = once if kind == "files" else [False] * len(items)
+                outputs += [Output("originals" if s else kind, it, name, target, s) for it, name, s in zip(items, names, singles)]
             if "query" in kinds:
                 outputs.append(Output("query", None, consultas._unique(consultas.RESULT_TABLE, taken), target))
             return outputs
@@ -5340,7 +5364,7 @@ class MainWindow(QMainWindow):
             return cqvd.resolve_output_path(it.path, folder or it.path.parent, fmt, compression, output_stem=stem)
 
         stems = cqvd.assign_output_stems([it.path for it in included], folder, [it.is_partial for it in included])
-        outputs = [Output("files", it, stem, place(it, stem)) for it, stem in zip(included, stems)]
+        outputs = [Output("originals" if s else "files", it, stem, place(it, stem), s) for it, stem, s in zip(included, stems, once)]
         used = {os.path.normcase(o.path) for o in outputs}
         for it, base in zip(originals, cqvd.assign_output_stems([it.path for it in originals], folder)):
             stem, n = base + suffix, 2
@@ -5379,6 +5403,8 @@ class MainWindow(QMainWindow):
                 continue
             it = o.item
             if o.kind == "originals":
+                if o.single:
+                    note = f"{note} · Sin cambios: va una sola vez"
                 rows.append(PlanRow(str(it.path), str(o.path), name, count, columns[it.path], size, note, state, "Original"))
                 continue
             wrong = it.selection_problem()
@@ -6004,6 +6030,7 @@ class MainWindow(QMainWindow):
         if not self._is_busy():
             self._save_settings()
             self._stop_quick_workers()
+            self._drop_query_run()
             if self._scan_worker is not None and self._scan_worker.isRunning():
                 # La revisión no guarda nada: se detiene y la ventana se cierra cuando el hilo termina.
                 self._closing = True
@@ -6018,6 +6045,7 @@ class MainWindow(QMainWindow):
             if not self._is_busy():
                 if confirmed:
                     self._save_settings()
+                    self._drop_query_run()
                 event.setAccepted(confirmed)
                 return
             if confirmed:
@@ -6172,7 +6200,7 @@ class MainWindow(QMainWindow):
         # Después de start(): antes, isRunning() todavía es False y "Cancelar" quedaba deshabilitado.
         self._update_action_buttons()
         for o in planned if not base else ():
-            if o.kind == "files" and o.stem not in (o.item.path.stem, o.item.path.stem + cqvd.PARTIAL_SUFFIX):
+            if (o.kind == "files" or o.single) and o.stem not in (o.item.path.stem, o.item.path.stem + cqvd.PARTIAL_SUFFIX):
                 self._log_message("Nombre repetido en el lote", f"{o.item.path} se guardará como '{o.stem}'.")
 
     def _batch_task_of(self, output: Output, both: bool, duals: dict[Path, dict[str, str]]) -> dict[str, Any]:
@@ -6186,7 +6214,7 @@ class MainWindow(QMainWindow):
                 "clean_cols": {}, "sql": sql, "paths": [i.path for i in self.items], "row_filters": rules if use else {},
                 "filters": {t.name: filtros.summary(i.active_filter, i.load_kinds())
                             for t, i in zip(self._original_tables(), self.items) if use and i.active_filter is not None},
-                "unfiltered": bool(rules) and not use, "notes": [
+                "unfiltered": bool(rules) and not use, "kept": self._query_run["kept"], "notes": [
                     (f"Filtro de {i.path.name}: {'; '.join(filtros.describe(i.active_filter, i.kinds))}",
                      f"Filtro de {i.path.name}: {'; '.join(filtros.describe(i.active_filter, i.kinds, values=False))}")
                     for i in self.items if use and i.active_filter is not None
@@ -6194,7 +6222,7 @@ class MainWindow(QMainWindow):
             }
         common = {"kind": output.kind, "path": it.path, "output_stem": output.stem, "table": output.stem, "kinds": dict(it.kinds)}
         if output.kind == "originals":
-            return {**common, "label": f"{it.path.name} (original)" if both else it.path.name, "clean_cols": {},
+            return {**common, "label": f"{it.path.name} (original)" if both and not output.single else it.path.name, "clean_cols": {},
                     "filters": {}, "export_cols": None, "row_filter": None, "renames": {}, "duals": duals[it.path]}
         return {**common, "label": it.path.name, "clean_cols": it.clean_specs, "export_cols": it.export_cols,
                 "filters": {"": filtros.summary(it.active_filter, it.load_kinds())} if it.active_filter is not None else {},
@@ -7248,6 +7276,18 @@ def _show_update_result(win: QWidget, result: dict) -> None:
         )
 
 
+def _declare_identity() -> None:
+    """Le da a Windows un nombre propio para la barra de tareas, antes de crear la ventana.
+
+    Sin él, la barra identifica al programa por la ruta del .exe y puede mostrar un ícono genérico que le quedó guardado,
+    por ejemplo si se abre justo después de actualizarse. Con él, usa el ícono de la ventana.
+    """
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except (AttributeError, OSError):
+        pass
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     multiprocessing.freeze_support()
     _ensure_safe_std_streams()
@@ -7257,6 +7297,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--dump-screenshots", type=Path, default=None)
     ns, remaining = parser.parse_known_args(argv)
 
+    _declare_identity()
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication([sys.argv[0]] + remaining)

@@ -19,7 +19,8 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+import weakref
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import lru_cache
@@ -43,6 +44,11 @@ PREVIEW_ROWS = 1000
 CHUNK_MB = 32  # lotes más chicos que al convertir: DuckDB retiene varios a la vez
 RESULT_TABLE = "RESULTADO"
 CSV_SUFFIXES = {".csv": "none", ".zip": "zip", ".csv.gz": "gzip", ".csv.zst": "zstd"}
+MIN_FREE = 2**30  # lugar que siempre queda libre al reservar un resultado
+_CHANGING_WORDS = frozenset((
+    "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp", "tablesample", "limit", "fetch", "offset",
+))
+_CHANGING_TEXTS = frozenset(("'now'", "'today'", "'yesterday'", "'tomorrow'"))
 _SAFE_NAME = re.compile(r"[^\W\d]\w*\Z")
 
 Progress = Callable[[str], None]
@@ -588,6 +594,93 @@ class Preview:
     seconds: float
     notices: list[str] = field(default_factory=list)
     filtered: list[str] = field(default_factory=list)
+    kept: Optional["Kept"] = None  # el resultado completo, para guardar lo mismo que se vio
+
+
+@lru_cache(maxsize=1)
+def _changing_functions() -> frozenset[str]:
+    """Funciones que pueden dar otra cosa la próxima vez: azar, hora actual y similares."""
+    con = duckdb.connect()
+    try:
+        found = con.execute("SELECT DISTINCT function_name FROM duckdb_functions() WHERE stability <> 'CONSISTENT'").fetchall()
+    finally:
+        con.close()
+    return frozenset(name.casefold() for (name,) in found if name) | {"age"}
+
+
+def may_change(sql: str) -> bool:
+    """Si la misma consulta, con los mismos datos, puede dar otras filas al repetirla.
+
+    Mira azar, hora actual, muestras y LIMIT. Ante la duda dice que sí: solo cuesta guardar el resultado de más.
+    """
+    toks = [t.low for t in corrector.tokens(sql)]
+    for word, after in zip(toks, toks[1:] + [""]):
+        if word in _CHANGING_WORDS or word in _CHANGING_TEXTS or (word == "using" and after == "sample"):
+            return True
+        if after == "(" and word.strip('"') in _changing_functions():
+            return True
+    return False
+
+
+class Kept:
+    """El resultado completo de una consulta, para guardarlo sin ejecutarla otra vez.
+
+    Si es corto queda en memoria; si no, en una carpeta temporal que se borra con `close`, al descartarlo o al salir.
+    """
+
+    def __init__(self, run: _Running) -> None:
+        self.schema, self.notices, self.filtered = run.schema, run.notices, run.filtered
+        self.rows = 0
+        self._batches: list[pa.RecordBatch] = []
+        self._folder = ExitStack()
+        self._path: Optional[Path] = None
+        self._writer: Any = None
+        self._cleanup = weakref.finalize(self, self._folder.close)
+
+    def add(self, batch: pa.RecordBatch) -> None:
+        self.rows += batch.num_rows
+        if self._path is None and self.rows <= PREVIEW_ROWS:
+            self._batches.append(batch)
+            return
+        if self._path is None:
+            self._path = self._folder.enter_context(_temp_folder()) / "resultado.arrow"
+            # Nada de lo que se cierra al final apunta a este objeto: si no, nunca se descartaría solo.
+            self._sink = self._folder.enter_context(pa.OSFile(str(self._path), "wb"))
+            self._writer = pa.ipc.new_file(self._sink, self.schema, options=pa.ipc.IpcWriteOptions(compression="zstd"))
+            for earlier in self._batches:
+                self._writer.write_batch(earlier)
+            self._batches = []
+        if shutil.disk_usage(self._path.parent).free < MIN_FREE:
+            raise QueryError("No hay lugar en el disco para reservar el resultado completo. Esta consulta puede dar algo distinto "
+                             "cada vez, y hay que guardarlo para no cambiarlo. Probá con menos filas o menos campos.")
+        self._writer.write_batch(batch)
+
+    def finish(self) -> None:
+        """Ya están todas las filas: se puede leer."""
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.close()
+            self._sink.close()
+
+    def _read(self) -> Iterator[pa.RecordBatch]:
+        if self._path is None:
+            yield from self._batches
+            return
+        with pa.OSFile(str(self._path), "rb") as source:
+            reader = pa.ipc.open_file(source)
+            for i in range(reader.num_record_batches):
+                yield reader.get_batch(i)
+
+    @contextmanager
+    def running(self) -> Iterator[_Running]:
+        batches = self._read()
+        try:
+            yield _Running(batches, self.schema, [], self.notices, self.filtered)
+        finally:
+            batches.close()
+
+    def close(self) -> None:
+        self._cleanup()
 
 
 def _plain(value: Any) -> Any:
@@ -598,20 +691,41 @@ def _plain(value: Any) -> Any:
 
 def preview(
     tables: list[Table], sql: str, limit: int = PREVIEW_ROWS, cancel: Optional[threading.Event] = None,
-    progress: Optional[Progress] = None,
+    progress: Optional[Progress] = None, keep: bool = False,
 ) -> Preview:
-    """Primeras `limit` filas del resultado."""
+    """Primeras `limit` filas del resultado.
+
+    `keep`: conserva el resultado completo si entra en esas filas, o si repetir la consulta podría cambiarlo.
+    """
     start = time.perf_counter()
-    with _running(tables, sql, cancel, progress) as run:
-        rows: list[tuple] = []
-        for batch in run.batches():
-            part = batch.slice(0, limit + 1 - len(rows))
-            rows.extend(zip(*([_plain(v) for v in c.to_pylist()] for c in part.columns)))
-            if len(rows) > limit:
-                break
-        names, types, notices = run.schema.names, [str(f.type) for f in run.schema], run.notices
-        filtered = run.filtered
-    return Preview(names, types, rows[:limit], len(rows) > limit, time.perf_counter() - start, notices, filtered)
+    whole = keep and may_change(sql)
+    kept: Optional[Kept] = None
+    try:
+        with _running(tables, sql, cancel, progress) as run:
+            rows: list[tuple] = []
+            kept = Kept(run) if keep else None
+            for batch in run.batches():
+                if len(rows) <= limit:
+                    part = batch.slice(0, limit + 1 - len(rows))
+                    rows.extend(zip(*([_plain(v) for v in c.to_pylist()] for c in part.columns)))
+                if len(rows) > limit and not whole:
+                    kept = None
+                    break
+                if kept is not None:
+                    if cancel is not None and cancel.is_set():
+                        raise cqvd.ConversionCancelledError("Consulta cancelada.")
+                    kept.add(batch)
+                    if len(rows) > limit and progress is not None:
+                        progress(f"Reservando el resultado completo: {cqvd.format_number(kept.rows)} filas")
+            if kept is not None:
+                kept.finish()
+            names, types, notices = run.schema.names, [str(f.type) for f in run.schema], run.notices
+            filtered = run.filtered
+    except BaseException:
+        if kept is not None:
+            kept.close()
+        raise
+    return Preview(names, types, rows[:limit], len(rows) > limit, time.perf_counter() - start, notices, filtered, kept)
 
 
 def count(tables: list[Table], sql: str, cancel: Optional[threading.Event] = None) -> int:
@@ -712,13 +826,14 @@ def _replacing(path: Path, tables: list[Table]) -> Iterator[Path]:
 def export(
     tables: list[Table], sql: str, path: Path, cancel: Optional[threading.Event] = None,
     progress: Optional[Progress] = None, compression: str = "zstd", csv_sep: str = ";", csv_quoting: str = "needed",
+    kept: Optional[Kept] = None,
 ) -> Exported:
-    """Guarda el resultado completo. El formato sale de la extensión de `path`."""
+    """Guarda el resultado completo. El formato sale de la extensión de `path`. Con `kept`, no ejecuta la consulta."""
     start = time.perf_counter()
     progress = progress or (lambda _text: None)
     kind, csv_compression = output_kind(path)
     with _replacing(path, tables) as partial:
-        with _running(tables, sql, cancel, progress, path.parent) as run:
+        with kept.running() if kept is not None else _running(tables, sql, cancel, progress, path.parent) as run:
             nested = [f.name for f in run.schema if pa.types.is_nested(f.type)]
             if kind == "csv" and nested:
                 raise QueryError(f"Un CSV no admite listas: convertí a texto {', '.join(nested)} o guardá en Parquet.")

@@ -406,7 +406,8 @@ CUERPO = f"""
     <li><b>Consulta:</b> el resultado completo de la última consulta que ejecutaste en <b>Consultar</b>.</li>
     <li><b>Archivos originales:</b> los mismos marcados, pero sin ningún cambio: con todas las filas y los campos, sin
     filtros ni limpiezas. Si los
-    convertís junto con los procesados, llevan <code>_original</code> en el nombre.</li>
+    convertís junto con los procesados, llevan <code>_original</code> en el nombre. Un archivo al que no le hiciste ningún
+    cambio sale una sola vez, sin ese agregado.</li>
   </ul>
   <p>Si hay un filtro o una consulta larga, la cantidad de filas puede tardar un poco en aparecer. Podés convertir sin
   esperarla.</p>
@@ -615,8 +616,8 @@ CUERPO = f"""
   <p>Primero ejecutala y después apretá <b>Convertir resultado</b>. Se guardan todas las filas, no solo las primeras 1.000.
   También podés tildar <b>Consulta</b> en <b>Convertir</b>, sola o junto con los archivos.
   Si cambiás la consulta, un filtro o la lista de archivos, hay que <b>ejecutarla de nuevo</b>: la aplicación te lo avisa.</p>
-  <div class="nota">Al guardar, la consulta se ejecuta otra vez. Si usa valores al azar o la hora actual, puede dar algo distinto
-  de lo que viste.</div>
+  <div class="nota">Si la consulta usa valores al azar, la hora actual o <code>LIMIT</code>, se guarda el mismo resultado que
+  viste. Para eso, la aplicación reserva todas las filas al ejecutarla: si son muchas, tarda un poco más.</div>
   <h3>Qué significan PK y FK</h3>
   <ul>
     <li><b>PK</b> (clave primaria): cada fila parece tener un valor distinto en ese campo, como un número de cliente en el
@@ -832,6 +833,13 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.6.1</span><time>1 de enero de 2027</time></header>
+      <ul>
+        <li><b>Consultas con valores al azar, la hora actual o <code>LIMIT</code>:</b> se guarda el mismo resultado que viste.</li>
+        <li><b>Procesados y originales a la vez:</b> un archivo sin cambios sale una sola vez.</li>
+        <li><b>Barra de tareas:</b> el programa usa su propio ícono, también después de actualizarse.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.6.0</span><time>31 de diciembre de 2026</time></header>
       <ul>
         <li><b>Limpieza nueva:</b> para textos, números y fechas. Se puede completar los vacíos con el promedio, la mediana o el
@@ -1181,13 +1189,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet, CSV o DuckDB, paso a paso.</p>
-  <span class="version">Versión 1.6.0</span>
+  <span class="version">Versión 1.6.1</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.6.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.6.1 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

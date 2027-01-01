@@ -4237,7 +4237,7 @@ def test_convertir_pie_y_notas(tmp: Path, chico: Path, grande: Path) -> None:
     w.convert_page.set_selected("files", "originals")
     esperar(lambda: w._estimated is not None and not w._estimate_pending())
     total = cqvd._format_size(sum(size for size, _libre in w._estimated))
-    assert w.lbl_note.text() == f"2.400 filas · Salida estimada: unos {total}", w.lbl_note.text()
+    assert w.lbl_note.text() == f"1.200 filas · Salida estimada: unos {total}", w.lbl_note.text()
     w.query_panel.set_sql("SELECT * FROM chico")
     w.tabs.setCurrentIndex(gui.QUERY)
     w.query_panel.btn_run.click()
@@ -4252,7 +4252,7 @@ def test_convertir_pie_y_notas(tmp: Path, chico: Path, grande: Path) -> None:
     esperar(lambda: w._existing is not None)
     assert w.tbl_plan.item(0, 4).text() == "Ya existe: se pregunta antes de reemplazar", w.tbl_plan.item(0, 4).text()
     assert "Salida estimada" not in w.lbl_note.text() and w.chk_skip_existing.isHidden() or not w.convert_page.w_existing.isVisible()
-    assert any("Se ejecuta de nuevo al guardar" in x.text() for x in w.convert_page.cards["query"].findChildren(gui.QLabel))
+    assert "sin repetirla" in w.convert_page.lbl_query_info.text()
     # El tamaño de una base se sabe recién al guardarla: el pie no lo inventa.
     w.convert_page.set_selected("files")
     w.cmb_format.setCurrentIndex(w.cmb_format.findData("duckdb"))
@@ -4981,11 +4981,13 @@ def test_convertir_varias_cosas(tmp: Path, chico: Path, grande: Path) -> None:
         assert page.selected() == ("files", "query", "originals") and w.btn_convert.isEnabled()
         plan = {w.tbl_plan.item(f, 0).text(): (w.tbl_plan.item(f, 5).text(), w.tbl_plan.item(f, 1).text()) for f in range(w.tbl_plan.rowCount())}
         esperado = {
-            "VENTAS 2024_filtrado.parquet": ("Procesado", "10"), "CLIENTES.parquet": ("Procesado", "200"),
-            "VENTAS 2024_original.parquet": ("Original", "5.000"), 
-            "CLIENTES_original.parquet": ("Original", "200"), "consulta.parquet": ("Consulta", "3"),
+            "VENTAS 2024_filtrado.parquet": ("Procesado", "10"), "CLIENTES.parquet": ("Original", "200"),
+            "VENTAS 2024_original.parquet": ("Original", "5.000"), "consulta.parquet": ("Consulta", "3"),
         }
         assert plan == esperado and not w.tbl_plan.isColumnHidden(5), plan
+        # CLIENTES no tiene cambios: procesado y original serían lo mismo, y va una sola vez.
+        assert [w.tbl_plan.item(f, 4).text() for f in range(4)] == [
+            "Archivo nuevo", "Archivo nuevo · Sin cambios: va una sola vez", "Archivo nuevo", "Archivo nuevo"]
         # La consulta no puede llamarse como otra salida.
         page.txt_name.setText("clientes")
         assert not w.btn_convert.isEnabled() and "también se llama" in page.lbl_plan_empty.text()
@@ -4996,12 +4998,13 @@ def test_convertir_varias_cosas(tmp: Path, chico: Path, grande: Path) -> None:
         assert not preguntas and w.tabs.currentIndex() == gui.RESULTS, preguntas
         escritos = {p.name: pq.read_metadata(p).num_rows for p in (tmp / "sal").glob("*.parquet")}
         assert escritos == {n: int(f.replace(".", "")) for n, (_q, f) in esperado.items()}, escritos
-        assert [r["status"] for r in w.results] == ["OK"] * 5 and w.tbl_batch.rowCount() == 5
-        assert w.tbl_batch.item(2, 0).text() == "VENTAS 2024.qvd (original)" and w.tbl_batch.item(4, 0).text() == "Resultado de la consulta"
+        assert [r["status"] for r in w.results] == ["OK"] * 4 and w.tbl_batch.rowCount() == 4
+        assert w.tbl_batch.item(1, 0).text() == "CLIENTES.qvd"
+        assert w.tbl_batch.item(2, 0).text() == "VENTAS 2024.qvd (original)" and w.tbl_batch.item(3, 0).text() == "Resultado de la consulta"
         # El filtro de cada archivo, y la consulta con el suyo aunque otras tablas de la lista estén filtradas.
         assert not w.tbl_batch.isColumnHidden(7)
-        assert [w.tbl_batch.item(f, 7).text() for f in range(5)] == ["NRO es menor que 10"] + ["Sin filtro"] * 4
-        w.cmb_result_file.setCurrentIndex(4)
+        assert [w.tbl_batch.item(f, 7).text() for f in range(4)] == ["NRO es menor que 10"] + ["Sin filtro"] * 3
+        w.cmb_result_file.setCurrentIndex(3)
         assert "Sin filtros" in w.lbl_result_msg.text() and w.btn_show_sql.isVisibleTo(w) and w.txt_result_sql.isHidden()
         w.btn_show_sql.click()
         assert w.txt_result_sql.isVisibleTo(w) and "FROM VENTAS_2025" in w.txt_result_sql.toPlainText() and w.txt_result_sql.isReadOnly()
@@ -5022,7 +5025,7 @@ def test_convertir_varias_cosas(tmp: Path, chico: Path, grande: Path) -> None:
         tablas = {t: con.execute(f'SELECT count(*) FROM "{t}"').fetchall()[0][0] for t, in con.execute("SHOW TABLES").fetchall()}
         con.close()
         assert tablas == {"VENTAS_2024": 10, "CLIENTES": 200, "VENTAS_2024_original": 5000,
-                          "CLIENTES_original": 200, consultas.RESULT_TABLE: 3}, tablas
+                          consultas.RESULT_TABLE: 3}, tablas
         antes, exportar = base.read_bytes(), consultas.export
 
         def fallar(*a, **k):
@@ -5036,8 +5039,8 @@ def test_convertir_varias_cosas(tmp: Path, chico: Path, grande: Path) -> None:
             listo()
         finally:
             consultas.export = exportar
-        assert base.read_bytes() == antes and [r["status"] for r in w.results] == ["NOT_SAVED"] * 4 + ["ERROR"]
-        w.cmb_result_file.setCurrentIndex(4)
+        assert base.read_bytes() == antes and [r["status"] for r in w.results] == ["NOT_SAVED"] * 3 + ["ERROR"]
+        w.cmb_result_file.setCurrentIndex(3)
         assert "prueba" in w.lbl_result_msg.text() and w.lbl_header_badge.text() == "Con errores"
 
         # CSV: el separador se revisa en todo lo que sale; reemplazar se pregunta una vez.
@@ -5057,6 +5060,144 @@ def test_convertir_varias_cosas(tmp: Path, chico: Path, grande: Path) -> None:
         assert w._delim_targets() == [] and page.w_existing.isHidden()
     finally:
         gui.QMessageBox.question, gui.QMessageBox.warning = original
+
+
+def test_identidad_en_la_barra_de_tareas(tmp: Path, chico: Path, grande: Path) -> None:
+    """Windows recibe un nombre propio del programa: así la barra usa el ícono de la ventana."""
+    import ctypes
+
+    gui._declare_identity()
+    leido = ctypes.c_wchar_p()
+    assert ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(leido)) == 0
+    assert leido.value == gui.APP_ID
+    assert not ventana(tmp / "s", chico).windowIcon().isNull()
+
+
+def test_sin_cambios_va_una_sola_vez(tmp: Path, chico: Path, grande: Path) -> None:
+    """Procesado y original de un archivo sin cambios son lo mismo: sale uno, completo, aunque tenga número y texto."""
+    import pyarrow.parquet as pq
+
+    doble = crear_qvd(tmp / "DOBLE.qvd", {"ID": ("INTEGER", [1, 2, 3, 4]),
+                                          "IMPORTE": ("MONEY", [(i + 0.5, f"$ {i},50") for i in range(4)])})
+    w = ventana(tmp / "s", doble, chico)
+    w.convert_page.set_selected("files", "originals")
+    it = w.items[0]
+    nombres = lambda: [(o.kind, o.path.name, o.single) for o in w._planned_outputs()]
+    assert nombres() == [("originals", "DOBLE.parquet", True), ("originals", "chico.parquet", True)], nombres()
+    # Con cualquier cambio vuelven a ser dos.
+    for cambiar, volver in (
+        (lambda: it.renames.update(ID="NRO"), it.renames.clear), (lambda: it.duals.update(IMPORTE="numero"), it.duals.clear),
+        (lambda: it.excluded.add("ID"), it.excluded.clear), (lambda: it.clean_cols.add("ID"), it.clean_cols.clear),
+    ):
+        cambiar()
+        assert [n for n in nombres() if "DOBLE" in n[1]][1][1] == "DOBLE_original.parquet" and len(nombres()) == 3, nombres()
+        volver()
+    assert len(nombres()) == 2
+    w.convert_page.set_selected("files")
+    assert [n[0] for n in nombres()] == ["files", "files"]
+    w.convert_page.set_selected("files", "originals")
+    w.tabs.setCurrentIndex(gui.CONVERT)
+    esperar(lambda: w._estimated is not None and not w._estimate_pending())
+    w.btn_convert.click()
+    esperar(lambda: w._worker is None and len(w.results) == 2)
+    salida = pq.read_table(tmp / "s" / "DOBLE.parquet")
+    assert salida.num_columns == 3, salida.column_names
+    assert sorted(p.name for p in (tmp / "s").glob("*.parquet")) == ["DOBLE.parquet", "chico.parquet"]
+
+
+def test_consulta_que_cambia_se_guarda_como_se_vio(tmp: Path, chico: Path, grande: Path) -> None:
+    """Con azar, hora o LIMIT se guarda el resultado que se vio, en todos los formatos; lo reservado se borra después."""
+    import gc
+    import threading
+
+    import pyarrow.parquet as pq
+
+    for sql, cambia in (
+        ("SELECT random() FROM T", True), ("SELECT now()", True), ("SELECT current_date", True), ("SELECT 'today'::DATE", True),
+        ("SELECT * FROM T LIMIT 5", True), ("SELECT * FROM T USING SAMPLE 10", True), ("SELECT uuid ()", True),
+        ("SELECT A, count(*) FROM T GROUP BY 1", False), ('SELECT "LIMIT", \'random()\' FROM T -- now()', False),
+        ("SELECT RANDOM FROM T", False),
+    ):
+        assert consultas.may_change(sql) is cambia, sql
+    reservados = lambda: set(Path(tempfile.gettempdir()).glob(f"{consultas.TEMP_PREFIX}*/resultado.arrow"))
+    temporal, tempfile.tempdir = tempfile.tempdir, str(tmp)  # otra prueba en paralelo también reserva resultados
+    try:
+        antes = reservados()
+        venta = tienda(tmp)[0]
+        tablas = consultas.make_tables([venta])
+        nombre = tablas[0].name
+        largo = f"SELECT *, random() AS AZAR, [NRO] AS LISTA, sum(NRO) OVER () AS TOTAL FROM {nombre}"
+        vista = consultas.preview(tablas, largo, keep=True)
+        assert vista.more and vista.kept.rows == 5000 and len(reservados() - antes) == 1
+        for vez in range(2):  # se puede guardar más de una vez
+            consultas.export(tablas, largo, tmp / f"r{vez}.parquet", kept=vista.kept)
+        uno, dos = (pq.read_table(tmp / f"r{v}.parquet") for v in range(2))
+        assert uno.equals(dos) and uno.num_rows == 5000
+        assert uno["AZAR"].to_pylist()[:1000] == [f[vista.names.index("AZAR")] for f in vista.rows]
+        assert str(uno.schema.field("TOTAL").type) == "int64"
+        vista.kept.close()
+        assert reservados() == antes
+        # Se borra también si nadie lo cierra, y si se cancela a mitad de camino.
+        vista = consultas.preview(tablas, largo, keep=True)
+        del vista
+        gc.collect()
+        assert reservados() == antes
+        corte = threading.Event()
+        try:
+            consultas.preview(tablas, largo, cancel=corte, progress=lambda t: corte.set() if "Reservando" in t else None, keep=True)
+        except cqvd.ConversionCancelledError:
+            pass
+        assert reservados() == antes
+        # Un resultado largo que no cambia no se reserva; uno corto queda en memoria.
+        assert consultas.preview(tablas, f"SELECT * FROM {nombre}", keep=True).kept is None
+        assert consultas.preview(tablas, f"SELECT count(*) FROM {nombre}", keep=True).kept.rows == 1 and reservados() == antes
+        minimo, consultas.MIN_FREE = consultas.MIN_FREE, 2**62
+        try:
+            consultas.preview(tablas, largo, keep=True)
+            raise AssertionError("tenía que avisar que no hay lugar")
+        except consultas.QueryError as exc:
+            assert "No hay lugar" in str(exc) and reservados() == antes
+        finally:
+            consultas.MIN_FREE = minimo
+
+        # En la ventana: lo que se ve, lo que sale de Convertir, de Exportar y de una base es lo mismo.
+        w = ventana(tmp / "s", venta)
+        listo = lambda: esperar(lambda: w._worker is None and w._detect_worker is None and not w._estimate_pending())
+        w.tabs.setCurrentIndex(gui.QUERY)
+        w.query_panel.set_sql(f"SELECT NRO, random() AS AZAR FROM {nombre}")
+        w._run_query(w.query_panel.editor.toPlainText())
+        listo()
+        visto = w._query_run["kept"]
+        assert w._query_run["total"] == 5000 and "quedó reservado" in w.query_panel.lbl_status.text()
+        w._export_query(w.query_panel.editor.toPlainText(), tmp / "exportado.parquet")
+        listo()
+        w._go_convert_query()
+        listo()
+        w.btn_convert.click()
+        esperar(lambda: w._worker is None and len(w.results) == 1)
+        listo()
+        exportado = pq.read_table(tmp / "exportado.parquet")
+        assert exportado.equals(pq.read_table(tmp / "s" / "consulta.parquet")) and exportado.num_rows == 5000
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData("duckdb"))
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        listo()
+        w.btn_convert.click()
+        esperar(lambda: w._worker is None and len(w.results) == 1 and w.results[0]["output_format"] == "duckdb")
+        listo()
+        import duckdb
+
+        con = duckdb.connect(str(next((tmp / "s").glob("*.duckdb"))), read_only=True)
+        en_base = con.execute(f"SELECT AZAR FROM {consultas.RESULT_TABLE}").fetchall()
+        con.close()
+        assert [v for v, in en_base] == exportado["AZAR"].to_pylist()
+        # Ejecutarla de nuevo descarta lo anterior; cerrar la ventana borra lo último.
+        w._run_query(w.query_panel.editor.toPlainText())
+        listo()
+        assert w._query_run["kept"] is not visto and len(reservados() - antes) == 1
+        w.close()
+        esperar(lambda: reservados() == antes)
+    finally:
+        tempfile.tempdir = temporal
 
 
 def test_consultas_sin_acceso_y_errores(tmp: Path, chico: Path, grande: Path) -> None:

@@ -1,5 +1,11 @@
 # Cambios de ConversorQVD
 
+## 1.6.1 (01/01/2027)
+
+- **Consultas con valores al azar, la hora actual o `LIMIT`:** se guarda el mismo resultado que viste, también al convertir a una base o al exportar. Antes la consulta se ejecutaba otra vez y podía dar algo distinto. Para eso, al ejecutarla se reserva el resultado completo en una carpeta temporal: si es muy grande, tarda más en aparecer. Se borra al ejecutar otra consulta o al cerrar.
+- **Procesados y originales a la vez:** un archivo sin ningún cambio sale una sola vez, sin `_original` en el nombre. Si un campo guarda un número y un texto, van los dos, como en el original. Antes salían dos archivos casi iguales.
+- **Ícono en la barra de tareas:** el programa se identifica ante Windows con nombre propio, para que la barra use el ícono de la ventana. Después de actualizar podía quedar uno genérico.
+
 ## 1.6.0 (31/12/2026)
 
 - **Convertir solo si cambió, sin confusiones:** compara el contenido del QVD y de la salida. Antes miraba el tamaño y la fecha, y podía omitir otro QVD con el mismo nombre, el mismo tamaño y la misma fecha. Ahora lee los dos archivos enteros: en los muy grandes tarda más que antes, pero mucho menos que convertir.

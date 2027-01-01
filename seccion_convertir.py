@@ -35,12 +35,12 @@ DEFAULT_NAMES = ("consulta", "datos")
 SOURCES = (
     ("files", "Archivos procesados",
      "Los marcados en la lista, con los campos, filtros y limpiezas elegidos."),
-    ("query", "Consulta", "Todas las filas de la última, no solo las que se ven. Se ejecuta de nuevo al guardar."),
+    ("query", "Consulta", "Todas las filas de la última, no solo las que se ven."),
     ("originals", "Archivos originales",
      "Los marcados en la lista, sin ningún cambio: todas las filas y los campos, sin filtros ni limpiezas."),
 )
 QUERY_INFO = (
-    "Al guardar, la consulta se ejecuta otra vez: si usa valores al azar o la hora actual, puede dar algo distinto. No hay "
+    "Si la consulta usa valores al azar, la hora actual o LIMIT, se guarda el mismo resultado que viste, sin repetirla. No hay "
     "un QVD contra el cual verificarla."
 )
 BASE_INFO = (
