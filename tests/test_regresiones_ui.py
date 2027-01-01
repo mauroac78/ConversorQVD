@@ -5948,6 +5948,51 @@ def test_vista_calidad(tmp: Path, chico: Path, grande: Path) -> None:
     assert {r.field for r in w.items[0].rules} == {"OTRO", "ID"}
 
 
+def test_cada_accion_dice_cuanto_tardo(tmp: Path, chico: Path, grande: Path) -> None:
+    """Al terminar, la barra de abajo dice el tiempo de esa acción; no queda el de la anterior."""
+    import calidad
+
+    a = crear_qvd(tmp / "A.qvd", {"ID": ("INTEGER", list(range(50))), "N": ("INTEGER", [i % 5 for i in range(50)])})
+    b = crear_qvd(tmp / "B.qvd", {"ID": ("INTEGER", list(range(1, 51))), "N": ("INTEGER", [i % 5 for i in range(50)])})
+    w = ventana(tmp / "s", a, b)
+    w.tbl_files.selectRow(0)
+    it = w.items[0]
+    it.rules = [calidad.Rule("ID", "not_empty")]
+    it.row_filter = gui.filtros.RowFilter((gui.filtros.Condition("ID", "gt", "10"),))
+    comparar = lambda: w._start_compare("Comparando", lambda _r: "Listo.", lambda _e: None, lambda _c, _p: None)
+
+    def fallar(_cancel, _report) -> None:
+        raise ValueError("no")
+
+    fallida = lambda: w._start_compare("Comparando", lambda _r: "", lambda _e: None, fallar)
+    for accion, dice in ((w._run_stats, "Estadísticas listas: 2 campos."), (w._run_quality, "Calidad: "), (w._run_count, "Cumplen el filtro 39 de 50"),
+                         (lambda: w._run_count(True), "39 de 50"), (w._run_autodetect, "Autodetección finalizada"), (comparar, "Listo."),
+                         (fallida, "No se pudo terminar")):
+        accion()
+        assert w._is_busy() and w.lbl_metrics.text() == "", "al empezar se borra el tiempo anterior"
+        esperar(lambda: not w._is_busy())
+        tarea = w.log.tasks[-1]
+        assert dice in w.lbl_stage.text(), w.lbl_stage.text()
+        assert w.lbl_metrics.text() == f"Tiempo total: {gui.registro.format_secs(tarea.secs)}", (dice, w.lbl_metrics.text())
+    w._run_stats()
+    w._cancel_batch()
+    esperar(lambda: not w._is_busy())
+    assert w.lbl_metrics.text().startswith("Tiempo total: ")
+    w._say("Otra cosa.")
+    assert w.lbl_metrics.text() == ""
+    # La consulta dice el mismo tiempo abajo y en su resultado, también al volver a la sección.
+    w.tabs.setCurrentIndex(gui.QUERY)
+    w._run_query("SELECT * FROM A")
+    esperar(lambda: not w._is_busy())
+    tiempo = w.lbl_metrics.text()
+    assert w.lbl_stage.text() == "Consulta terminada." and tiempo.startswith("Tiempo total: ")
+    assert w._query_status["metrics"] == tiempo and tiempo[len("Tiempo total: "):] in w.log.tasks[-1].steps[0].detail
+    w.tabs.setCurrentIndex(gui.FILES)
+    assert w.lbl_metrics.text() == ""
+    w.tabs.setCurrentIndex(gui.QUERY)
+    assert w.lbl_metrics.text() == tiempo
+
+
 def test_calidad_cancelar_y_cerrar(tmp: Path, chico: Path, grande: Path) -> None:
     import calidad
 

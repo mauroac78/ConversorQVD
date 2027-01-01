@@ -2963,7 +2963,7 @@ class MainWindow(QMainWindow):
     def _on_tour_finished(self, clean: bool) -> None:
         tour, self._tour = self._tour, None
         self.activateWindow()
-        self.lbl_stage.setText(
+        self._say(
             "Recorrido terminado: se borraron los archivos de ejemplo." if clean
             else f"Recorrido terminado. No se pudo borrar {tour.folder}: hay un archivo abierto en otro programa."
         )
@@ -3477,6 +3477,19 @@ class MainWindow(QMainWindow):
         self.lbl_note.setText(note)
         self.lbl_metrics.setText(metrics)
         self._set_state(self.lbl_stage, "estado", state)
+
+    @staticmethod
+    def _took(secs: Optional[float]) -> str:
+        return f"Tiempo total: {registro.format_secs(secs)}" if secs is not None else ""
+
+    def _show_took(self, task: Optional["registro.Task"]) -> None:
+        """Cuánto tardó lo que acaba de terminar, al lado de su resultado."""
+        self.lbl_metrics.setText(self._took(task.secs if task is not None else None))
+
+    def _say(self, text: str) -> None:
+        """Un mensaje que no es el cierre de un proceso: no deja a la vista el tiempo del anterior."""
+        self.lbl_stage.setText(text)
+        self.lbl_metrics.setText("")
 
     @staticmethod
     def _fill_clean_cell(cell: QTableWidgetItem, clean_list: list[str]) -> None:
@@ -4181,7 +4194,7 @@ class MainWindow(QMainWindow):
             self._reset_status()
         else:
             num = cqvd.format_number
-            self.lbl_stage.setText(f"Salen {num(len(it.matched))} de {num(it.header.no_of_records)} filas.")
+            self._say(f"Salen {num(len(it.matched))} de {num(it.header.no_of_records)} filas.")
         # Si ya se había buscado y el archivo no es enorme, se actualiza solo.
         if it.found is None and it.looked[1] is not None and it.header.no_of_records <= QUICK_ROWS and not self._filter_problem(it):
             QTimer.singleShot(0, lambda: self._run_count(True))
@@ -4480,16 +4493,16 @@ class MainWindow(QMainWindow):
         used = {(r.field, r.check) for r in it.rules}
         new = [r for r in calidad.suggest_rules(stats) if (r.field, r.check) not in used]
         if not new:
-            self.lbl_stage.setText("No hay más reglas para sugerir.")
+            self._say("No hay más reglas para sugerir.")
             return
         dialog = SuggestDialog(self, it.path.name, new, it.load_kinds())
         if dialog.exec_() != QDialog.Accepted:
-            self.lbl_stage.setText("No se agregó ninguna regla.")
+            self._say("No se agregó ninguna regla.")
             return
         chosen = dialog.chosen()
         it.rules = it.rules + chosen
         self._refresh_extra_views()
-        self.lbl_stage.setText(_plural("Se agregaron {n} regla(s).", len(chosen)))
+        self._say(_plural("Se agregaron {n} regla(s).", len(chosen)))
 
     def _run_quality(self) -> None:
         self._reload_changed()
@@ -4549,6 +4562,7 @@ class MainWindow(QMainWindow):
         self._update_action_buttons()
         self._refresh_extra_views()
         self._reset_status()
+        self._show_took(task)
         if not self._delim_stopped:
             self._schedule_delim_scan()
         if self._estimated is None:
@@ -4665,6 +4679,7 @@ class MainWindow(QMainWindow):
         self._update_action_buttons()
         self._refresh_extra_views()
         self._reset_status()
+        self._show_took(task)
         if not self._delim_stopped:
             self._schedule_delim_scan()
         if self._estimated is None:
@@ -5033,6 +5048,7 @@ class MainWindow(QMainWindow):
         self._update_action_buttons()
         self._refresh_extra_views()
         self._reset_status()
+        self._show_took(task)
         if not self._delim_stopped:
             self._schedule_delim_scan()
         self._schedule_estimate()
@@ -5164,6 +5180,7 @@ class MainWindow(QMainWindow):
         self._refresh_extra_views()
         self._filter_fields_table()
         self._reset_status()
+        self._show_took(task)
         if not self._delim_stopped:
             self._schedule_delim_scan()
         if self._estimated is None:
@@ -5698,7 +5715,8 @@ class MainWindow(QMainWindow):
             self.query_panel.show_problem(problem)
         self._sync_query_result()
         closing = "Consulta cancelada." if cancelled else "La consulta no se pudo completar." if error else "Consulta terminada."
-        self._query_status = {"badge": badge, "text": closing, "state": state if state == "error" else ""}
+        secs = result.seconds if result is not None else task.secs if task is not None else None  # el mismo que dice el resultado
+        self._query_status = {"badge": badge, "text": closing, "state": state if state == "error" else "", "metrics": self._took(secs)}
         self._update_action_buttons()
         self._refresh_extra_views()
         self._reset_status()
@@ -6026,8 +6044,8 @@ class MainWindow(QMainWindow):
                         added += 1
 
         self._release_detect_worker()
-        self._finish_task(self._detect_task, cancelled, bool(errors), "Terminado sin errores")
-        self._detect_task = None
+        task, self._detect_task = self._detect_task, None
+        self._finish_task(task, cancelled, bool(errors), "Terminado sin errores")
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         if self._closing:
@@ -6041,6 +6059,7 @@ class MainWindow(QMainWindow):
         self._schedule_estimate()
 
         self._reset_status()
+        self._show_took(task)
         if cancelled:
             self.lbl_header_badge.setText("Cancelado")
             self.lbl_stage.setText("Autodetección cancelada. La selección no cambió.")
@@ -6720,7 +6739,7 @@ class MainWindow(QMainWindow):
             "badge": "Cancelado" if cancelled else "Con errores" if has_err else "Con avisos" if warned else "Completado",
             "text": f"{'Proceso cancelado' if cancelled else 'Finalizado'}{': ' + summary if summary else ''}.",
             "note": self._describe_outputs(results),
-            "metrics": f"Tiempo total: {registro.format_secs(elapsed)}",
+            "metrics": self._took(elapsed),
             "state": "error" if has_err else "",
         }
         self._release_worker()
