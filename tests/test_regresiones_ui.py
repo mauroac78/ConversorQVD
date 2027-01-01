@@ -469,7 +469,7 @@ def test_ui19_formato_argentino(tmp: Path, chico: Path, grande: Path) -> None:
     destino = tmp / "campos.csv"
     QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(destino), ""))
     w._export_results_csv()
-    assert destino.read_text(encoding="utf-8-sig").startswith("Columna;QVD XML;")
+    assert destino.read_text(encoding="utf-8-sig").startswith("Columna;Formato en el QVD;")
 
 
 def test_version(tmp: Path, chico: Path, grande: Path) -> None:
@@ -2982,6 +2982,29 @@ def test_actualizacion_version_del_zip(tmp: Path, chico: Path, grande: Path) -> 
         raise AssertionError("tenía que fallar")
     except act.UpdateError as exc:
         assert "8.0.0" in str(exc) and "9.0.0" in str(exc), exc
+
+
+def test_paquete_para_publicar(tmp: Path, chico: Path, grande: Path) -> None:
+    """El ZIP y la ficha que deja `compilar_portable.py --zip` son los que acepta el botón Actualizar, y llevan las licencias."""
+    import compilar_portable as cp
+
+    programa = tmp / "ConversorQVD"
+    (programa / "_internal").mkdir(parents=True)
+    for nombre in ("ConversorQVD.exe", "ConversorQVD-consola.exe", gui.actualizacion.GUIDE_NAME, "_internal/base.dll"):
+        (programa / nombre).write_bytes(b"MZ" + nombre.encode())
+    destino, ficha = cp.empaquetar(programa, cqvd.__version__)
+    assert destino.name == gui.actualizacion.asset_name(cqvd.__version__), destino.name
+    assert ficha.name == gui.actualizacion.sheet_name(cqvd.__version__), ficha.name
+    datos = json.loads(ficha.read_text(encoding="utf-8"))
+    assert datos["bytes"] == destino.stat().st_size and datos["novedades"], datos
+    assert "## " not in cp.novedades("1.8.1", "# C\n\n## 1.9.0 (x)\n\nnuevo\n\n## 1.8.1 (x)\n\nviejo\n\n## 1.8.0\n\nmás\n")
+    assert cp.novedades("1.8.1", "## 1.9.0\n\nnuevo\n\n## 1.8.1 (x)\n\nviejo\n") == "viejo"
+    try:
+        cp.novedades("9.9.9", "## 1.9.0\n\nnuevo\n")
+        raise AssertionError("sin novedades no se empaqueta")
+    except SystemExit:
+        pass
+    assert "Licencias" in gui.actualizacion.OWN_ITEMS
 
 
 def test_version_en_documentos(tmp: Path, chico: Path, grande: Path) -> None:

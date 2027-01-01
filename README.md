@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 1.8.1** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.9.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -106,7 +106,9 @@ El portable no está incluido en el repositorio: se genera con `compilar_portabl
 ## Formas de ejecución
 
 ### 0. App de escritorio portable (`ConversorQVD.exe`, sin instalación)
-Copiá la carpeta `Portable\ConversorQVD\` completa a cualquier computadora con Windows 64 bits y hacé doble clic en `ConversorQVD.exe` (o ejecutá `lanzar_gui.bat`).
+Copiá la carpeta `Portable\ConversorQVD\` completa a cualquier computadora con Windows 64 bits y hacé doble clic en `ConversorQVD.exe`. Para usarlo desde una consola, en la misma carpeta está `ConversorQVD-consola.exe`. En `Licencias` están la del programa y las de las bibliotecas que incluye.
+
+Los archivos `.bat` de las formas 1 y 2 son para quien descarga el código: no vienen en el portable. `lanzar_gui.bat` abre la ventana desde ahí.
 
 ### 1. Doble clic en CLI (`convertir_qvd.bat`, modo interactivo)
 Hacé doble clic sobre `convertir_qvd.bat`. Te va a pedir ruta/carpeta, carpeta de salida, formato (`parquet` o `csv`, con separador y compresión si es CSV) y columnas HTML a limpiar (`Enter`, `auto`, `p` por archivo, o `ARCHIVO:CAMPO`).
@@ -221,7 +223,10 @@ Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del no
 | `--quality-examples` | Con `--quality`: agrega al informe algunos valores que no cumplen. | Desactivado |
 | `--only-changed` | Omitir los QVD que no cambiaron. Compara el contenido. | Desactivado |
 | `--receipt` | Guardar `<salida>.constancia.json` junto a cada salida. | Desactivado |
-| `--log` | Agregar todo lo que se muestra a un archivo de texto. | — |
+| `--log` | Agregar todo lo que se muestra a un archivo de texto, sin los valores de los datos. | — |
+| `--include-values` | Incluir esos valores (filtros, ejemplos, diferencias) en `--log`, `--save-report` y `--receipt`. | Desactivado |
+| `--csv-decimal-comma` | En el CSV, decimales con coma (`1234,5`), como los espera Excel en español. | Desactivado |
+| `--csv-safe-formulas` | En el CSV, un apóstrofo delante de los textos que Excel tomaría por una fórmula. | Desactivado |
 | `--workers` | Núcleos a usar: `0` todos, `1` uno solo, `N` como máximo N. | `0` (todos) |
 | `-r`, `--recursive` | Buscar `.qvd` recursivamente en subcarpetas. | Desactivado |
 | `--skip-existing` | Omitir si la salida ya existe. | Desactivado |

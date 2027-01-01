@@ -402,7 +402,7 @@ STEPS = (
          "salen todas.",
          lambda w: (w.query_panel.lbl_status, w.query_panel.results), _query),
     Step("Consultar", TIP, "Guardar la consulta o su resultado",
-         "• <b>Archivo:</b> guarda el <b>texto</b> de la consulta en un .sql, o abre uno guardado.<br>• <b>Guardar resultado…</b> "
+         "• <b>Archivo:</b> guarda el <b>texto</b> de la consulta en un .sql, o abre uno guardado.<br>• <b>Elegir formato y guardar…</b> "
          "lleva a <b>Convertir</b>, para guardar todas las filas en Parquet, CSV o DuckDB.",
          lambda w: (w.query_panel.btn_file,), _query,
          lambda w: (w.query_panel.btn_convert,)),

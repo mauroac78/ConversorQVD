@@ -496,14 +496,20 @@ CUERPO = f"""
   <h3>Otras opciones</h3>
   <ul>
     <li><b>Compresión</b> (solo Parquet): dejá <code>zstd</code>, que comprime bien y es rápida.</li>
-    <li><b>Perfilar tipos y nulos:</b> calcula la descripción de cada columna que se ve en Resultados. Si la
+    <li><b>Describir cada campo:</b> calcula la descripción de cada columna que se ve en Resultados. Si la
     destildás, la conversión de archivos muy grandes termina antes, pero esa descripción queda incompleta.</li>
     <li><b>Convertir solo si cambió:</b> omite los archivos que siguen iguales desde la última conversión con las mismas
     opciones. Sirve cuando convertís la misma carpeta seguido.</li>
     <li><b>Guardar constancia:</b> deja junto a la salida un archivo terminado en <code>.constancia.json</code>, que dice
     qué archivo se convirtió, cuándo, cuántas filas salieron, con qué filtros y qué se verificó. Incluye la huella
     SHA-256 de los dos archivos: si alguno se modifica, la huella cambia. Se abre con el Bloc de notas.</li>
-    <li><b>Guardar reporte JSON:</b> deja junto a cada archivo convertido un informe técnico. Solo hace falta si
+    <li><b>Incluir valores de los datos en ellos:</b> la constancia y el informe técnico dicen qué campos se filtraron, pero
+    no con qué valores, para que se puedan compartir. Tildá esta opción si los necesitás adentro.</li>
+    <li><b>Decimales con coma</b> (solo CSV): escribe <code>1234,5</code> en lugar de <code>1234.5</code>, como lo espera Excel
+    en español. Usala con un separador que no sea la coma.</li>
+    <li><b>Proteger fórmulas</b> (solo CSV): agrega un apóstrofo a los textos que empiezan con <code>=</code>, <code>+</code>,
+    <code>-</code> o <code>@</code>, para que Excel no los ejecute. Cambia esos textos: usala solo si el archivo se abre en Excel.</li>
+    <li><b>Guardar informe técnico (JSON):</b> deja junto a cada archivo convertido un informe técnico. Solo hace falta si
     alguien de sistemas te lo pide.</li>
   </ul>
   <div class="nota">La aplicación <b>recuerda</b> la carpeta, el formato y sus opciones para la próxima vez que la
@@ -584,7 +590,7 @@ CUERPO = f"""
       "filas se compararon, y el título, si fue una <b>muestra</b> o <b>todas las filas</b>.",
       "<b>Campos limpiados:</b> cuántas columnas limpias se agregaron.",
       "<b>Filtro:</b> escribí parte de un nombre o de un tipo para encontrar columnas rápido.",
-      "<b>Tipo salida:</b> cómo quedó guardada cada columna en el archivo nuevo.",
+      "<b>Tipo en la salida:</b> cómo quedó guardada cada columna en el archivo nuevo.",
       "<b>Tipo sugerido:</b> el tipo que mejor le quedaría según sus datos. Es solo una recomendación; no cambia "
       "el archivo.",
       "<b>Detalle:</b> información útil, como el rango de valores, el largo de los textos o los valores posibles.",
@@ -647,12 +653,12 @@ CUERPO = f"""
       "texto, <b>123</b> es número, el calendario es fecha y el reloj, fecha y hora. Con un clic en el encabezado, "
       "las filas que se ven se ordenan de mayor a menor; con otro, al revés, y con el tercero vuelven a su orden. Para "
       "ordenar el resultado completo, usá <code>ORDER BY</code> en la consulta.",
-      "<b>Guardar resultado…</b> lleva a <b>Convertir</b>, para guardar el resultado completo con el formato, el nombre y la "
+      "<b>Elegir formato y guardar…</b> lleva a <b>Convertir</b>, para guardar el resultado completo con el formato, el nombre y la "
       "carpeta que elijas.",
       "La flecha <b>oculta la lista de tablas</b>, para ver mejor la consulta. Con otro clic vuelve.",
   )}
   <h3>Guardar el resultado de una consulta</h3>
-  <p>Primero ejecutala y después apretá <b>Guardar resultado…</b> Se guardan todas las filas, no solo las primeras 1.000.
+  <p>Primero ejecutala y después apretá <b>Elegir formato y guardar…</b> Se guardan todas las filas, no solo las primeras 1.000.
   También podés tildar <b>Consulta</b> en <b>Convertir</b>, sola o junto con los archivos.
   Si cambiás la consulta, un filtro o la lista de archivos, hay que <b>ejecutarla de nuevo</b>: la aplicación te lo avisa.</p>
   <div class="nota">Si la consulta usa valores al azar, la hora actual o <code>LIMIT</code>, se guarda el mismo resultado que

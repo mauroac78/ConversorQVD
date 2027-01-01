@@ -19,7 +19,6 @@ import os
 import re
 import shutil
 import threading
-import xml.etree.ElementTree as ET
 import zlib
 from decimal import Decimal
 from dataclasses import dataclass, field, replace

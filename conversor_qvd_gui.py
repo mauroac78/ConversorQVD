@@ -820,7 +820,7 @@ class HelpDialog(QDialog):
             <p style="margin-top:4px;">En la sección <i>Consultar</i>, cada archivo de la lista es una tabla y se puede
             consultar con SQL. <b>Ejemplos</b> escribe consultas frecuentes: contar por campo, buscar duplicados, cruzar dos
             archivos, unir varios con los mismos campos, convertir tipos o numerar y acumular filas. Si la consulta tiene un
-            error, lo marca y, cuando sabe cómo se arregla, ofrece <b>Corregir</b>. Se muestran las primeras 1.000 filas; <b>Guardar resultado…</b> lleva a
+            error, lo marca y, cuando sabe cómo se arregla, ofrece <b>Corregir</b>. Se muestran las primeras 1.000 filas; <b>Elegir formato y guardar…</b> lleva a
             <i>Convertir</i> para guardarlas todas, en Parquet, CSV o una base DuckDB. Las consultas usan solo las filas que cumplen
             los filtros de <i>Preparar salida</i>; para usar todas, elegí <b>Originales completos</b>. Las tablas con filtro tienen el ícono en naranja. Los campos y las
             limpiezas elegidos ahí no se aplican. Una
@@ -2876,7 +2876,7 @@ class MainWindow(QMainWindow):
 
         self.tbl_results = QTableWidget(0, 7)
         self.tbl_results.setHorizontalHeaderLabels(
-            ["Columna", "QVD XML", "Símbolos reales", "Tipo salida", "Nulos", "Tipo sugerido", "Detalle"]
+            ["Columna", "Formato en el QVD", "Valores guardados", "Tipo en la salida", "Nulos", "Tipo sugerido", "Detalle"]
         )
         _align_headers(self.tbl_results, right=(4,))
         self.tbl_results.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -5833,7 +5833,7 @@ class MainWindow(QMainWindow):
             state, badge = ("aviso", "Con avisos") if result.notices else ("ok", "Completado")
             rows = len(result.rows)
             text = (
-                f"Primeras {num(rows)} filas, en {secs}. Para guardar todas, usá Guardar resultado." if result.more
+                f"Primeras {num(rows)} filas, en {secs}. Para guardar todas, usá Elegir formato y guardar." if result.more
                 else _plural("{n} fila(s)", rows) + f", en {secs}."
             )
             if result.more and result.kept is not None:
@@ -7616,7 +7616,7 @@ class MainWindow(QMainWindow):
             with escritores.saving(Path(out_path), newline="", encoding="utf-8-sig") as fp:
                 writer = csv.writer(fp, delimiter=";")  # Excel en español espera punto y coma
                 writer.writerow(
-                    ["Columna", "QVD XML", "Símbolos reales", "Tipo salida", "Total filas", "Nulos", "Recomendación", "Notas"]
+                    ["Columna", "Formato en el QVD", "Valores guardados", "Tipo en la salida", "Total filas", "Nulos", "Recomendación", "Notas"]
                 )
                 for p in profiles:
                     writer.writerow(

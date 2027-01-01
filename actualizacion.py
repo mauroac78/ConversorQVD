@@ -106,7 +106,7 @@ def sheet_name(version: str) -> str:
 
 
 def make_sheet(version: str, zip_path: Path, notes: str) -> dict:
-    """La escribe `compilar_portable.py --publicar` y la lee `release_from_sheet`."""
+    """La escribe `compilar_portable.py --zip` y la lee `release_from_sheet`."""
     digest = hashlib.sha256()
     with zip_path.open("rb") as fp:
         while block := fp.read(1 << 20):
@@ -359,7 +359,7 @@ def prepare_update(zip_path: Path, work_dir: Path) -> Path:
     return folder
 
 
-OWN_ITEMS = (EXE_NAME, "ConversorQVD-consola.exe", GUIDE_NAME, "_internal")  # lo que trae el programa en su carpeta
+OWN_ITEMS = (EXE_NAME, "ConversorQVD-consola.exe", GUIDE_NAME, "Licencias", "_internal")  # lo que trae el programa en su carpeta
 BACKUP_SUFFIX = ".anterior"
 
 

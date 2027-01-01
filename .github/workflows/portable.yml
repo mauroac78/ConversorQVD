@@ -1,0 +1,39 @@
+name: Portable
+
+# Compila el portable de cada versión y lo deja como archivo de esta ejecución. No lo publica: eso se hace a mano.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: La etiqueta tiene que ser la de la versión
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep -q "^__version__ = \"${GITHUB_REF_NAME#v}\"" conversor_qvd.py
+      - name: Compilar, probar y empaquetar
+        shell: bash
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.4.6
+          python guia/crear_ejemplo.py "$RUNNER_TEMP/PRODUCTOS.qvd"
+          python compilar_portable.py --destino salida --prueba "$RUNNER_TEMP/PRODUCTOS.qvd" --zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable
+          path: |
+            salida/*.zip
+            salida/*.json
+          if-no-files-found: error

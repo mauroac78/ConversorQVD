@@ -310,18 +310,22 @@ class ConvertPage(ColumnsPage):
         self.w_csv_opts2.setObjectName("InlineOpts")
         csv_lay2 = QVBoxLayout(self.w_csv_opts2)
         csv_lay2.setContentsMargins(0, 0, 0, 0)
-        csv_lay2.setSpacing(8)
+        csv_lay2.setSpacing(5)
         csv_lay2.addLayout(field(lbl_ccomp, self.cmb_csv_compression))
         csv_lay2.addLayout(field(lbl_quote, self.cmb_csv_quoting))
         self.chk_decimal_comma = QCheckBox("Decimales con coma")
         self.chk_decimal_comma.setToolTip("Escribe 1234,5 en lugar de 1234.5, como los espera Excel en español.")
-        self.chk_safe_formulas = QCheckBox("Proteger textos que parecen fórmulas")
+        self.chk_safe_formulas = QCheckBox("Proteger fórmulas")
         self.chk_safe_formulas.setToolTip(
             "Pone un apóstrofo delante de los textos que empiezan con =, +, - o @, para que Excel no los ejecute.\n"
             "Los números con signo quedan como están. Cambia esos textos: no lo uses si el CSV lo lee otro programa."
         )
-        csv_lay2.addWidget(self.chk_decimal_comma)
-        csv_lay2.addWidget(self.chk_safe_formulas)
+        csv_row = QHBoxLayout()
+        csv_row.setSpacing(16)
+        csv_row.addWidget(self.chk_decimal_comma)
+        csv_row.addWidget(self.chk_safe_formulas)
+        csv_row.addStretch(1)
+        csv_lay2.addLayout(csv_row)
 
         # Revisión del separador contra los textos de los archivos marcados.
         self.w_csv_check = QWidget()
@@ -373,6 +377,7 @@ class ConvertPage(ColumnsPage):
 
         v_lay = self.add_card("Verificación e informes", "escudo")
         self.chk_skip_existing = QCheckBox("Omitir si la salida ya existe")
+        self.chk_skip_existing.setToolTip("Deja como está el archivo que ya se había convertido, aunque el QVD haya cambiado después.")
         self.chk_verify = QCheckBox("Verificar integridad contra QVD")
         self.chk_verify.setChecked(True)
         self.chk_verify.setToolTip(
@@ -384,9 +389,17 @@ class ConvertPage(ColumnsPage):
             "Es la verificación más segura. En archivos grandes tarda más."
         )
         self.chk_verify.toggled.connect(self.chk_verify_full.setEnabled)
-        self.chk_profile = QCheckBox("Perfilar tipos y nulos")
+        self.chk_profile = QCheckBox("Describir cada campo")
+        self.chk_profile.setToolTip(
+            "Agrega a Resultados una ficha por campo: cuántos vacíos tiene y qué tipo de dato le conviene.\n"
+            "No cambia el archivo convertido. Sin esto, termina antes."
+        )
         self.chk_profile.setChecked(True)
-        self.chk_save_report = QCheckBox("Guardar reporte JSON")
+        self.chk_save_report = QCheckBox("Guardar informe técnico (JSON)")
+        self.chk_save_report.setToolTip(
+            "Deja junto a la salida un archivo terminado en .report.json, con los tiempos, los campos y la verificación.\n"
+            "Sirve para que lo lea otro programa o para pedir ayuda."
+        )
         self.chk_only_changed = QCheckBox("Convertir solo si cambió")
         self.chk_only_changed.setToolTip(
             "Omite los QVD que no cambiaron desde la última conversión con las mismas opciones.\n"
@@ -399,7 +412,7 @@ class ConvertPage(ColumnsPage):
         )
         self.chk_values = QCheckBox("Incluir valores de los datos en ellos")
         self.chk_values.setToolTip(
-            "El reporte y la constancia dicen qué se filtró y qué se encontró sin mostrar los valores.\n"
+            "El informe técnico y la constancia dicen qué se filtró y qué se encontró sin mostrar los valores.\n"
             "Tildá esto si los necesitás y quien reciba esos archivos puede verlos."
         )
         for box in (self.chk_save_report, self.chk_receipt, self.chk_only_changed):

@@ -1,5 +1,40 @@
 # Cambios de ConversorQVD
 
+## 1.9.0 (01/01/2027)
+
+**Más rápido**
+
+- **Convertir a Parquet:** la descripción de cada campo tarda mucho menos, con las mismas recomendaciones. Un archivo de un millón de filas se convierte en la mitad del tiempo o menos.
+- **CSV en GZIP:** se comprime con todos los núcleos, como ya lo hacía el ZIP.
+- **Listas largas:** agregar 300 archivos lleva menos de un segundo. Antes, varios.
+- **Textos muy largos:** se usa mucha menos memoria.
+
+**No se pierde trabajo**
+
+- **Cerrar, actualizar o abrir una receta:** si preparaste filtros, limpiezas o reglas que no están guardados en una receta, pregunta antes.
+- **Archivos en la red:** si la carpeta tarda en responder, la ventana no se congela y se puede cancelar.
+- **Un error inesperado** ya no deja el programa ocupado sin poder cerrarlo.
+- **Al cancelar,** en Resultados aparecen también los archivos que no llegaron a empezar.
+- **Archivos tuyos:** ni convertir ni actualizar borran archivos ajenos que tengan un nombre parecido a los temporales. Dos ventanas pueden guardar en la misma carpeta.
+
+**Datos más cuidados**
+
+- **Sin valores en los archivos de control:** `--log`, el informe técnico y la constancia ya no muestran con qué se filtró ni ejemplos de los datos. Para incluirlos: **Incluir valores de los datos**, o `--include-values`. La constancia igual detecta si cambiaste un filtro.
+- **CSV para Excel:** dos opciones nuevas, apagadas al empezar. **Decimales con coma** escribe 1234,5. **Proteger fórmulas** evita que Excel ejecute un texto que empieza con `=`, `+`, `-` o `@`.
+- **Campos con el mismo nombre:** se les agrega un número y se avisa. Antes la conversión a Parquet fallaba.
+- **Filas de más:** si el archivo sigue después de la última fila que declara, se avisa.
+- **Vacío y nulo:** la verificación de un CSV ahora los distingue también en la muestra.
+- **Redondeos:** ya no queda `-0`.
+
+**Pantalla y actualización**
+
+- **Botones en castellano** en todas las ventanas: Sí, No, Aceptar, Cancelar.
+- **Escalas de 125, 150 y 175 %:** la ventana se ve del tamaño que corresponde.
+- **Nombres más claros:** **Describir cada campo**, **Guardar informe técnico (JSON)** y, en Consultar, **Elegir formato y guardar…**.
+- **Actualizar:** ya no falla con «403». GitHub limita las consultas por hora de cada conexión, y ahora no se usa esa vía.
+- **Licencias:** el portable lleva la del programa y las de las bibliotecas que incluye.
+- **Línea de comandos:** `--include-values`, `--csv-decimal-comma` y `--csv-safe-formulas`. Una receta que usa alguna de estas opciones se abre con la 1.9.0 o una posterior.
+
 ## 1.8.1 (01/01/2027)
 
 - **Cuánto tardó cada acción:** al terminar, la barra de abajo dice el tiempo total de las estadísticas, la calidad, el filtro, las filas repetidas, la comparación, la detección de HTML y las consultas. Antes lo decía solo al convertir.

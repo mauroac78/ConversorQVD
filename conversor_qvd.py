@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "1.8.1"
+__version__ = "1.9.0"
 
 import argparse
 import csv
@@ -1955,7 +1955,7 @@ def _format_duration(seconds: float) -> str:
 
 def _print_profiles_table(profiles: list[ColumnProfile], inspect_mode: bool) -> None:
     """Imprime en consola la tabla alineada de tipos QVD, tipos Parquet y recomendaciones."""
-    headers = ["Columna", "QVD XML", "Símbolos reales", "Parquet", "Nulos", "Recomendación / Notas"]
+    headers = ["Columna", "Formato en el QVD", "Valores guardados", "Parquet", "Nulos", "Recomendación / Notas"]
     rows: list[list[str]] = []
     for p in profiles:
         null_str = "N/A (inspección)" if p.null_count < 0 else (

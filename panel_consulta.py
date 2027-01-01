@@ -648,7 +648,7 @@ class QueryPanel(QWidget):
         self.lbl_status.setTextFormat(Qt.PlainText)
         self.lbl_status.setWordWrap(True)
         self.lbl_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.btn_convert = QPushButton("Guardar resultado…")
+        self.btn_convert = QPushButton("Elegir formato y guardar…")
         self.btn_convert.setObjectName("AccentBtn")
         self.btn_convert.setToolTip("Va a Convertir, para elegir el formato y la carpeta y guardar el resultado completo.")
         row.addWidget(self.lbl_status, 1)
