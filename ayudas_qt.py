@@ -81,6 +81,10 @@ def set_hint_color(widget: QWidget) -> None:
     _HintColor.apply(widget)
 
 
+def elided(text: str, widget: QWidget, width: int = 380) -> str:
+    return widget.fontMetrics().elidedText(text, Qt.ElideMiddle, width)
+
+
 def show_in_folder(path: Path) -> bool:
     """Abre la carpeta con el archivo ya seleccionado. Si el archivo no está, solo la carpeta; False si tampoco está.
 

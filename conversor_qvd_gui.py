@@ -925,14 +925,16 @@ class QvdFileItem:
     def __post_init__(self) -> None:
         self.stamp = _file_stamp(self.path)
 
-    def reload(self) -> str:
+    def reload(self, header: Optional[cqvd.QvdHeader] = None, stamp: Optional[tuple[int, int]] = None) -> str:
         """Vuelve a leer la cabecera y descarta lo calculado con la anterior. Lo que se preparó a mano se conserva.
 
         Si se habían elegido los campos a exportar, los nuevos no se suman solos: es lo mismo que hace una receta.
-        Devuelve qué campos aparecieron o faltan ('' si son los mismos).
+        Devuelve qué campos aparecieron o faltan ('' si son los mismos). `header` y `stamp`: si ya se leyeron aparte.
         """
-        stamp, before = _file_stamp(self.path), [fh.name for fh in self.header.fields]
-        self.header = cqvd.parse_qvd_header(self.path)
+        before = [fh.name for fh in self.header.fields]
+        if header is None:
+            stamp, header = _file_stamp(self.path), cqvd.parse_qvd_header(self.path)
+        self.header = header
         names = [fh.name for fh in self.header.fields]
         fresh, gone = [n for n in names if n not in before], [n for n in before if n not in names]
         self.new_fields = [n for n in self.new_fields if n in names] + fresh
@@ -1750,10 +1752,16 @@ NAME_COL = 6  # columna de la tabla de campos con el nombre de salida; se ve al 
 class MainWindow(QMainWindow):
     """Ventana principal moderna de ConversorQVD."""
 
+    disk_changed = pyqtSignal()
+
     def __init__(self, settings: Optional[QSettings] = None) -> None:
         """`settings` guarda carpeta, formato y ventana entre sesiones; sin él no se lee ni escribe nada."""
         super().__init__()
         self._settings = settings
+        self._warn_on_close = settings is not None  # las ventanas del recorrido y de las pruebas no tienen nada que cuidar
+        self._saved_work: dict[str, str] = {}  # lo preparado en cada archivo, como quedó en la última receta guardada o abierta
+        self._disk_check: Optional[threading.Thread] = None
+        self.disk_changed.connect(self._reload_changed)
         self.setWindowTitle(f"ConversorQVD {cqvd.__version__}")
         self.setMinimumSize(880, 420)
         ayudas_qt.resize_to_screen(self, 1260, 840)
@@ -3159,6 +3167,8 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl(info.page_url))
         if choice != "install":
             return
+        if not self._confirm_loss("¿Actualizar ahora? El programa se cierra.", self._unsaved(self.items), "Actualizar"):
+            return
         worker = UpdateDownloadWorker(info)
         downloaded = self._run_with_progress(
             owner, worker, f"Descargando ConversorQVD {info.version}…", worker.finished_download
@@ -3177,6 +3187,7 @@ class MainWindow(QMainWindow):
             return
         if isinstance(owner, QDialog) and owner is not self:
             owner.accept()
+        self._warn_on_close = False  # ya se preguntó
         self.close()
         QApplication.quit()
 
@@ -3263,33 +3274,97 @@ class MainWindow(QMainWindow):
         if folder:
             self.txt_out_dir.setText(os.path.normpath(folder))
 
+    def _in_background(self, label: str, work: Callable[[threading.Event, list[str]], Any]) -> Any:
+        """Corre `work(cancelar, avance)` en otro hilo y espera su resultado. None si la persona canceló.
+
+        Si tarda (una carpeta de red, un disco que se despierta), muestra un aviso con Cancelar: la ventana no se congela.
+        `avance` es una lista donde `work` va agregando qué está leyendo.
+        """
+        cancel, now, box = threading.Event(), [], {}
+
+        def run() -> None:
+            try:
+                box["value"] = work(cancel, now)
+            except Exception as exc:
+                box["error"] = exc
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(0.15)
+        if thread.is_alive():
+            dlg = QProgressDialog(label, "Cancelar", 0, 0, self)
+            dlg.setWindowTitle("Leyendo archivos")
+            dlg.setWindowModality(Qt.WindowModal)
+            dlg.setMinimumDuration(0)
+            dlg.setMinimumWidth(420)
+            loop, timer = QEventLoop(), QTimer()
+
+            def look() -> None:
+                if not thread.is_alive():
+                    loop.quit()
+                elif now:
+                    dlg.setLabelText(f"{label}\n{ayudas_qt.elided(now[-1], dlg)}")
+
+            timer.timeout.connect(look)
+            dlg.canceled.connect(lambda: (cancel.set(), loop.quit()))
+            timer.start(40)
+            dlg.show()
+            loop.exec_()
+            timer.stop()
+            dlg.canceled.disconnect()  # al cerrarse también la emite, sin que nadie haya cancelado
+            dlg.close()
+            dlg.deleteLater()
+        if cancel.is_set():
+            return None  # el hilo termina solo cuando el disco responda
+        if "error" in box:
+            raise box["error"]
+        return box["value"]
+
     def _add_input_paths(self, raw_paths: list[str]) -> None:
+        existing_keys = {os.path.normcase(os.path.abspath(it.path)) for it in self.items}
+        recursive = self.chk_recursive.isChecked()
+
+        def read(cancel: threading.Event, now: list[str]) -> Optional[list[tuple[Path, Any]]]:
+            """Cada QVD nuevo con su ficha, o con el error que dio al leerlo. None: no hay ninguno."""
+            resolved = cqvd.resolve_inputs(raw_paths, recursive=recursive)
+            found = []
+            for p in resolved:
+                key = os.path.normcase(os.path.abspath(p))
+                if key in existing_keys:
+                    continue
+                if cancel.is_set():
+                    break
+                now.append(p.name)
+                try:
+                    hdr = cqvd.parse_qvd_header(p)
+                    found.append((p, QvdFileItem(
+                        path=p, header=hdr, numeric_cols=cqvd.find_numeric_fields(hdr), dual_fields=cqvd.find_dual_fields(hdr),
+                    )))
+                    existing_keys.add(key)
+                except Exception as exc:
+                    found.append((p, exc))
+            return found if resolved else ()
+
         try:
-            resolved = cqvd.resolve_inputs(raw_paths, recursive=self.chk_recursive.isChecked())
+            resolved = self._in_background("Leyendo los archivos…", read)
         except Exception as exc:
             QMessageBox.warning(self, "Entrada no válida", str(exc))
             return
-
-        if not resolved:
+        if resolved is None:
+            self._show_status("Agregar archivos", "Cancelado: no se agregó ninguno.")
+            return
+        if resolved == ():
             QMessageBox.information(self, "Sin archivos QVD", "No se encontraron archivos .qvd en la selección.")
             return
 
-        existing_keys = {os.path.normcase(os.path.abspath(it.path)) for it in self.items}
         added = 0
         errors: list[str] = []
-
-        for p in resolved:
-            key = os.path.normcase(os.path.abspath(p))
-            if key in existing_keys:
-                continue
-            try:
-                hdr = cqvd.parse_qvd_header(p)
-                self.items.append(QvdFileItem(
-                    path=p, header=hdr, numeric_cols=cqvd.find_numeric_fields(hdr), dual_fields=cqvd.find_dual_fields(hdr),
-                ))
-                existing_keys.add(key)
+        for p, got in resolved:
+            if isinstance(got, QvdFileItem):
+                self.items.append(got)
                 added += 1
-            except Exception as exc:
+            else:
+                exc = got
                 errors.append(f"{p.name}: {cqvd.describe_error(exc)}")
                 self._log_message(
                     "Agregar archivo",
@@ -3316,13 +3391,29 @@ class MainWindow(QMainWindow):
         """Vuelve a leer los archivos de la lista que cambiaron en el disco, por ejemplo tras otra recarga de QlikView."""
         if self._is_busy():
             return
+        known = [(it, it.path, it.stamp) for it in self.items]
+
+        def read(cancel: threading.Event, now: list[str]) -> list[tuple[QvdFileItem, Any, Any]]:
+            found = []
+            for it, path, old in known:
+                if cancel.is_set():
+                    break
+                now.append(path.name)
+                stamp = _file_stamp(path)
+                if stamp in (None, old):
+                    continue  # si no está, cada proceso lo avisa
+                try:
+                    found.append((it, stamp, cqvd.parse_qvd_header(path)))
+                except Exception as exc:
+                    found.append((it, stamp, exc))
+            return found
+
         reloaded, notes = [], []
-        for it in self.items:
-            stamp = _file_stamp(it.path)
-            if stamp in (None, it.stamp):
-                continue  # si no está, cada proceso lo avisa
+        for it, stamp, got in self._in_background("Revisando si los archivos cambiaron…", read) or ():
             try:
-                changes = it.reload()
+                if isinstance(got, Exception):
+                    raise got
+                changes = it.reload(got, stamp)
                 reloaded.append(it.path.name)
                 if changes:
                     notes.append(f"{it.path.name}: {changes}.")
@@ -3349,7 +3440,23 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
         if event.type() == QEvent.ActivationChange and self.isActiveWindow():
-            QTimer.singleShot(0, self._reload_changed)
+            QTimer.singleShot(0, self._check_disk)
+
+    def _check_disk(self) -> None:
+        """Al volver a la ventana: mira en otro hilo si algún archivo cambió, y solo entonces los vuelve a leer."""
+        if self._is_busy() or not self.items or (self._disk_check is not None and self._disk_check.is_alive()):
+            return
+        known = [(it.path, it.stamp) for it in self.items]
+
+        def look() -> None:
+            if any(_file_stamp(path) not in (None, old) for path, old in known):
+                try:
+                    self.disk_changed.emit()
+                except RuntimeError:  # la ventana ya se cerró
+                    pass
+
+        self._disk_check = threading.Thread(target=look, daemon=True)
+        self._disk_check.start()
 
     @staticmethod
     def _prepared_work(items: list[QvdFileItem]) -> list[str]:
@@ -3364,6 +3471,18 @@ class MainWindow(QMainWindow):
         return [
             _plural(text.replace("condición(es)", "condición" if n == 1 else "condiciones"), n) for text, n in counts if n
         ]
+
+    @staticmethod
+    def _work_mark(it: QvdFileItem) -> str:
+        return repr((it.row_filter, it.drop, it.rules, sorted(it.clean_cols), sorted(it.clean_ops.items()), sorted(it.excluded),
+                     sorted(it.renames.items()), sorted(it.duals.items())))
+
+    def _note_saved_work(self) -> None:
+        self._saved_work = {str(it.path): self._work_mark(it) for it in self.items if it.included}
+
+    def _unsaved(self, items: list[QvdFileItem]) -> list[QvdFileItem]:
+        """Los que tienen algo preparado que no está en la receta."""
+        return [it for it in items if self._prepared_work([it]) and self._saved_work.get(str(it.path)) != self._work_mark(it)]
 
     def _confirm_loss(self, question: str, items: list[QvdFileItem], button: str) -> bool:
         """Pregunta antes de descartar lo preparado. Si no hay nada cargado, sigue sin preguntar."""
@@ -3950,6 +4069,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No se pudo guardar la receta", cqvd.describe_error(exc))
             return
         self._recipe_path = path
+        self._note_saved_work()
         self._log_message(
             "Receta guardada", f"{path} · {_plural('{n} archivo(s)', len(recipe.files))}", registro.OK
         )
@@ -3972,12 +4092,20 @@ class MainWindow(QMainWindow):
         except recetas.RecipeError as exc:
             QMessageBox.warning(self, "No se pudo abrir la receta", str(exc))
             return
+        replaced = self._unsaved([it for it in self.items if recipe.match(it.path) is not None])
+        if not self._confirm_loss("¿Abrir la receta? Reemplaza lo que preparaste en sus archivos.", replaced, "Abrir receta"):
+            return
         absent: list[str] = []
         for part in recipe.files:
             if any(recipe.match(it.path) is part for it in self.items):
                 continue
             try:
-                found, lost = recetas.Recipe(recipe.name, [part]).sources()
+                sources = self._in_background(
+                    "Buscando los archivos de la receta…", lambda _c, _n, part=part: recetas.Recipe(recipe.name, [part]).sources()
+                )
+                if sources is None:
+                    return
+                found, lost = sources
             except (recetas.RecipeError, OSError, ValueError):
                 found, lost = [], [part.name]
             absent += lost
@@ -3997,6 +4125,7 @@ class MainWindow(QMainWindow):
                 it.apply_recipe(part)
         self._apply_recipe_options(recipe)
         self._recipe_path = path
+        self._note_saved_work()
         self._after_selection_replaced()
         used = sum(it.included for it in self.items)
         problems = []
@@ -6446,7 +6575,8 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             "Hay un proceso en curso",
-            "¿Querés cancelarlo y salir?\n\nLas salidas del archivo en curso no se guardarán.",
+            "¿Querés cancelarlo y salir?\n\nLas salidas del archivo en curso no se guardarán."
+            + ("\nTambién se pierde lo que preparaste y no está en una receta." if self._unsaved(self.items) else ""),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -6462,6 +6592,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if not self._is_busy():
+            if self._warn_on_close and not self._closing and not self._confirm_loss(
+                "¿Cerrar sin guardar la receta?", self._unsaved(self.items), "Cerrar"
+            ):
+                event.ignore()
+                return
             self._save_settings()
             self._stop_quick_workers()
             self._drop_query_run()
@@ -7750,6 +7885,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ns, remaining = parser.parse_known_args(argv)
 
     _declare_identity()
+    # Con una escala de 125, 150 o 175 % la ventana crece en esa medida. Redondeada, no crecía nada o crecía el doble.
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication([sys.argv[0]] + remaining)

@@ -2515,7 +2515,7 @@ def test_tipo_sugerido_en_textos(tmp: Path, chico: Path, grande: Path) -> None:
             for agrupar in (False, True):
                 cqvd._VARCHAR_SAMPLE_ROWS = muestra
                 rapido = cqvd._classify_varchar_column(con, cqvd._sql_str(ruta), nombre, n, group_values=agrupar)
-                cqvd._VARCHAR_SAMPLE_ROWS = n
+                cqvd._VARCHAR_SAMPLE_ROWS = (n,)
                 completo = cqvd._classify_varchar_column(con, cqvd._sql_str(ruta), nombre, n, group_values=agrupar)
                 assert rapido[1] == esperado and rapido[0] == valores.count(None), (nombre, rapido)
                 assert rapido == completo, (nombre, rapido, completo)
@@ -8026,6 +8026,158 @@ def test_agregar_muchos_archivos(tmp: Path, chico: Path, grande: Path) -> None:
     assert ancho >= w.files_page.table.sizeHintForColumn(0), "las columnas se siguen ajustando al texto"
 
 
+def test_formatos_descartados_por_la_muestra(tmp: Path, chico: Path, grande: Path) -> None:
+    """Probar solo los formatos que pasan la muestra da las mismas recomendaciones que probar todos."""
+    n = 30_000
+    casi = lambda bueno, malo: [bueno(i) for i in range(n - 1)] + [malo]
+    datos = {
+        "ENTERO": [str(i * 7) for i in range(n)], "LARGO": [str(20_000_000_000 + i) for i in range(n)], "CASI_ENTERO": casi(str, "12,5"),
+        "CERO_TARDE": casi(lambda i: str(i + 1), "007"), "DECIMAL": [f"{i},{i % 90 + 10}" for i in range(n)],
+        "FECHA": [f"{i % 28 + 1:02}/{i % 12 + 1:02}/{1900 + i % 120}" for i in range(n)], "CASI_FECHA": casi(lambda i: f"2024-01-{i % 28 + 1:02}", "no"),
+        "HORA": [f"2024-01-{i % 28 + 1:02} {i % 24:02}:{i % 60:02}:{i // 600:02}" for i in range(n)], "SI_NO": ["S", "N"] * (n // 2),
+        "UNO_CERO": ["1", "0"] * (n // 2), "VACIOS": ["", "5"] * (n // 2), "TEXTO": [f"calle {i}" for i in range(n)], "MEZCLA": casi(lambda i: str(i % 2), "sí"),
+    }
+    q = crear_qvd(tmp / "tipos.qvd", {k: ("TXT", v) for k, v in datos.items()})
+    original = cqvd._varchar_stats_sql
+    recomendado = []
+    try:
+        for todos in (False, True):
+            if todos:
+                cqvd._varchar_stats_sql = lambda _f: original(cqvd._VARCHAR_TYPE_COUNTS)
+            rep = cqvd.process_qvd_file(q, tmp / str(todos), "zstd", 128, False, False, True, False, 10, False)
+            recomendado.append([(p["name"], p["null_count"], p["recommendation"], p["notes"]) for p in rep["profiles"]])
+    finally:
+        cqvd._varchar_stats_sql = original
+    assert recomendado[0] == recomendado[1], recomendado
+    tipos = {r[0]: r[2] for r in recomendado[0]}
+    assert tipos["ENTERO"].startswith("INTEGER") and tipos["LARGO"].startswith("BIGINT") and tipos["CASI_ENTERO"].startswith("DOUBLE"), tipos
+    assert "ceros" in tipos["CERO_TARDE"] and tipos["CASI_FECHA"].startswith("VARCHAR") and tipos["HORA"] == "TIMESTAMP", tipos
+
+
+def test_gzip_en_paralelo(tmp: Path, chico: Path, grande: Path) -> None:
+    """El .gz tiene un solo miembro, lo abren otros lectores y es igual con 1 o varios hilos."""
+    import gzip
+
+    datos = "".join(f"{i};texto ñandú {i * 7919 % 10007}\n" for i in range(140_000)).encode()
+    vistos = set()
+    for hilos in (1, 4):
+        destino = tmp / f"{hilos}.gz"
+        z = cqvd.escritores.ParallelGzipStream(destino, threads=hilos)
+        for i in range(0, len(datos), 77_777):
+            z.write(datos[i : i + 77_777])
+        z.close()
+        crudo = destino.read_bytes()
+        d = zlib.decompressobj(31)
+        assert d.decompress(crudo) == datos and d.eof and not d.unused_data and gzip.decompress(crudo) == datos
+        with gui.escritores.pa.CompressedInputStream(str(destino), "gzip") as fp:
+            assert fp.read() == datos
+        vistos.add(crudo)
+    assert len(vistos) == 1
+    cqvd.escritores.ParallelGzipStream(tmp / "vacio.gz").close()
+    assert gzip.decompress((tmp / "vacio.gz").read_bytes()) == b""
+
+
+def test_temporales_propios(tmp: Path, chico: Path, grande: Path) -> None:
+    """Convertir no toca archivos ajenos terminados en .tmp o .parcial, y limpia los de un proceso propio que se cortó."""
+    import subprocess
+
+    esc = cqvd.escritores
+    salida = tmp / "chico.parquet"
+    ajenos = [tmp / "chico.parquet.tmp", tmp / "chico.parquet.parcial", tmp / "chico.parquet.constancia.json.tmp", tmp / "r.html.parcial",
+              tmp / f"chico.parquet.{esc._MACHINE}-4-1.tmp", tmp / "chico.parquet.00000000-999999-1.tmp"]  # el 4 es System: está abierto
+    for p in ajenos:
+        p.write_text("ajeno")
+    terminado = subprocess.Popen([sys.executable, "-c", ""])
+    terminado.wait()
+    cortado = tmp / f"chico.parquet.{esc._MACHINE}-{terminado.pid}-1.tmp"
+    cortado.write_text("x")
+    del terminado
+    rep = cqvd.process_qvd_file(chico, tmp, "zstd", 128, False, False, False, True, 10, False, save_receipt=True)
+    with esc.saving(tmp / "r.html") as fp:
+        fp.write("x")
+    assert rep["status"] == "OK" and salida.exists() and not cortado.exists()
+    assert all(p.read_text() == "ajeno" for p in ajenos)
+    assert esc.temp_path(salida, ".tmp") != esc.temp_path(salida, ".tmp")
+    assert {p.name for p in tmp.iterdir() if p.suffix in (".tmp", ".parcial")} == {p.name for p in ajenos}
+
+
+def test_lotes_con_textos_enormes(tmp: Path, chico: Path, grande: Path) -> None:
+    """Con textos de 100 KB, cada lote queda cerca del objetivo y no en 5.000 filas."""
+    q = crear_qvd(tmp / "largos.qvd", {"T": ("TXT", ["x" * 100_000, "y" * 100_000] * 1000)})
+    with cqvd.QvdReader(q) as reader:
+        filas_lote = cqvd.choose_chunk_rows(reader.columns, 32)
+        assert 200 < filas_lote < 400, filas_lote
+        assert sum(b.num_rows for b in reader.batches(chunk_rows=filas_lote)) == 2000
+    rep = cqvd.process_qvd_file(q, tmp, "zstd", 32, False, False, False, True, 10, False)
+    assert rep["status"] == "OK" and not rep["verification"]["mismatches"]
+
+
+def test_leer_sin_congelar(tmp: Path, chico: Path, grande: Path) -> None:
+    """Con un disco lento se ve un aviso con Cancelar, la ventana sigue respondiendo y el resultado es el mismo."""
+    from PyQt5.QtCore import QTimer
+
+    original, latidos, avisos = cqvd.parse_qvd_header, [], []
+
+    def lento(p):
+        time.sleep(0.5)
+        return original(p)
+
+    w = ventana(tmp / "s")
+    reloj = QTimer()
+    reloj.timeout.connect(lambda: latidos.append(1))
+    reloj.start(20)
+    mirar = QTimer()
+    visibles = lambda: [d for d in app.topLevelWidgets() if isinstance(d, gui.QProgressDialog) and d.isVisible()]
+    mirar.timeout.connect(lambda: avisos.extend(visibles()))
+    mirar.start(50)
+    cqvd.parse_qvd_header = lento
+    try:
+        w._add_input_paths([str(chico), str(grande)])
+        assert len(w.items) == 2 and len(latidos) > 10 and avisos and not visibles(), (len(w.items), len(latidos))
+        assert w.tbl_files.rowCount() == 2
+        # Cancelar: vuelve enseguida y no agrega nada.
+        w._clear_all_files()
+        QTimer.singleShot(300, lambda: visibles()[0].canceled.emit())
+        t0 = time.perf_counter()
+        w._add_input_paths([str(chico), str(grande)])
+        assert not w.items and time.perf_counter() - t0 < 0.9
+        # Al volver a la ventana se mira en otro hilo, y lo que cambió se lee.
+        w._add_input_paths([str(chico)])
+        w.items[0].stamp = (1, 1)
+        w._check_disk()
+        esperar(lambda: w.items[0].stamp != (1, 1))
+    finally:
+        cqvd.parse_qvd_header = original
+        reloj.stop()
+        mirar.stop()
+
+
+def test_no_perder_lo_preparado(tmp: Path, chico: Path, grande: Path) -> None:
+    """Cerrar o abrir una receta pregunta si hay algo preparado que no está guardado."""
+    w = ventana(tmp, chico)
+    preguntas, seguir = [], [False]
+    w._ask_loss = lambda texto, perdido, boton: (preguntas.append((boton, perdido)), seguir[0])[1]
+    w._warn_on_close = True
+    it = w.items[0]
+    w._save_recipe(tmp / "vacia")
+    nombre = it.header.fields[0].name
+    it.excluded = {nombre}
+    w._open_recipe(tmp / "vacia.receta.json")
+    assert [p[0] for p in preguntas] == ["Abrir receta"] and it.excluded == {nombre}, preguntas
+    assert not w.close() and preguntas[-1][0] == "Cerrar" and w.isVisible() == w.isVisible()
+    # Guardado en una receta, ya no se pierde.
+    w._save_recipe(tmp / "llena")
+    cuantas = len(preguntas)
+    w._open_recipe(tmp / "llena.receta.json")
+    assert it.excluded == {nombre} and len(preguntas) == cuantas
+    it.renames = {it.header.fields[1].name: "OTRO"}
+    assert not w.close() and len(preguntas) == cuantas + 1
+    seguir[0] = True
+    w._open_recipe(tmp / "llena.receta.json")
+    assert not it.renames and w.close(), "aceptó perderlo, y lo que queda está en la receta"
+    assert len(preguntas) == cuantas + 2
+
+
 def main() -> int:
     fallas = 0
     out = sys.__stdout__
@@ -8040,7 +8192,9 @@ def main() -> int:
         parte = next((a.split("=")[1] for a in sys.argv if a.startswith("--parte=")), "1/1")
         k, de = map(int, parte.split("/"))
         solo = next((a.split("=")[1].split(",") for a in sys.argv if a.startswith("--solo=")), None)
-        for nombre, fn in [p for p in pruebas if p[0] in solo] if solo else pruebas[k - 1 :: de]:
+        elegidas = [p for p in pruebas if any(s in p[0] for s in solo)] if solo else pruebas[k - 1 :: de]
+        assert elegidas, "ninguna prueba tiene ese nombre"
+        for nombre, fn in elegidas:
             carpeta = Path(base) / nombre
             carpeta.mkdir()
             try:
