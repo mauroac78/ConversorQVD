@@ -1196,7 +1196,10 @@ def choose_chunk_rows(
     target_chunk_mb: int,
     clean_html_set: set[str] | frozenset[str] = frozenset(),
 ) -> int:
-    """Calcula un tamaño de lote adaptativo (entre 5.000 y 250.000 filas) según el ancho estimado."""
+    """Calcula un tamaño de lote adaptativo (hasta 250.000 filas) según el ancho estimado.
+
+    Sin mínimo fijo: con textos muy largos, unas miles de filas ya ocuparían varias veces el objetivo.
+    """
     est_bytes_per_row = 0.0
     for c in cols:
         if c.storage_kind == "large_binary_str":
@@ -1211,7 +1214,7 @@ def choose_chunk_rows(
     est_bytes_per_row = max(est_bytes_per_row, 16.0)
     target_bytes = max(8, target_chunk_mb) * 1024 * 1024
     chunk_rows = int(target_bytes / est_bytes_per_row)
-    return max(5_000, min(250_000, chunk_rows))
+    return max(16, min(250_000, chunk_rows))
 
 
 # Recibe una columna, su lote y los índices de sus símbolos; devuelve las columnas de salida que genera.

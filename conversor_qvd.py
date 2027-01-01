@@ -1028,10 +1028,11 @@ def verify_parquet_vs_qvd(
 
     for rg_i, pairs in by_rg.items():
         rg_table = pf.read_row_group(rg_i)
-        local_idxs = [p[1] for p in pairs]
-        pq_subset = rg_table.take(local_idxs).to_pylist()
-        del rg_table
-        for (global_row, _), pq_row in zip(pairs, pq_subset):
+        # De a pocas filas por vez: con textos muy largos, la muestra entera ocuparía tanto como varios lotes.
+        picked = (
+            row for k in range(0, len(pairs), 100) for row in rg_table.take([p[1] for p in pairs[k : k + 100]]).to_pylist()
+        )
+        for (global_row, _), pq_row in zip(pairs, picked):
             row_start = rec_off + (global_row if rows is None else int(rows[global_row])) * rec_sz
             raw_rec = mm[row_start : row_start + rec_sz]
             for col in cols:
@@ -1373,8 +1374,7 @@ def _interrupt_on_cancel(
 
 
 # Cuántos valores de texto cumplen cada formato. Una recomendación distinta de VARCHAR exige que cumplan todos.
-_VARCHAR_STATS_SQL = """
-        SELECT
+_VARCHAR_STATS = """
             COALESCE(SUM(n) FILTER (WHERE v IS NOT NULL), 0) AS non_null,
             COALESCE(MIN(LENGTH(v)), 0) AS min_len,
             COALESCE(MAX(LENGTH(v)), 0) AS max_len,
@@ -1411,9 +1411,19 @@ _VARCHAR_STATS_SQL = """
                   )
             ) AS ts_cnt
 """
+_VARCHAR_COLUMNS = re.split(r",\n {12}(?=\S)", _VARCHAR_STATS.strip())
 # Posición en ese resultado de: booleano, entero, decimal, fecha y fecha/hora.
 _VARCHAR_TYPE_COUNTS = (4, 5, 9, 10, 11)
-_VARCHAR_SAMPLE_ROWS = 20_000
+_VARCHAR_INT, _VARCHAR_INT_DETAILS = 5, (6, 7, 8)  # ceros a la izquierda, mínimo y máximo
+_VARCHAR_SAMPLE_ROWS = (500, 20_000)
+
+
+def _varchar_stats_sql(formats: Iterable[int]) -> str:
+    """El SELECT con esos formatos. El resto da 0: probar las fechas en un campo que no las tiene es lo más lento."""
+    wanted = {0, 1, 2, 3, *formats}
+    if _VARCHAR_INT in wanted:
+        wanted.update(_VARCHAR_INT_DETAILS)
+    return "SELECT " + ", ".join(text if i in wanted else "0" for i, text in enumerate(_VARCHAR_COLUMNS))
 
 
 def _classify_varchar_column(
@@ -1437,20 +1447,25 @@ def _classify_varchar_column(
         con.execute(f"CREATE OR REPLACE TEMP VIEW perfil_filas AS SELECT {q} AS v, 1 AS n FROM {src}")
     src, q = ("perfil_valores" if group_values else "perfil_filas"), "v"
     # Los textos libres se descartan sin intentar convertir millones de valores: alcanza con que uno solo no
-    # cumpla ningún formato. El análisis completo queda para los campos que pasan la muestra.
-    sample = con.execute(
-        f"{_VARCHAR_STATS_SQL} FROM (SELECT v, n FROM {src} WHERE v IS NOT NULL LIMIT {_VARCHAR_SAMPLE_ROWS})"
-    ).fetchone()
+    # cumpla un formato para descartarlo. El análisis completo queda para los formatos que pasan la muestra.
+    formats: Iterable[int] = _VARCHAR_TYPE_COUNTS
+    for rows in _VARCHAR_SAMPLE_ROWS:
+        sample = con.execute(
+            f"{_varchar_stats_sql(formats)} FROM (SELECT v, n FROM {src} WHERE v IS NOT NULL LIMIT {rows})"
+        ).fetchone()
+        formats = [i for i in formats if sample[i] == sample[0]]
+        if not formats:
+            break
     lengths = con.execute(
         f"SELECT COALESCE(SUM(n) FILTER (WHERE v IS NOT NULL), 0), COALESCE(MIN(LENGTH(v)), 0), "
         f"COALESCE(MAX(LENGTH(v)), 0) FROM {src}"
     ).fetchone()
-    may_convert = any(sample[i] == sample[0] for i in _VARCHAR_TYPE_COUNTS)
+    may_convert = bool(formats)
     if may_convert and lengths[2] > 32:
         # Ningún formato admite más de 32 caracteres sin contar los espacios de los extremos.
         may_convert = not con.execute(f"SELECT COUNT(*) FROM {src} WHERE LENGTH(TRIM(v)) > 32").fetchone()[0]
     if may_convert:
-        stats = con.execute(f"{_VARCHAR_STATS_SQL} FROM {src}").fetchone()
+        stats = con.execute(f"{_varchar_stats_sql(formats)} FROM {src}").fetchone()
     else:
         stats = (*lengths, 0, 0, 0, 0, None, None, 0, 0, 0)
     (
@@ -2269,7 +2284,7 @@ def process_qvd_file(
         qvd_path, out_base, output_format=fmt, csv_compression=csv_compression, output_stem=output_stem
     )
     final_stem = output_stem or qvd_path.stem
-    tmp_output_path = out_base / f"{output_path.name}.tmp"
+    tmp_output_path = escritores.temp_path(output_path, ".tmp")
     tmp_pending = False
     inner_csv_name = f"{final_stem}.csv"
 
@@ -2560,7 +2575,7 @@ def process_qvd_file(
                     f"Símbolos listos en {format_number(prep_secs, 2)}s | Escribiendo {output_path.name} "
                     f"({fmt_desc}, lote={format_number(chunk_rows)} filas{clean_msg})..."
                 )
-                uses_zip = fmt == "csv" and csv_compression.lower() == "zip"
+                uses_zip = fmt == "csv" and csv_compression.lower() in ("zip", "gzip")
                 with_html = any("html" in ops for ops in clean_set.values())
                 if with_html and plan.clean_processes:
                     cleaner = HtmlCleanPool(plan.clean_processes)
@@ -2577,8 +2592,6 @@ def process_qvd_file(
                 timings: dict[str, float] = {}
                 _emit("writing", 0.15, f"{stage_verb}...", rows_done=0, total_rows=out_rows)
                 t_write = time.perf_counter()
-                if tmp_output_path.exists():
-                    tmp_output_path.unlink()
                 tmp_pending = True
 
                 writer = open_writer(

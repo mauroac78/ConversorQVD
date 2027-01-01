@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
+import itertools
 import os
+import platform
+import re
 import struct
 import time
 import zlib
@@ -56,15 +60,53 @@ def protect_qvd(path: Path) -> None:
         raise ProtectedFileError(errno.EPERM, f"{name} es un archivo QVD y no se puede reemplazar. Elegí otro nombre.")
 
 
+_TEMP_NO = itertools.count(1)
+_MACHINE = f"{zlib.crc32(platform.node().lower().encode()):08x}"  # en una carpeta de red, los procesos de otra PC no se conocen
+
+
+def _is_running(pid: int) -> bool:
+    """Si el proceso sigue abierto. Ante la duda, sí: nunca se borra lo que puede estar en uso."""
+    if os.name != "nt":
+        return True
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype, kernel.OpenProcess.argtypes = ctypes.c_void_p, (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+    kernel.WaitForSingleObject.argtypes, kernel.CloseHandle.argtypes = (ctypes.c_void_p, ctypes.c_ulong), (ctypes.c_void_p,)
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no existe
+    try:
+        return kernel.WaitForSingleObject(handle, 0) != 0
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def temp_path(path: Path, suffix: str) -> Path:
+    """Nombre provisorio para `path`, distinto en cada proceso y en cada uso: no pisa un archivo ajeno ni el de otra ventana.
+
+    De paso borra los que dejó un proceso de esta PC que se cortó sin terminar, para la misma salida.
+    """
+    own = re.compile(rf"{re.escape(path.name)}\.{_MACHINE}-(\d+)-\d+\.(tmp|parcial)(\.wal)?", re.I)
+    try:
+        found = [(p, m) for p in path.parent.iterdir() if (m := own.fullmatch(p.name))]
+    except OSError:
+        found = []
+    for p, m in found:
+        if int(m[1]) != os.getpid() and not _is_running(int(m[1])):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    return path.with_name(f"{path.name}.{_MACHINE}-{os.getpid()}-{next(_TEMP_NO)}{suffix}")
+
+
 @contextmanager
 def saving(path: Path, newline: Optional[str] = None, encoding: str = "utf-8") -> Iterator[TextIO]:
     """Guarda un texto. El archivo anterior se reemplaza recién cuando el nuevo está completo, y nunca si es un QVD."""
     path = Path(path)
     protect_qvd(path)
-    partial = path.with_name(f"{path.name}.parcial")
-    partial.unlink(missing_ok=True)  # si quedó uno, se borra: escribir sobre él podría seguir un enlace
+    partial = temp_path(path, ".parcial")
     try:
-        with partial.open("w", newline=newline, encoding=encoding) as fp:
+        with partial.open("x", newline=newline, encoding=encoding) as fp:
             yield fp
         replace_file(partial, path, wait=0.5)
     finally:
@@ -132,19 +174,22 @@ class ParallelZipStream:
         self._dos_time = (lt.tm_hour << 11) | (lt.tm_min << 5) | (lt.tm_sec // 2)
         self._fp = open(path, "wb")
         try:
-            # Encabezado local con tamaños en ZIP64; CRC y tamaños reales se completan al cerrar.
-            extra = struct.pack("<HHQQ", 1, 16, 0, 0)
-            self._fp.write(
-                struct.pack(
-                    "<IHHHHHIIIHH", 0x04034B50, 45, 0x800, 8, self._dos_time, self._dos_date,
-                    0, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra),
-                )
-                + self._name
-                + extra
-            )
+            self._begin()
         except BaseException:
             self.abort()
             raise
+
+    def _begin(self) -> None:
+        # Encabezado local con tamaños en ZIP64; CRC y tamaños reales se completan al cerrar.
+        extra = struct.pack("<HHQQ", 1, 16, 0, 0)
+        self._fp.write(
+            struct.pack(
+                "<IHHHHHIIIHH", 0x04034B50, 45, 0x800, 8, self._dos_time, self._dos_date,
+                0, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra),
+            )
+            + self._name
+            + extra
+        )
 
     @property
     def closed(self) -> bool:
@@ -204,28 +249,44 @@ class ParallelZipStream:
             # Bloque final vacío con la marca de último bloque del flujo deflate.
             self._fp.write(b"\x03\x00")
             self._csize += 2
-            data_end = self._fp.tell()
-            self._fp.seek(14)
-            self._fp.write(struct.pack("<I", self._crc))
-            self._fp.seek(30 + len(self._name) + 4)
-            self._fp.write(struct.pack("<QQ", self._usize, self._csize))
-            self._fp.seek(data_end)
-            extra = struct.pack("<HHQQQ", 1, 24, self._usize, self._csize, 0)
-            central = (
-                struct.pack(
-                    "<IHHHHHHIIIHHHHHII", 0x02014B50, 45, 45, 0x800, 8, self._dos_time, self._dos_date,
-                    self._crc, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra), 0, 0, 0, 0, 0xFFFFFFFF,
-                )
-                + self._name
-                + extra
-            )
-            self._fp.write(central)
-            central_end = self._fp.tell()
-            self._fp.write(struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 1, 1, len(central), data_end))
-            self._fp.write(struct.pack("<IIQI", 0x07064B50, 0, central_end, 1))
-            self._fp.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(central), 0xFFFFFFFF, 0))
+            self._end()
         finally:
             self.abort()
+
+    def _end(self) -> None:
+        data_end = self._fp.tell()
+        self._fp.seek(14)
+        self._fp.write(struct.pack("<I", self._crc))
+        self._fp.seek(30 + len(self._name) + 4)
+        self._fp.write(struct.pack("<QQ", self._usize, self._csize))
+        self._fp.seek(data_end)
+        extra = struct.pack("<HHQQQ", 1, 24, self._usize, self._csize, 0)
+        central = (
+            struct.pack(
+                "<IHHHHHHIIIHHHHHII", 0x02014B50, 45, 45, 0x800, 8, self._dos_time, self._dos_date,
+                self._crc, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra), 0, 0, 0, 0, 0xFFFFFFFF,
+            )
+            + self._name
+            + extra
+        )
+        self._fp.write(central)
+        central_end = self._fp.tell()
+        self._fp.write(struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 1, 1, len(central), data_end))
+        self._fp.write(struct.pack("<IIQI", 0x07064B50, 0, central_end, 1))
+        self._fp.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(central), 0xFFFFFFFF, 0))
+
+
+class ParallelGzipStream(ParallelZipStream):
+    """Lo mismo en formato gzip: un único miembro, que abre cualquier programa."""
+
+    def __init__(self, path: Path, threads: int = 1) -> None:
+        super().__init__(path, "", threads=threads)
+
+    def _begin(self) -> None:
+        self._fp.write(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff")  # sin nombre ni fecha: igual entrada, igual salida
+
+    def _end(self) -> None:
+        self._fp.write(struct.pack("<II", self._crc, self._usize & 0xFFFFFFFF))
 
 
 class _CsvWriterBundle:
@@ -255,7 +316,9 @@ class _CsvWriterBundle:
         try:
             if comp == "none":
                 self._stream = pa.OSFile(str(tmp_path), "wb")
-            elif comp in ("gzip", "zstd"):
+            elif comp == "gzip":
+                self._stream = ParallelGzipStream(tmp_path, threads=zip_threads)
+            elif comp == "zstd":
                 self._stream = pa.CompressedOutputStream(str(tmp_path), comp)
             elif comp == "zip":
                 # ZIP64 admite CSV de más de 4 GB; los bloques se comprimen en `zip_threads` hilos.

@@ -94,7 +94,7 @@ def write(output: Path, stem: str, data: dict[str, Any]) -> Path:
     """Escribe la constancia entera o nada: una a medio escribir no puede reemplazar a la anterior."""
     path, old = path_for(output), find(output, stem)
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = escritores.temp_path(path, ".tmp")
     try:
         tmp.write_text(json.dumps({"constancia": 1, "generada": now, **data}, indent=2, ensure_ascii=False), encoding="utf-8")
         escritores.replace_file(tmp, path)

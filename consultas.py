@@ -870,10 +870,8 @@ def _replacing(path: Path, tables: list[Table]) -> Iterator[Path]:
             path.open("r+b").close()
         except PermissionError:
             raise QueryError(f"No se puede reemplazar {path.name}: está abierta en otro programa o es de solo lectura.") from None
-    partial = path.with_name(f"{path.name}.parcial")
+    partial = escritores.temp_path(path, ".parcial")
     leftovers = (partial, partial.with_name(partial.name + ".wal"))
-    for p in leftovers:
-        p.unlink(missing_ok=True)
     try:
         yield partial
         escritores.replace_file(partial, path)
