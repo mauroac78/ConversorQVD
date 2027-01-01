@@ -615,6 +615,9 @@ QLabel#lbl_filter_status[estado="ok"] {
 QLabel#lbl_filter_status[estado="aviso"] {
     color: @CAUTION@;
 }
+QLabel#lbl_filter_status[estado="error"] {
+    color: @CRITICAL@;
+}
 QPushButton#SegmentBtn {
     background-color: @PANEL@;
     color: @TEXT@;
@@ -770,6 +773,22 @@ QPushButton#IndicatorCard:hover:checked, QPushButton#IndicatorCard:checked {
     border-color: @SELECTED_EDGE@;
 }
 QPushButton#IndicatorCard:focus {
+    border: 2px solid @FOCUS@;
+}
+QPushButton#FieldBar {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0;
+}
+QPushButton#FieldBar:hover {
+    background-color: @HOVER@;
+}
+QPushButton#FieldBar:checked {
+    background-color: @SELECTED@;
+    border-color: @SELECTED_EDGE@;
+}
+QPushButton#FieldBar:focus {
     border: 2px solid @FOCUS@;
 }
 QPushButton#IndicatorCard QLabel {

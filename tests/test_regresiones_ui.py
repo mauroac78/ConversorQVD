@@ -637,7 +637,7 @@ def test_secciones(tmp: Path, chico: Path, grande: Path) -> None:
     barra = w.tabs.tabBar()
     visibles = lambda: {b.text() for b in w.view_buttons if b.isVisible()}  # noqa: E731
     w.tabs.setCurrentIndex(gui.EXPLORE)
-    assert visibles() == {"Vista previa", "Estadísticas", "Calidad", "Información técnica"} and w.tbl_preview.isVisible()
+    assert visibles() == {"Vista previa", "Estadísticas", "Calidad", "Información técnica", "Comparar"} and w.tbl_preview.isVisible()
     w.view_buttons[gui.QUALITY_VIEW].click()
     w.tabs.setCurrentIndex(gui.PREPARE)
     assert visibles() == {"Campos", "Limpieza", "Filtrar", "Vista de salida"} and w.tbl_fields.isVisible()
@@ -6028,6 +6028,8 @@ def test_ventanas_sin_boton_de_ayuda(tmp: Path, chico: Path, grande: Path) -> No
     """Ninguna ventana secundaria muestra el «?» de Qt, que no hace nada."""
     from PyQt5.QtWidgets import QInputDialog, QProgressDialog
 
+    import panel_comparar
+
     w = ventana(tmp / "s", chico)
     w.tabs.setCurrentWidget(w.query_panel)  # carga la lista de tablas
     stats = analisis.compute_field_stats(chico)
@@ -6035,6 +6037,7 @@ def test_ventanas_sin_boton_de_ayuda(tmp: Path, chico: Path, grande: Path) -> No
         gui.ReviewDialog(w.clean_panel, "x"), gui.HelpDialog(w), gui.FieldDialog(w, "A", "A", None, lambda _n, _m: ""), gui.FieldExplorer(w, "x", stats),
         gui.CompareDialog(w, ("a", stats), ("b", stats), None),
         panel_consulta.PickDialog(w, "x", w.query_panel.tables, True), gui.SuggestDialog(w, "x", [], {}),
+        panel_comparar.FieldsDialog(w, "x", "y", ["A"], ["A"]), gui.ExportDialog(w),
         gui.RowsDialog(w, "x", "y"), QProgressDialog(w), QInputDialog(w), QMessageBox(w),
     ]
     propias = {c for m in list(sys.modules.values()) if getattr(m, "__file__", None)
@@ -7001,6 +7004,174 @@ def test_estadisticas_de_numeros_extremos(tmp: Path, chico: Path, grande: Path) 
     q = crear_qvd(tmp / "A.qvd", {"A": ("ASCII", ["x ", "y"]), "A_LIMPIO": ("ASCII", ["x", "y"])})
     assert analisis.estimate_output_size(q, export_cols=(n for n in ["A"])) > 0
     assert [s.name for s in analisis.compute_field_stats(q, clean={"A": ("extremos",)})] == ["A", "A_LIMPIO"]
+
+
+def _versiones(tmp: Path) -> tuple[Path, Path, set[tuple[int, str]]]:
+    """Dos versiones inventadas de unas ventas, desordenadas, y qué valor cambió de qué fila."""
+    import random
+
+    azar = random.Random(3)
+    tipos = {"NRO": "INTEGER", "ESTADO": "ASCII", "IMPORTE": "REAL", "FECHA": "DATE", "CUOTAS": "INTEGER", "PRECIO": "MONEY"}
+
+    def fila(i: int) -> dict:
+        return {"NRO": i, "ESTADO": f"estado {i % 7}", "IMPORTE": i * 1.5, "FECHA": 45_000 + i % 90,
+                "CUOTAS": None if i % 5 == 0 else i % 3, "PRECIO": (i + 0.5, f"$ {i},50")}
+
+    def guardar(nombre: str, filas: list[dict], solo: str) -> Path:
+        return crear_qvd(tmp / nombre, {**{c: (k, [f[c] for f in filas]) for c, k in tipos.items()}, solo: ("ASCII", ["x"] * len(filas))})
+
+    antes, cambios = [fila(i) for i in range(300)], set()
+    nuevos = {"ESTADO": "otro", "IMPORTE": -1.0, "FECHA": 46_000, "PRECIO": (7.5, "cambiado")}
+    despues = [dict(f) for f in antes if f["NRO"] % 50 != 1]
+    for f in despues:
+        for campo in list(tipos)[1:]:
+            if azar.random() < 0.05:
+                f[campo] = nuevos.get(campo, 9 if f[campo] is None else None)
+                cambios.add((f["NRO"], campo))
+    despues += [fila(i) for i in range(1000, 1010)]
+    azar.shuffle(despues)
+    return guardar("VENTAS_noviembre.qvd", antes, "VIEJO"), guardar("VENTAS_diciembre.qvd", despues, "CANAL"), cambios
+
+
+def test_comparador_da_las_diferencias_exactas(tmp: Path, chico: Path, grande: Path) -> None:
+    """Dos versiones con cambios conocidos: ni uno más ni uno menos, también al exportar y al cancelar."""
+    import threading
+
+    import comparador as cmp
+    import pyarrow.parquet as pq
+
+    antes, despues, cambios = _versiones(tmp)
+    forma = cmp.structure(*consultas.make_tables([antes, despues]))
+    assert forma.only_old == ["VIEJO"] and forma.only_new == ["CANAL"] and forma.keys[0] == "NRO" and "ESTADO" not in forma.keys
+    res = cmp.compare(antes, despues, ["NRO"])
+    filas = {n for n, _c in cambios}
+    assert res.counts == {cmp.NEW: 10, cmp.REMOVED: 6, cmp.CHANGED: len(filas), cmp.EQUAL: 294 - len(filas)}
+    assert {(c[0], c[1]) for c in res.changes()} == cambios and len(res.changes()) == len(cambios)
+    assert dict(res.by_field()) == {c: sum(x == c for _n, x in cambios) for c in {x for _n, x in cambios}}
+    assert all(a != d for _n, _c, a, d in res.changes()) and all(c[1] == "FECHA" for c in res.changes("FECHA"))
+    assert sorted(f[0] for f in res.rows(cmp.NEW)) == list(range(1000, 1010))
+    assert sorted(f[0] for f in res.rows(cmp.REMOVED)) == [1, 51, 101, 151, 201, 251]
+    assert cmp.export(res, tmp / "lista.parquet").rows == len(cambios) + 16
+    lista = pq.read_table(tmp / "lista.parquet").to_pylist()
+    assert {(f["NRO"], f["CAMPO"]) for f in lista if f["ESTADO"] == "Cambiada"} == cambios
+    assert cmp.export(res, tmp / "filas.csv", whole_rows=True).rows == len(filas) + 16
+    titulos = (tmp / "filas.csv").read_text("utf-8-sig").splitlines()[0]
+    assert "IMPORTE_ANTES" in titulos and "IMPORTE_DESPUES" in titulos and "CAMPOS_CAMBIADOS" in titulos
+    assert not any("IMPORTE" == c[1] for c in cmp.compare(antes, despues, ["NRO"], ["FECHA"]).changes())
+    iguales = cmp.compare(despues, despues, ["NRO"])
+    assert iguales.counts[cmp.EQUAL] == iguales.new_rows and not iguales.changes()
+    corte = threading.Event()
+    try:
+        cmp.compare(antes, despues, ["NRO"], cancel=corte, progress=lambda _t: corte.set())
+        raise AssertionError("tenía que cancelarse")
+    except cqvd.ConversionCancelledError:
+        pass
+    try:
+        cmp.export(res, antes)
+        raise AssertionError("no puede pisar un original")
+    except cmp.CompareError:
+        pass
+
+
+def test_comparador_claves_y_tipos(tmp: Path, chico: Path, grande: Path) -> None:
+    """Claves repetidas, vacías o de varios campos, y campos que cambian de tipo sin cambiar de valor."""
+    import itertools
+
+    import comparador as cmp
+
+    numero = itertools.count()
+
+    def comparar(a: dict, b: dict, clave: list[str]) -> "cmp.Comparison":
+        k = next(numero)
+        return cmp.compare(crear_qvd(tmp / f"a{k}.qvd", a), crear_qvd(tmp / f"b{k}.qvd", b), clave)
+
+    k4 = ("INTEGER", [1, 2, 3, 4])
+    res = comparar({"K": k4, "V": ("REAL", [5.5, 6.0, 7.25, None])}, {"K": k4, "V": ("ASCII", ["5,50", "6", "ocho", "x"])}, ["K"])
+    assert [c[0] for c in res.changes()] == [3, 4] and res.retyped == ["V"] and "Cambió el tipo de V" in res.notices[0]
+    k3 = ("INTEGER", [1, 2, 3])
+    res = comparar({"K": k3, "V": ("DATE", [46_000, 46_001, 46_002])}, {"K": k3, "V": ("ASCII", ["09/12/2025", "2025-12-10", "ayer"])}, ["K"])
+    assert [c[0] for c in res.changes()] == [3]
+    res = comparar({"K": ("INTEGER", [1, 2]), "V": ("INTEGER", [1, 2])}, {"K": ("ASCII", ["1", "2"]), "V": ("REAL", [1.0, 2.5])}, ["K"])
+    assert res.counts[cmp.CHANGED] == res.counts[cmp.EQUAL] == 1 and res.retyped == ["K"]
+    res = comparar({"K": ("INTEGER", [1]), "P": ("MONEY", [(5.5, "$ 5,50")])}, {"K": ("INTEGER", [1]), "P": ("REAL", [5.5])}, ["K"])
+    assert res.counts[cmp.EQUAL] == 1, "un campo con número y texto contra uno de solo números"
+    res = comparar({"K": ("INTEGER", [1, None]), "V": ("INTEGER", [1, 2])}, {"K": ("INTEGER", [1, None]), "V": ("INTEGER", [1, 3])}, ["K"])
+    assert res.changes() == [(None, "V", 2, 3)], "una sola clave vacía también identifica"
+    dos = ({"K": ("INTEGER", [1, 1, 2]), "J": ("ASCII", ["a", "b", "a"]), "V": ("INTEGER", [1, 2, 3])},
+           {"K": ("INTEGER", [1, 1, 2]), "J": ("ASCII", ["a", "b", "b"]), "V": ("INTEGER", [1, 9, 3])})
+    res = comparar(*dos, ["K", "J"])
+    assert res.changes() == [(1, "b", "V", 2, 9)] and list(res.counts.values()) == [1, 1, 1, 1]
+    try:
+        comparar(*dos, ["K"])
+        raise AssertionError("la clave se repite")
+    except cmp.RepeatedKey as exc:
+        assert "K no identifica a cada fila" in str(exc) and "K = 1 aparece 2 veces" in str(exc)
+    res = comparar({"K": ("INTEGER", [1, 2]), "A": ("INTEGER", [1, 5]), "B": ("INTEGER", [2, 5])},
+                   {"K": ("INTEGER", [1, 2]), "A": ("INTEGER", [2, 5]), "B": ("INTEGER", [1, 5])}, ["K"])
+    assert res.by_field() == [("A", 1), ("B", 1)], "dos valores intercambiados son un cambio"
+
+
+def test_comparar_en_la_ventana(tmp: Path, chico: Path, grande: Path) -> None:
+    """Propone versiones y clave, filtra por tarjeta y por campo, avisa si la clave se repite y exporta."""
+    import comparador as cmp
+
+    antes, despues, cambios = _versiones(tmp)
+    w = ventana(tmp / "s", antes)
+    w.resize(1260, 840)
+    w.show()
+    w._set_fields_view(gui.COMPARE_VIEW)
+    p = w.compare_panel
+    assert not p.btn_compare.isEnabled() and "las dos versiones" in p.rows_view.lbl_message.text(), "con un solo archivo lo explica"
+    w._add_input_paths([str(despues)])
+    esperar(lambda: not w._is_busy())
+    w._set_fields_view(gui.COMPARE_VIEW)
+    w._refresh_extra_views()
+    vieja, nueva, clave, campos = p.choice()
+    assert (vieja.name, nueva.name, clave) == (antes.name, despues.name, ["NRO"]) and len(campos) == 5 and p.btn_compare.isEnabled()
+    assert w.lbl_fields_title.text() == "Comparar versiones" and not p.btn_export.isEnabled()
+    p.btn_compare.click()
+    assert w._is_busy() and not p.btn_compare.isEnabled()
+    sueltas: list[str] = []
+    app.focusWindowChanged.connect(lambda v: v is not None and v is not w.windowHandle() and sueltas.append(v.objectName()))
+    esperar(lambda: not w._is_busy())
+    app.processEvents()
+    assert not sueltas and not [x for x in app.topLevelWidgets() if x.isVisible() and isinstance(x, gui.QPushButton)], "nada se muestra como ventana suelta"
+    tabla = p.rows_view.table
+    assert p.cards[cmp.NEW].lbl_value.text() == "10" and p.cards[cmp.CHANGED].isChecked() and tabla.rowCount() == len(cambios)
+    assert "CANAL" in p.lbl_structure.text() and "VIEJO" in p.lbl_structure.text()
+    barra = p.bars.buttons()[0]
+    barra.click()
+    assert {tabla.item(r, 1).text() for r in range(tabla.rowCount())} == {barra.name}
+    barra.click()
+    assert tabla.rowCount() == len(cambios), "otro clic muestra todos"
+    tabla._sort_by(0)
+    assert int(tabla.item(0, 0).text()) == max(n for n, _c in cambios)
+    p.cards[cmp.REMOVED].click()
+    assert tabla.rowCount() == 6 and tabla.columnCount() == 6
+    # Cambiar de vista o de archivo no pierde el resultado.
+    w._set_fields_view(gui.PREVIEW_VIEW)
+    w.tbl_files.selectRow(1)
+    w._set_fields_view(gui.COMPARE_VIEW)
+    assert p.is_current() and p.btn_export.isEnabled()
+    salida = tmp / "diferencias.csv"
+    elegir, dialogo = gui.QFileDialog.getSaveFileName, gui.ExportDialog.exec_
+    gui.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(salida), ""))
+    gui.ExportDialog.exec_ = lambda self: gui.QDialog.Accepted
+    try:
+        p.btn_export.click()
+        esperar(lambda: not w._is_busy())
+    finally:
+        gui.QFileDialog.getSaveFileName, gui.ExportDialog.exec_ = elegir, dialogo
+    assert len(salida.read_text("utf-8-sig").splitlines()) == 1 + len(cambios) + 16 and "Se guardó" in p.lbl_status.text()
+    # Otra clave: el resultado que se ve ya no corresponde; si se repite, no queda ningún número a la vista.
+    p.set_choice(vieja, nueva, ["ESTADO"])
+    assert not p.btn_export.isEnabled() and "Cambió lo elegido" in p.lbl_status.text()
+    p.btn_compare.click()
+    esperar(lambda: not w._is_busy())
+    assert "no identifica a cada fila" in p.lbl_status.text() and p.cards[cmp.CHANGED].lbl_value.text() == "—" and tabla.rowCount() == 0
+    p.set_choice(vieja, vieja, ["NRO"])
+    assert not p.btn_compare.isEnabled() and "distintos" in p.lbl_status.text()
+    w.close()
 
 
 def main() -> int:

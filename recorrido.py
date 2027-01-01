@@ -92,6 +92,10 @@ def _files(tour: "Tour") -> Iterator[Condition]:
     if not w.items:
         w._add_input_paths([str(p) for p in tour.sources])
         w.txt_out_dir.setText(str(tour.output))
+    extra = next((i for i, it in enumerate(w.items) if it.path.name.endswith("_ANTERIOR.qvd")), None)
+    if extra is not None:  # solo hace falta en el paso de Comparar
+        w.tbl_files.selectRow(extra)
+        w._remove_selected_file()
     row = next(i for i, it in enumerate(w.items) if it.path.name.startswith("VENTAS"))
     if w.tbl_files.currentRow() != row:
         w.tbl_files.selectRow(row)
@@ -127,6 +131,21 @@ def _stats(tour: "Tour") -> Iterator[Condition]:
     if not w._stats_for(w._current_item()):
         w._run_stats()
         yield lambda: not w._is_busy()
+
+
+def _compare(tour: "Tour") -> Iterator[Condition]:
+    yield from _files(tour)
+    w, panel = tour.window, tour.window.compare_panel
+    old = ejemplo.create_previous(tour.folder)
+    w._add_input_paths([str(old)])
+    yield lambda: not w._is_busy()
+    row = next(i for i, it in enumerate(w.items) if it.path.name == "VENTAS_EJEMPLO.qvd")
+    w.tbl_files.selectRow(row)
+    w._set_fields_view(next(i for i, b in enumerate(w.view_buttons) if b.text() == "Comparar"))
+    paths = {it.path.name: it.header.path for it in w.items}
+    panel.set_choice(paths[old.name], paths["VENTAS_EJEMPLO.qvd"], ["NRO_VENTA"])
+    w._run_compare()
+    yield lambda: not w._is_busy()
 
 
 def _quality(tour: "Tour") -> Iterator[Condition]:
@@ -290,13 +309,17 @@ STEPS = (
          lambda w: (w.btn_calc_stats, w.btn_compare, w.btn_export_stats), _stats),
     Step("Explorar", TIP, "Más lugar para la tabla",
          "Esta flecha <b>oculta el panel de la derecha</b>, y con otro clic vuelve. También con <b>Ctrl+Mayús+B</b>. La tienen "
-         "Estadísticas, Calidad, Filtrar y Limpieza, y cada una recuerda cómo la dejaste.<br>La lista de archivos se oculta igual, "
+         "Estadísticas, Calidad, Comparar, Filtrar y Limpieza, y cada una recuerda cómo la dejaste.<br>La lista de archivos se oculta igual, "
          "con la flecha de la izquierda o <b>Ctrl+B</b>.",
          lambda w: (w.stats_pane.button,), _stats),
     Step("Explorar", TIP, "Calidad",
          "Escribís qué tiene que cumplir cada campo y <b>Comprobar</b> cuenta las filas que fallan. Acá encontró 3 importes "
          "negativos: abajo se ven cuáles son.",
          lambda w: (w.quality_panel.table, w.quality_panel.rows_view), _quality),
+    Step("Explorar", TIP, "Comparar dos versiones",
+         "¿Qué cambió desde el mes pasado? Elegís los dos archivos y la <b>clave</b>, que identifica a cada fila. <b>Comparar</b> "
+         "muestra las filas nuevas, las eliminadas y cada valor antes y después. Acá cambiaron 12 importes.",
+         lambda w: (w.compare_panel.cards_box, w.compare_panel.rows_view), _compare),
     Step("Preparar salida", TIP, "3. Elegí los campos",
          "Destildá en <b>Exportar</b> los que no necesites. En el ejemplo, <b>COD_SUCURSAL</b> queda tachado: no va a estar en la "
          "salida.",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import struct
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ROWS = 600
 
@@ -43,7 +43,30 @@ def write_qvd(path: Path, table: str, fields: dict[str, tuple[str, list]]) -> Pa
     return path
 
 
+def create_previous(folder: Path) -> Path:
+    """Las mismas ventas un mes antes, para comparar: con 20 filas menos, 3 que después se eliminaron y 12 importes distintos."""
+    previous: dict[str, tuple[str, list]] = {}
+
+    def keep(_path: Path, _table: str, fields: dict[str, tuple[str, list]]) -> Path:
+        previous.update(previous or fields)  # la primera tabla es la de ventas
+        return _path
+
+    _tables(folder, keep)
+    fields = {name: (kind, values[: ROWS - 20]) for name, (kind, values) in previous.items()}
+    amounts = fields["IMPORTE"][1]
+    for i in range(30, 570, 45):
+        amounts[i] = round(amounts[i] * 0.9, 2)
+    extra = {"NRO_VENTA": [9001, 9002, 9003]}
+    for name, (_kind, values) in fields.items():
+        values += extra.get(name, values[:3])
+    return write_qvd(folder / "VENTAS_EJEMPLO_ANTERIOR.qvd", "VENTAS_EJEMPLO", fields)
+
+
 def create(folder: Path) -> list[Path]:
+    return _tables(folder, write_qvd)
+
+
+def _tables(folder: Path, write_qvd: Callable[[Path, str, dict[str, tuple[str, list]]], Path]) -> list[Path]:
     """Ventas y sucursales de un negocio que no existe, con algunos problemas a propósito para mostrar cómo se resuelven."""
     rnd = random.Random(15)
     products = ["Yerba suave", "Mate de madera", "Té en hebras", "Café molido", "Azúcar", "Galletitas de avena", "Miel"]

@@ -147,8 +147,8 @@ CUERPO = f"""
 
 <section id="conocer">
   <h2>Conocer los datos antes de convertir <span class="opcional">opcional</span></h2>
-  <p>La sección <b>Explorar</b> muestra el archivo elegido en la lista de cuatro maneras: <b>Vista previa</b>,
-  <b>Estadísticas</b>, <a href="#calidad">Calidad</a> e <b>Información técnica</b>. Nada de lo que hagas ahí modifica el
+  <p>La sección <b>Explorar</b> muestra el archivo elegido en la lista de cinco maneras: <b>Vista previa</b>,
+  <b>Estadísticas</b>, <a href="#calidad">Calidad</a>, <b>Información técnica</b> y <a href="#comparar">Comparar</a>. Nada de lo que hagas ahí modifica el
   <code>.qvd</code> ni la conversión.</p>
   {img("13_estadisticas", "Estadísticas de cada campo, calculadas sobre todas las filas.")}
   {leyenda(
@@ -161,11 +161,11 @@ CUERPO = f"""
       "Al lado de la tabla se dibuja el campo elegido. <b>Ampliar gráficos</b> abre una ventana con todos. También se abre con "
       "doble clic en un campo.",
       "<b>Comparar</b> busca diferencias con las estadísticas de otro archivo de la lista: campos que faltan, más "
-      "valores vacíos u otro promedio. Sirve para ver si la versión de este mes se parece a la anterior.",
+      "valores vacíos u otro promedio. Para ver qué filas y qué valores cambiaron, usá la vista <a href='#comparar'>Comparar</a>.",
       "<b>Exportar…</b> guarda la tabla en CSV, para Excel, o en una página HTML.",
       "<b>La flecha</b> oculta el panel de la derecha y le da el lugar a la tabla.",
   )}
-  <div class="nota">La misma flecha está en <b>Calidad</b>, <b>Filtrar</b> y <b>Limpieza</b>. También se usa con <b>Ctrl+Mayús+B</b>. Cada
+  <div class="nota">La misma flecha está en <b>Calidad</b>, <b>Comparar</b>, <b>Filtrar</b> y <b>Limpieza</b>. También se usa con <b>Ctrl+Mayús+B</b>. Cada
   vista recuerda cómo la dejaste. Al agregar una regla o una condición, o con doble clic en una fila, el panel vuelve solo.</div>
   <table class="etiquetas">
     <tr><td><b>Números</b></td><td>Mínimo, mediana, promedio, máximo, ceros y negativos.</td></tr>
@@ -691,6 +691,39 @@ CUERPO = f"""
   </ul>
 </section>
 
+<section id="comparar">
+  <h2>Comparar dos versiones de un archivo <span class="opcional">opcional</span></h2>
+  <p><b>Explorar → Comparar</b> dice qué cambió entre dos QVD, por ejemplo el del mes pasado y el de este mes: qué filas son
+  nuevas, cuáles ya no están y qué valores son distintos. No modifica ninguno de los dos.</p>
+  {img("31_comparar", "Ventas de ejemplo de dos meses seguidos.")}
+  {leyenda(
+      "<b>Comparar</b> necesita que los dos archivos estén en la lista.",
+      "<b>Versiones:</b> el archivo como estaba antes y como está ahora. Propone el más parecido al que tenés elegido.",
+      "<b>Clave:</b> el campo que identifica a cada fila, como un número de venta. Si uno solo no alcanza, tildá varios.",
+      "<b>Qué comparar:</b> destildá los campos que no te interesan, como una fecha de proceso.",
+      "<b>Comparar</b> revisa todas las filas. Se puede cancelar.",
+      "<b>Tarjetas:</b> cuántas filas son nuevas, se eliminaron, cambiaron o siguen iguales. Un clic muestra cuáles.",
+      "<b>Antes y después</b> de cada valor que cambió. Se ven hasta 1.000; al exportar van todos.",
+      "<b>Campos que cambiaron:</b> un clic deja solo los cambios de ese campo, y otro clic muestra todos.",
+      "<b>Exportar diferencias…</b> las guarda en CSV o en Parquet.",
+  )}
+  <h3>Lo que conviene saber</h3>
+  <ul>
+    <li><b>La clave no se puede repetir.</b> Si se repite, no habría forma de saber qué fila corresponde a cuál: la aplicación
+    lo avisa, con un ejemplo, y pide agregar otro campo.</li>
+    <li>Se comparan los archivos <b>originales completos</b>: los filtros y las limpiezas de <b>Preparar salida</b> no cuentan.</li>
+    <li>Si un campo cambió de tipo, se avisa y se comparan los valores: el número 5,5 y el texto <code>5.5</code> son iguales.</li>
+    <li>Si un campo guarda un número y un texto, se compara el texto, que es lo que se ve.</li>
+    <li>Los campos que están en una sola versión aparecen en <b>Estructura</b> y no se comparan.</li>
+  </ul>
+  <h3>Dos maneras de exportar</h3>
+  <table class="etiquetas">
+    <tr><td><b>Un renglón por cambio</b></td><td>Clave, campo, antes y después. De las filas nuevas y eliminadas va solo la clave.</td></tr>
+    <tr><td><b>Un renglón por fila</b></td><td>Cada campo en dos columnas, terminadas en <code>_ANTES</code> y
+    <code>_DESPUES</code>, también en las filas nuevas y eliminadas.</td></tr>
+  </table>
+</section>
+
 <section id="recetas">
   <h2>Repetir una conversión con recetas <span class="opcional">opcional</span></h2>
   <p>Una <b>receta</b> guarda toda la configuración: los archivos incluidos, sus campos, nombres y filtros, las
@@ -833,6 +866,13 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.7.0</span><time>1 de enero de 2027</time></header>
+      <ul>
+        <li><b><a href="#comparar">Comparar dos versiones</a> de un archivo:</b> filas nuevas, eliminadas y cambiadas, con cada valor
+        antes y después. Las diferencias se pueden exportar.</li>
+        <li><b>Recorrido guiado:</b> un paso nuevo muestra cómo comparar.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.6.1</span><time>1 de enero de 2027</time></header>
       <ul>
         <li><b>Consultas con valores al azar, la hora actual o <code>LIMIT</code>:</b> se guarda el mismo resultado que viste.</li>
@@ -1067,7 +1107,7 @@ CUERPO = f"""
 INDICE = [
     ("que-es", "¿Qué es?"), ("abrir", "Antes de empezar"), ("paso1", "1 · Agregar archivos"),
     ("conocer", "Conocer los datos"), ("parte", "Exportar una parte"), ("paso2", "2 · Limpiar los datos"), ("paso3", "3 · Dónde y cómo guardar"), ("paso4", "4 · Convertir"),
-    ("paso5", "5 · Revisar resultados"), ("consultar", "Consultar"), ("calidad", "Calidad de datos"), ("recetas", "Recetas"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
+    ("paso5", "5 · Revisar resultados"), ("consultar", "Consultar"), ("calidad", "Calidad de datos"), ("comparar", "Comparar versiones"), ("recetas", "Recetas"), ("estados", "Estados"), ("preguntas", "Preguntas frecuentes"),
     ("actualizar", "Actualizar"), ("atajos", "Atajos de teclado"), ("versiones", "Historial de versiones"),
 ]
 
@@ -1189,13 +1229,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet, CSV o DuckDB, paso a paso.</p>
-  <span class="version">Versión 1.6.1</span>
+  <span class="version">Versión 1.7.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.6.1 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.7.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

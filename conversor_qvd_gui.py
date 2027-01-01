@@ -102,6 +102,7 @@ if str(_APP_DIR) not in sys.path:
 import actualizacion  # noqa: E402
 import analisis  # noqa: E402
 import base_duckdb  # noqa: E402
+import comparador  # noqa: E402
 import ayudas_qt  # noqa: E402
 from ayudas_qt import ElidedLabel  # noqa: E402
 import calidad  # noqa: E402
@@ -119,7 +120,9 @@ import navegacion  # noqa: E402
 import registro  # noqa: E402
 import tema  # noqa: E402
 from dialogos import FieldDialog, NameDelegate  # noqa: E402
+from panel_comparar import ComparePanel, CompareWorker, ExportDialog  # noqa: E402
 from panel_consulta import (  # noqa: E402
+    SAVE_FILTERS,
     TYPE_ICON_SIZE,
     TYPE_NAMES,
     DataTable,
@@ -740,11 +743,15 @@ class HelpDialog(QDialog):
               <li><b>Conocer los datos (opcional):</b> en la sección <i>Explorar</i>, <i>Estadísticas</i> calcula
               distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada
               campo, y permite exportarlos a CSV o HTML. Al lado se dibuja el campo elegido, y
-              <i>Ampliar gráficos</i> los muestra todos; <i>Comparar</i>, las diferencias con otro archivo. <i>Vista previa</i> muestra las primeras
+              <i>Ampliar gráficos</i> los muestra todos; <i>Comparar</i>, las diferencias de estadísticas con otro archivo. <i>Vista previa</i> muestra las primeras
               100 filas del original. <i>Información técnica</i> dice quién generó el archivo y de dónde salieron los datos.</li>
               <li><b>Controlar la calidad (opcional):</b> en <i>Explorar → Calidad</i>, agregá lo que cada campo tiene que cumplir, o
               usá <i>Sugerir…</i>. <i>Comprobar</i> cuenta las filas que no cumplen y las muestra abajo; <i>Guardar informe…</i> guarda el resultado.
               En una fecha podés escribir <code>hoy</code>. Las reglas no cambian la conversión.</li>
+              <li><b>Comparar dos versiones (opcional):</b> agregá a la lista el archivo de antes y el de ahora. En <i>Explorar →
+              Comparar</i>, elegí la <b>clave</b>, el campo que identifica a cada fila, y apretá <i>Comparar</i>. Muestra las filas
+              cambiadas, con cada valor antes y después, las nuevas y las eliminadas. <i>Exportar diferencias…</i> guarda todas.
+              Compara los archivos originales completos, sin filtros ni limpiezas.</li>
               <li><b>Exportar solo una parte (opcional):</b> en <i>Preparar salida → Campos</i>, destildá <i>Exportar</i> en los que
               no necesites. En <i>Filtrar</i>, agregá condiciones para elegir las filas: fechas, números o textos que
               contienen una palabra. Se combinan con todas, alguna o una fórmula, por ejemplo
@@ -1592,13 +1599,13 @@ def describe_delimiter_check(sep: str, scans: list[cqvd.DelimiterScan]) -> tuple
 
 
 # Vistas del archivo elegido, en el orden de `fields_stack`
-FIELDS_VIEW, STATS_VIEW, PREVIEW_VIEW, FILTER_VIEW, QUALITY_VIEW, OUTPUT_VIEW, TECH_VIEW, CLEAN_VIEW = range(8)
+FIELDS_VIEW, STATS_VIEW, PREVIEW_VIEW, FILTER_VIEW, QUALITY_VIEW, OUTPUT_VIEW, TECH_VIEW, CLEAN_VIEW, COMPARE_VIEW = range(9)
 FILES, EXPLORE, PREPARE, QUERY, CONVERT, RESULTS = range(6)  # secciones, en el orden de la barra superior
 CLEAN_BLOCKERS = {  # lo que devuelve `clean_blocker`, explicado en Limpieza
     "ya existe": "el archivo ya tiene una columna con ese nombre y _LIMPIO al final",
 }
 SECTION_VIEWS = {  # Explorar muestra el original; Preparar salida, lo que se va a exportar
-    EXPLORE: (PREVIEW_VIEW, STATS_VIEW, QUALITY_VIEW, TECH_VIEW),
+    EXPLORE: (PREVIEW_VIEW, STATS_VIEW, QUALITY_VIEW, TECH_VIEW, COMPARE_VIEW),
     PREPARE: (FIELDS_VIEW, CLEAN_VIEW, FILTER_VIEW, OUTPUT_VIEW),
 }
 SIDE_WIDTH, SIDE_NARROW, SIDE_MIN, SIDE_MAX = 300, 240, 230, 600  # ancho de la lista de archivos
@@ -1654,6 +1661,9 @@ class MainWindow(QMainWindow):
         self._stats: dict[str, list[analisis.FieldStats]] = {}
         self._after_stats: Optional[Callable[[], None]] = None  # qué sigue cuando terminan las estadísticas
         self._quality_item: Optional[QvdFileItem] = None
+        self._compare_done: Callable[[Any], str] = str
+        self._compare_failed: Callable[[str], None] = lambda _text: None
+        self._compare_stamps: list[str] = []  # los dos archivos, como estaban al comparar
         self._rows_worker: Optional[QuickWorker] = None  # filas de ejemplo de Calidad y de Filtrar
         self._tour: Optional[recorrido.Tour] = None
         # Las ventanas de práctica se ocultan y no se destruyen: Python podría hacerlo desde un hilo y cerrar el programa.
@@ -1964,7 +1974,7 @@ class MainWindow(QMainWindow):
     def _panes(self) -> dict[int, "piezas.SidePane"]:
         """Las vistas que tienen un panel a la derecha."""
         return {STATS_VIEW: self.stats_pane, FILTER_VIEW: self.filter_panel.pane, QUALITY_VIEW: self.quality_panel.pane,
-                CLEAN_VIEW: self.clean_panel.pane}
+                CLEAN_VIEW: self.clean_panel.pane, COMPARE_VIEW: self.compare_panel.pane}
 
     def _toggle_right_pane(self) -> None:
         pane = self._panes().get(self.fields_stack.currentIndex())
@@ -2280,6 +2290,7 @@ class MainWindow(QMainWindow):
             ("Vista de salida", f"Primeras {analisis.PREVIEW_ROWS} filas como van a quedar al convertir."),
             ("Información técnica", "Quién generó el archivo, cuándo, de dónde salieron los datos y cuánto ocupa cada campo."),
             ("Limpieza", "Quitar espacios, HTML o signos de moneda, y convertir textos en números o fechas."),
+            ("Comparar", "Qué filas son nuevas, cuáles se eliminaron y qué valores cambiaron entre dos versiones de un archivo."),
         )):
             btn = QRadioButton(text)  # un lector de pantalla dice cuál está elegida; con un botón diría «casilla»
             btn.setObjectName("ViewTab")
@@ -2522,6 +2533,10 @@ class MainWindow(QMainWindow):
         self.clean_panel.values_wanted.connect(self._want_values)
         self.clean_panel.output_requested.connect(lambda: self._set_fields_view(OUTPUT_VIEW))
         self.fields_stack.addWidget(self.clean_panel)
+        self.compare_panel = ComparePanel(self._fill_data_table)
+        self.compare_panel.compare_requested.connect(self._run_compare)
+        self.compare_panel.export_requested.connect(self._export_differences)
+        self.fields_stack.addWidget(self.compare_panel)
         self.lbl_out_clean, self.lbl_out_filter = ElidedLabel(), ElidedLabel()
         for label in (self.lbl_out_clean, self.lbl_out_filter):
             label.setProperty("class", "Muted")
@@ -3920,7 +3935,7 @@ class MainWindow(QMainWindow):
             widget.setVisible(index == CLEAN_VIEW)
         self._update_rename_button()
         self.btn_copy_tech.setVisible(index == TECH_VIEW)
-        self.txt_field_filter.setVisible(index not in (FILTER_VIEW, QUALITY_VIEW))
+        self.txt_field_filter.setVisible(index not in (FILTER_VIEW, QUALITY_VIEW, COMPARE_VIEW))
         self.btn_count_output.setVisible(False)  # solo si en Vista de salida falta contar
         for widget in (self.btn_calc_stats, self.btn_compare, self.btn_export_stats):
             widget.setVisible(index == STATS_VIEW)
@@ -3930,6 +3945,10 @@ class MainWindow(QMainWindow):
         index = self.fields_stack.currentIndex()
         it = self._current_item()
         if it is not None:
+            self.lbl_fields_title.setText("Comparar versiones" if index == COMPARE_VIEW else it.path.name)
+        if index == COMPARE_VIEW:
+            self.lbl_fields_meta.setText("Se comparan todas las filas de los originales, sin filtros ni limpiezas.")
+        elif it is not None:
             hdr = it.header
             first = lambda total: cqvd.format_number(min(analisis.PREVIEW_ROWS, total))  # noqa: E731
             output = "Cómo va a quedar la salida"
@@ -3963,6 +3982,8 @@ class MainWindow(QMainWindow):
             self._load_filter_panel()
         elif index == QUALITY_VIEW:
             self._load_quality_panel()
+        elif index == COMPARE_VIEW:
+            self._load_compare_panel()
 
     def _missing_clean_stats(self, it: QvdFileItem) -> str:
         """Se eligió una limpieza después de calcular: sus estadísticas todavía no están."""
@@ -4274,6 +4295,115 @@ class MainWindow(QMainWindow):
             self.lbl_stage.setText("Comprobación de reglas cancelada.")
         else:
             self.lbl_stage.setText(f"Calidad: {report.summary}.")
+
+    # ---- comparar dos versiones
+
+    def _load_compare_panel(self) -> None:
+        if self._is_busy():
+            return
+        it = self._current_item()
+        tables: list[consultas.Table] = []
+        try:
+            tables = consultas.make_tables([i.header for i in self.items])
+        except (OSError, ValueError) as exc:  # el archivo se movió o se dañó después de agregarlo
+            self._log_message("No se pudo leer el archivo", cqvd.describe_error(exc), registro.ERROR)
+        self.compare_panel.load(tables, it.path if it is not None else None)
+
+    def _start_compare(self, title: str, done: Callable[[Any], str], failed: Callable[[str], None], func: Callable[..., Any]) -> None:
+        """`done` recibe el resultado, lo muestra y devuelve cómo contarlo; `failed`, el error."""
+        self._show_status("Procesando", f"{title}...")
+        self._set_state(self.progress_bar, "estado", "")
+        self.progress_bar.setRange(0, 0)  # no se puede saber cuánto falta
+        self._stop_delim_scan()
+        self._compare_done, self._compare_failed = done, failed
+        worker = CompareWorker(func)
+        self._detect_worker = worker
+        self._detect_task = self.log.begin("Comparar versiones", title, [("query", title)])
+        self._detect_task.start_step("query")
+        self.txt_log.refresh()
+        worker.progress.connect(self._on_query_progress)
+        worker.finished_task.connect(self._on_compare_finished)
+        self._update_action_buttons(detecting=True)
+        worker.start()
+
+    def _run_compare(self) -> None:
+        self._reload_changed()
+        panel = self.compare_panel
+        if self._is_busy() or panel.problem():
+            return
+        old, new, key, fields = panel.choice()
+        stamps = [self._scan_key(p) for p in (old, new)]
+
+        def done(res: comparador.Comparison) -> str:
+            self._compare_stamps = stamps
+            panel.show_result(res)
+            c = res.counts
+            return (f"{_plural('{n} fila(s) cambiada(s)', c[comparador.CHANGED])}, {_plural('{n} nueva(s)', c[comparador.NEW])} y "
+                    f"{_plural('{n} eliminada(s)', c[comparador.REMOVED])}.")
+
+        self._start_compare(f"Comparando {old.name} con {new.name}", done, panel.show_failure,
+                            lambda cancel, report: comparador.compare(old, new, key, fields, cancel, report))
+
+    def _export_differences(self) -> None:
+        panel, res = self.compare_panel, self.compare_panel.result
+        if self._is_busy() or res is None:
+            return
+        if [self._scan_key(p) for p in (res.old, res.new)] != self._compare_stamps:
+            panel.show_message("Uno de los archivos cambió en el disco desde que se comparó. Volvé a comparar.", "aviso")
+            return
+        dialog = ExportDialog(self)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        whole = dialog.rb_rows.isChecked()
+        kinds = {k: v for k, v in SAVE_FILTERS.items() if v != ".duckdb"}
+        path = self.query_panel._ask_path("Exportar diferencias", f"{res.new.stem}_diferencias.csv", {
+            k: kinds[k] for k in sorted(kinds, key=lambda k: kinds[k] != ".csv")})
+        if path is None:
+            return
+        opts = {}
+        if consultas.output_kind(path)[0] == "csv":
+            try:
+                opts = {"csv_sep": self._resolve_selected_csv_sep(), "csv_quoting": self.cmb_csv_quoting.currentData() or "needed"}
+            except ValueError as exc:
+                QMessageBox.warning(self, "Separador CSV inválido", str(exc))
+                return
+
+        def done(saved: consultas.Exported) -> str:
+            text = f"{saved.path.name}: {cqvd.format_number(saved.rows)} filas, {cqvd._format_size(saved.size)}."
+            panel.show_message(f"Se guardó {text}\nEstá en {saved.path.parent}", "ok")
+            return text
+
+        self._start_compare(f"Exportando a {path.name}", done, lambda error: panel.show_message(error, "error"),
+                            lambda cancel, report: comparador.export(res, path, whole, cancel, report, **opts))
+
+    def _on_compare_finished(self, result: Any, error: str, cancelled: bool) -> None:
+        self._release_detect_worker()
+        task, self._detect_task = self._detect_task, None
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        text = ""
+        if not cancelled and not error and not self._closing:
+            text = self._compare_done(result)
+        if task is not None:
+            if error:
+                task.note(error, registro.ERROR, without_values="(el detalle puede mostrar un valor de la clave)")
+            elif not cancelled:
+                task.end_step("query", registro.OK, text)
+        self._finish_task(task, cancelled, bool(error), "Terminado sin errores")
+        if self._closing:
+            self.close()
+            return
+        self._update_action_buttons()
+        self._refresh_extra_views()
+        self._reset_status()
+        if not self._delim_stopped:
+            self._schedule_delim_scan()
+        if self._estimated is None:
+            self._schedule_estimate()
+        if error:
+            self._compare_failed(error)
+        self.lbl_header_badge.setText("Cancelado" if cancelled else "Con errores" if error else "Completado")
+        self.lbl_stage.setText("Comparación cancelada." if cancelled else "No se pudo terminar la comparación." if error else text)
 
     # ---- filas de ejemplo de Calidad y de Filtrar
 
@@ -5700,7 +5830,7 @@ class MainWindow(QMainWindow):
             self._closing
             or self._delim_stopped
             or (self._worker is not None and self._worker.isRunning())
-            or isinstance(self._detect_worker, (StatsWorker, CountWorker, QualityWorker))
+            or isinstance(self._detect_worker, (StatsWorker, CountWorker, QualityWorker, CompareWorker))
         ):
             self._update_delim_check()
             return
@@ -5981,6 +6111,7 @@ class MainWindow(QMainWindow):
         self.btn_compare.setEnabled(not busy and it is not None)
         self._show_filter_status()
         self._show_quality_status(busy)
+        self.compare_panel.set_busy(busy)
         self._sync_review_button(busy)
         if busy:
             for btn in (self.btn_count, self.btn_count_output, self.btn_clear_filter, self.btn_add_condition):
@@ -6239,6 +6370,8 @@ class MainWindow(QMainWindow):
                 if isinstance(self._detect_worker, CountWorker)
                 else "Cancelando la comprobación de las reglas..."
                 if isinstance(self._detect_worker, QualityWorker)
+                else "Cancelando la comparación..."
+                if isinstance(self._detect_worker, CompareWorker)
                 else "Cancelando la consulta..."
                 if isinstance(self._detect_worker, QueryWorker)
                 else "Cancelando la autodetección...",

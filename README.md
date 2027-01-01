@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 1.6.1** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.7.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
 
@@ -34,6 +34,7 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Recetas y automatización:** una receta (`.receta.json`) guarda los archivos, los campos, los filtros y las opciones de salida. Se repite desde la ventana o con `--recipe`, también desde una tarea programada. Si a un QVD le falta un campo de la receta, no se convierte y se avisa.
 - **Solo lo que cambió y constancia:** `--only-changed` omite los QVD que siguen iguales; `--receipt` deja una constancia por salida, con SHA-256, filas, filtros y nivel de verificación.
 - **Reglas de calidad:** qué tiene que cumplir cada campo (no está vacío, no se repite, está entre dos valores, está en una lista, tiene cierto largo…), con cuántas filas no cumplen, ejemplos e informe HTML. Distingue errores de avisos, y las reglas se guardan en la receta.
+- **Comparar dos versiones de un archivo (en la aplicación):** por una clave de uno o varios campos, dice qué filas son nuevas, cuáles se eliminaron y qué valores cambiaron, antes y después. Avisa si la clave se repite o si un campo cambió de tipo, y exporta todas las diferencias a CSV o Parquet.
 - **Gráficos, comparación e información técnica:** distribución y valores más frecuentes de cada campo, diferencias de estadísticas entre dos archivos, y origen y peso de cada campo del QVD.
 - **Estadísticas y vista previa sin convertir:** distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada campo, con exportación a CSV o HTML, y las primeras 100 filas del original o de la salida, con los campos, nombres y filtros elegidos. También estima el tamaño de la salida y avisa si puede no entrar en el disco.
 - **Registro de ejecución:** pasos, tiempos, avisos y errores de cada tarea, con avance en vivo; se puede copiar o guardar.
@@ -64,6 +65,8 @@ ConversorQVD/
 ├── dialogos.py                # Ventana «Cambiar campo»
 ├── calidad.py                 # Reglas de calidad: comprobación, sugerencias e informe
 ├── panel_calidad.py           # Panel de la vista Calidad
+├── comparador.py              # Diferencias entre dos versiones de un QVD, por clave
+├── panel_comparar.py          # Panel de la vista Comparar
 ├── graficos.py                # Histograma y valores más frecuentes
 ├── ventanas_datos.py          # Gráficos, comparación e información técnica
 ├── consultas.py               # Consultas SQL sobre los QVD, cruces y exportación

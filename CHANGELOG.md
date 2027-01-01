@@ -1,5 +1,14 @@
 # Cambios de ConversorQVD
 
+## 1.7.0 (01/01/2027)
+
+- **Comparar dos versiones de un archivo:** en **Explorar → Comparar** elegís el QVD de antes, el de ahora y la clave, uno o varios campos que identifican a cada fila. Muestra cuántas filas son nuevas, se eliminaron, cambiaron o siguen iguales, y cada valor antes y después. Se comparan todas las filas de los originales, sin filtros ni limpiezas.
+- **Qué campos cambiaron:** con cuántas filas en cada uno. Un clic deja a la vista solo sus cambios. También dice qué campos están en una sola de las versiones.
+- **Si la clave se repite, avisa:** no compara, explica en qué archivo se repite y da un ejemplo.
+- **El formato no cuenta como cambio:** si un campo pasó de número a texto, `5,50` y `5.5` son el mismo valor; también una fecha y su texto. El cambio de tipo se avisa.
+- **Exportar diferencias…:** guarda todas en CSV o Parquet, con un renglón por cada valor que cambió o uno por fila con cada campo antes y después.
+- **Recorrido guiado:** un paso nuevo muestra cómo comparar.
+
 ## 1.6.1 (01/01/2027)
 
 - **Consultas con valores al azar, la hora actual o `LIMIT`:** se guarda el mismo resultado que viste, también al convertir a una base o al exportar. Antes la consulta se ejecutaba otra vez y podía dar algo distinto. Para eso, al ejecutarla se reserva el resultado completo en una carpeta temporal: si es muy grande, tarda más en aparecer. Se borra al ejecutar otra consulta o al cerrar.

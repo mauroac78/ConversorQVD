@@ -500,6 +500,23 @@ guardar(w, "28_consulta_resultado", [
 restaurar(w, real)
 w.close()
 
+# 31 · Comparar dos versiones
+ventas = ejemplo.create(DATOS)[0]
+w = t.ventana(W / "out31", ejemplo.create_previous(DATOS), ventas)
+w.resize(1260, 840)
+w.tbl_files.selectRow(1)
+ver(w, gui.COMPARE_VIEW)
+comparar = w.compare_panel
+comparar.set_choice(w.items[0].header.path, w.items[1].header.path, ["NRO_VENTA"])
+comparar.btn_compare.click()
+t.esperar(lambda: not w._is_busy())
+pausa()
+guardar(w, "31_comparar", [
+    w.view_buttons[gui.COMPARE_VIEW], union(w, comparar.cmb_old, comparar.cmb_new), comparar.btn_key, comparar.btn_fields,
+    comparar.btn_compare, comparar.cards_box, comparar.rows_view.table, comparar.bars.buttons()[0], comparar.btn_export,
+])
+w.close()
+
 # 29 y 30 · Recorrido guiado
 w = t.ventana(W / "out29")
 gui.recorrido.Overlay.DURATION = 0
