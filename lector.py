@@ -19,6 +19,7 @@ import struct
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from xml.parsers import expat
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Optional
 
 import numpy as np
@@ -66,6 +67,7 @@ class QvdHeader:
     record_offset: int            # Offset absoluto donde comienza la tabla de registros
     symbol_base_offset: int       # Offset absoluto donde comienzan las tablas de símbolos
     fields: list[QvdFieldHeader]
+    notices: tuple[str, ...] = ()  # lo que tiene de raro y conviene saber, aunque se pueda leer
 
 
 @dataclass
@@ -154,6 +156,36 @@ def read_header_xml(path: Path) -> bytes:
                 raise QvdCorruptError(f"Cabecera XML inesperadamente grande (>64 MiB) en {path}")
 
 
+def parse_header_xml(path: Path, raw: bytes) -> ET.Element:
+    """El XML de la cabecera. Un QVD no declara tipos ni entidades: uno que lo hace puede agotar la memoria al leerlo."""
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        if "<!DOCTYPE" in text:  # puede ser parte de un comentario: lo decide el intérprete, antes de expandir nada
+            def refuse(*_args: Any) -> None:
+                raise QvdCorruptError(f"La cabecera de {path.name} declara tipos o entidades XML, que un QVD no usa. No se lee por seguridad.")
+
+            parser = expat.ParserCreate()
+            parser.StartDoctypeDeclHandler = refuse
+            parser.Parse(text.encode("utf-8"), True)
+        return ET.fromstring(text)
+    except (ET.ParseError, expat.ExpatError) as exc:
+        raise QvdCorruptError(f"Cabecera XML inválida en {path}: {exc}") from exc
+
+
+def _unique_names(names: list[str]) -> list[str]:
+    """Los mismos nombres; al que se repite se le agrega _2, _3…, sin chocar con otro campo."""
+    taken, out = set(names), []
+    for name in names:
+        new, n = name, 2
+        while new in out:
+            new = f"{name}_{n}"
+            if new in taken:
+                new = name
+            n += 1
+        out.append(new)
+    return out
+
+
 def parse_qvd_header(path: Path) -> QvdHeader:
     """Lee la cabecera XML terminada en byte NUL (\x00) del archivo QVD.
 
@@ -168,10 +200,7 @@ def parse_qvd_header(path: Path) -> QvdHeader:
 
     # Inmediatamente después del \x00 comienzan las tablas de símbolos (offset base 0 en XML).
     symbol_base_offset = len(hdr_bytes) + 1
-    try:
-        root = ET.fromstring(hdr_bytes.decode("utf-8", errors="replace"))
-    except ET.ParseError as exc:
-        raise QvdCorruptError(f"Cabecera XML inválida en {path}: {exc}") from exc
+    root = parse_header_xml(path, hdr_bytes)
 
     # Si <Compression> trae algún método, abortamos de forma explícita para no leer basura.
     compression = _xml_text(root, "Compression", "")
@@ -222,7 +251,21 @@ def parse_qvd_header(path: Path) -> QvdHeader:
             f"{path.name} está incompleto: mide {file_size} bytes y la cabecera declara al menos {expected_size}."
         )
 
+    notices = []
+    unique = _unique_names([f.name for f in fields])
+    repeated = [f"{new} (antes {f.name})" for f, new in zip(fields, unique) if f.name != new]
+    if repeated:
+        fields = [replace(f, name=new) for f, new in zip(fields, unique)]
+        notices.append(f"El QVD tiene campos con el mismo nombre. Se les cambió el nombre a: {', '.join(repeated)}.")
+    extra = file_size - expected_size
+    if extra:
+        rows = f", lo que ocuparían {extra // record_byte_size} filas" if record_byte_size and extra >= record_byte_size else ""
+        notices.append(
+            f"El archivo sigue {extra} bytes después de la última fila que declara{rows}. Se leen solo las {no_of_records} declaradas: "
+            "compará la cantidad con la de QlikView."
+        )
     return QvdHeader(
+        notices=tuple(notices),
         path=path,
         file_size=file_size,
         table_name=table_name,

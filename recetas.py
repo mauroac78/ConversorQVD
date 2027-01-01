@@ -89,11 +89,13 @@ class Recipe:
     csv_sep: str = ";"
     csv_compression: str = "none"
     csv_quoting: str = "needed"
+    csv_extras: tuple[str, ...] = ()  # de escritores.CSV_EXTRAS
     verify: bool = True
     verify_full: bool = False
     profile: bool = True
     only_changed: bool = False
     receipt: bool = False
+    include_values: bool = False  # valores de los datos en el registro, el reporte y la constancia
     database: str = ""  # nombre de la base, si el formato es DuckDB
 
     def match(self, qvd: Path) -> Optional[FileRecipe]:
@@ -133,7 +135,7 @@ class Recipe:
 
 def to_dict(recipe: Recipe) -> dict[str, Any]:
     files = []
-    keys = {es: en for es, en in _OUTPUT_KEYS.items() if en != "database" or recipe.database}
+    keys = {es: en for es, en in _OUTPUT_KEYS.items() if en not in _OPTIONAL or getattr(recipe, en)}
     for f in recipe.files:
         item: dict[str, Any] = {"archivo": f.name, "ruta": f.path, "campos": f.fields}
         item["exportar"] = "todos" if f.export is None else f.export
@@ -221,8 +223,9 @@ _OUTPUT_KEYS = {
     "carpeta": "output_dir", "formato": "output_format", "compresion_parquet": "compression", "separador": "csv_sep",
     "compresion_csv": "csv_compression", "comillas": "csv_quoting", "verificar": "verify",
     "verificar_todas_las_filas": "verify_full", "perfilar": "profile", "solo_si_cambio": "only_changed",
-    "constancia": "receipt", "base": "database",
+    "constancia": "receipt", "base": "database", "opciones_csv": "csv_extras", "incluir_valores": "include_values",
 }
+_OPTIONAL = ("database", "csv_extras", "include_values")  # se escriben solo si se usan: las versiones anteriores no las conocen
 _CHOICES = {
     "formato": (*cqvd.VALID_FORMATS, cqvd.DATABASE), "compresion_parquet": cqvd.VALID_COMPRESSIONS,
     "compresion_csv": cqvd.VALID_CSV_COMPRESSIONS, "comillas": cqvd.VALID_CSV_QUOTING,
@@ -333,6 +336,11 @@ def from_dict(data: Any) -> Recipe:
     defaults = Recipe("")
     options = {}
     for es, en in _OUTPUT_KEYS.items():
+        if en == "csv_extras":
+            options[en] = tuple(n for n in cqvd.escritores.CSV_EXTRAS if n in _names(out, es))
+            if len(options[en]) != len(set(_names(out, es))):
+                raise RecipeError(f"«{es}» admite {', '.join(cqvd.escritores.CSV_EXTRAS)}.")
+            continue
         base = getattr(defaults, en)
         options[en] = _typed(out, es, type(base), base)
         if es in _CHOICES and options[en] not in _CHOICES[es]:

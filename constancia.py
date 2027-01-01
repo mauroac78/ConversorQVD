@@ -13,6 +13,7 @@ import datetime
 import hashlib
 import json
 import os
+import secrets
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -60,6 +61,32 @@ def read(path: Path) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+# Partes del pedido que llevan valores de los datos: con qué se compara en un filtro, qué se reemplaza en una limpieza.
+_WITH_VALUES = ("filtro", "limpieza")
+
+
+def _seal(part: Any, salt: str) -> dict[str, str]:
+    """Huella de esa parte. Es lenta a propósito, para que no convenga adivinar un DNI o una fecha probando todos."""
+    text = json.dumps(part, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return {"sal": salt, "huella": hashlib.pbkdf2_hmac("sha256", text, salt.encode(), 200_000).hex()}
+
+
+def sealed(request: dict[str, Any]) -> dict[str, Any]:
+    """El pedido sin valores: se puede saber si cambió, pero no cuáles son."""
+    return {k: _seal(v, secrets.token_hex(16)) if k in _WITH_VALUES and v else v for k, v in request.items()}
+
+
+def same_request(saved: Any, request: dict[str, Any]) -> bool:
+    now = json.loads(json.dumps(request))  # se compara como quedó guardado: en JSON las tuplas son listas
+    if not isinstance(saved, dict) or saved.keys() != now.keys():
+        return False
+    for key, part in saved.items():
+        hidden = key in _WITH_VALUES and isinstance(part, dict) and part.keys() == {"sal", "huella"}
+        if part != (_seal(now[key], part["sal"]) if hidden and now[key] else now[key]):
+            return False
+    return True
+
+
 def is_current(
     path: Optional[Path], source: Path, output: Path, request: dict[str, Any], levels: list[str], level: str,
     on_block: Callable[[float], None] = lambda _f: None,
@@ -79,8 +106,7 @@ def is_current(
             and data["origen"]["modificado_ns"] == stat.st_mtime_ns
             and data["salida"]["bytes"] == output.stat().st_size
             and data["salida"]["archivo"] == output.name
-            # Se compara como quedó guardado: en JSON las tuplas son listas.
-            and data["pedido"] == json.loads(json.dumps(request))
+            and same_request(data["pedido"], request)
             and data["verificacion"]["estado"] != "FAIL"
             and levels.index(data["verificacion"]["nivel"]) >= levels.index(level)
             and data["origen"]["sha256"] == sha256(source, on_block)

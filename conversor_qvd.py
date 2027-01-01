@@ -110,7 +110,7 @@ class ParallelPlan:
             else "limpieza HTML en 1 núcleo"
         )
         hilos = "1 hilo" if self.zip_threads == 1 else f"{self.zip_threads} hilos"
-        return f"{self.workers} de {self.cpus} núcleos lógicos: compresión ZIP en {hilos}, {limpieza}"
+        return f"{self.workers} de {self.cpus} núcleos lógicos: compresión en {hilos}, {limpieza}"
 
 
 def plan_parallelism(workers: Optional[int] = None) -> ParallelPlan:
@@ -1089,6 +1089,12 @@ def _open_csv_bytes(csv_path: Path, comp: str, inner_name: str) -> Iterator[Any]
         raise ValueError(f"Compresión CSV no soportada para verificar: {comp}")
 
 
+def _quoted_cells(line: str, delimiter: str) -> list[bool]:
+    """Qué celdas de un renglón van entre comillas: así se escribe un texto vacío, y sin comillas un nulo."""
+    d = re.escape(delimiter)
+    return [m[1].startswith('"') for m in re.finditer(rf'(?:^|{d})("(?:[^"]|"")*"|[^{d}"]*)', line.rstrip("\r\n"))]
+
+
 def _scan_csv_rows(
     stream: Any, wanted: list[int], check: Optional[Callable[[], None]] = None, block_size: int = 1 << 19
 ) -> tuple[int, dict[int, bytes]]:
@@ -1125,8 +1131,14 @@ def _scan_csv_rows(
     return row, found
 
 
-def _csv_value_matches(qvd_val: Any, csv_str: str) -> bool:
+def _csv_value_matches(qvd_val: Any, csv_str: str, extras: Iterable[str] = ()) -> bool:
     """Compara un valor decodificado del QVD contra la celda serializada en texto CSV."""
+    if extras and isinstance(qvd_val, float) and escritores.DECIMAL_COMMA in extras:
+        if "." in csv_str:
+            return False
+        csv_str = csv_str.replace(",", ".")
+    if extras and isinstance(qvd_val, str) and escritores.SAFE_FORMULAS in extras:
+        qvd_val = escritores.protect_text(qvd_val)
     if qvd_val is None:
         return csv_str == ""
     if isinstance(qvd_val, bool):
@@ -1168,6 +1180,7 @@ def verify_csv_vs_qvd(
     check: Optional[Callable[[], None]] = None,
     carried: Optional[dict[str, np.ndarray]] = None,
     marks: Optional[dict[str, np.ndarray]] = None,
+    extras: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Verifica encabezado, estructura con saltos de línea y valores del CSV contra el QVD."""
     marks = marks or {}
@@ -1177,148 +1190,109 @@ def verify_csv_vs_qvd(
     clean_set = limpieza.specs(clean_html_cols)
 
     expected_names = [*_output_names(cols, clean_set, hidden), *marks]
+    if escritores.SAFE_FORMULAS in extras:
+        expected_names = [escritores.protect_text(n) for n in expected_names]
+    n_records = header.no_of_records if rows is None else len(rows)
+    # Se cuentan todas las filas, y se interpretan el encabezado y las de la muestra: comienzo, centro y final.
+    sample = _sample_indices(n_records, max_samples)
+    with _open_csv_bytes(csv_path, comp, inner_csv_name) as stream:
+        row_count, found = _scan_csv_rows(stream, [0, *(i + 1 for i in sample)], check)
+    row_count -= 1  # el encabezado
+    if 0 not in found:
+        raise AssertionError(f"El archivo CSV {csv_path.name} está vacío (sin encabezado).")
+    texts = [found[k].decode("utf-8-sig" if k == 0 else "utf-8") for k in sorted(found)]
+    del found
 
-    zf: Optional[zipfile.ZipFile] = None
-    raw_stream: Any = None
-    text_stream: Any = None
+    def cells(text: str) -> list[str]:
+        return next(csv.reader([text], delimiter=delim, quotechar='"', doublequote=True), [])
 
-    try:
-        n_records = header.no_of_records if rows is None else len(rows)
-        full_scan = n_records <= 200_000
-        if not full_scan:
-            pass  # se recorre en binario, más abajo
-        elif comp == "none":
-            text_stream = csv_path.open("r", encoding="utf-8-sig", newline="")
-        elif comp == "gzip":
-            text_stream = gzip.open(csv_path, "rt", encoding="utf-8-sig", newline="")
-        elif comp == "zip":
-            zf = zipfile.ZipFile(csv_path, "r")
-            raw_stream = zf.open(inner_csv_name, "r")
-            text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8-sig", newline="")
-        elif comp == "zstd":
-            raw_stream = pa.CompressedInputStream(str(csv_path), "zstd")
-            text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8-sig", newline="")
-        else:
-            raise ValueError(f"Compresión CSV no soportada para verificar: {csv_compression}")
+    csv_header = cells(texts[0])
+    if csv_header != expected_names:
+        raise AssertionError(
+            f"Columnas distintas en {csv_path.name}: CSV={csv_header}, Esperadas={expected_names}"
+        )
 
-        # Hasta 200.000 filas se interpreta el archivo entero. En los más grandes se cuentan todas las filas, pero se
-        # interpretan solo las de la muestra: las dos formas miran el comienzo, el centro y el final.
-        sample = _sample_indices(n_records, max_samples)
-        row_count = 0
-        if full_scan:
-            reader = csv.reader(text_stream, delimiter=delim, quotechar='"', doublequote=True)
-        else:
-            with _open_csv_bytes(csv_path, comp, inner_csv_name) as stream:
-                row_count, found = _scan_csv_rows(stream, [0, *(i + 1 for i in sample)], check)
-            row_count -= 1  # el encabezado
-            text = (found[k].decode("utf-8-sig" if k == 0 else "utf-8") for k in sorted(found))
-            reader = csv.reader(text, delimiter=delim, quotechar='"', doublequote=True)
-        try:
-            csv_header = next(reader)
-        except StopIteration as exc:
-            raise AssertionError(f"El archivo CSV {csv_path.name} está vacío (sin encabezado).") from exc
+    if n_records == 0:
+        if row_count != 0:
+            raise AssertionError(f"Se esperaban 0 filas en {csv_path.name} y hay {row_count}.")
+        return {
+            "status": "OK",
+            "parquet_rows": 0,
+            "output_rows": 0,
+            "checked_rows": 0,
+            "mismatches": 0,
+            "details": [],
+        }
 
-        if csv_header != expected_names:
-            raise AssertionError(
-                f"Columnas distintas en {csv_path.name}: CSV={csv_header}, Esperadas={expected_names}"
-            )
+    if row_count != n_records:
+        raise AssertionError(
+            f"Cantidad de filas distinta en {csv_path.name}: CSV={row_count}, QVD={n_records}"
+        )
 
-        if n_records == 0:
-            extra_rows = sum(1 for _ in reader)
-            if extra_rows != 0:
-                raise AssertionError(f"Se esperaban 0 filas en {csv_path.name} y hay {extra_rows}.")
-            return {
-                "status": "OK",
-                "parquet_rows": 0,
-                "output_rows": 0,
-                "checked_rows": 0,
-                "mismatches": 0,
-                "details": [],
-            }
+    mismatches = 0
+    details: list[str] = []
+    checked = 0
+    rec_sz = header.record_byte_size
+    rec_off = header.record_offset
 
-        if not full_scan and row_count != n_records:
-            raise AssertionError(
-                f"Cantidad de filas distinta en {csv_path.name}: CSV={row_count}, QVD={n_records}"
-            )
-        sample_set = set(sample)
+    for idx_r, text in zip(sample, texts[1:]):
+        csv_row = cells(text)
+        quoted: list[bool] = []
 
-        mismatches = 0
-        details: list[str] = []
-        checked = 0
-        rec_sz = header.record_byte_size
-        rec_off = header.record_offset
+        def matches(value: Any, pos: int) -> bool:
+            cell = csv_row[pos]
+            if cell == "" and (value is None or value == ""):
+                quoted[:] = quoted or _quoted_cells(text, delim)
+                return quoted[pos] == (value == "")
+            return _csv_value_matches(value, cell, extras)
 
-        for idx_r, csv_row in enumerate(reader) if full_scan else zip(sample, reader):
-            row_count += full_scan
-            if idx_r in sample_set:
-                checked += 1
-                if not csv_row and len(expected_names) == 1:
-                    csv_row = [""]  # con un solo campo, un nulo es una línea vacía
-                if len(csv_row) != len(expected_names):
+        checked += 1
+        if not csv_row and len(expected_names) == 1:
+            csv_row = [""]  # con un solo campo, un nulo es una línea vacía
+        if len(csv_row) != len(expected_names):
+            mismatches += 1
+            if len(details) < 10:
+                details.append(
+                    f"Fila {idx_r}: cantidad de columnas CSV={len(csv_row)} != {len(expected_names)}"
+                )
+            continue
+        row_start = rec_off + (idx_r if rows is None else int(rows[idx_r])) * rec_sz
+        raw_rec = mm[row_start : row_start + rec_sz]
+        pos_c = 0
+        for col in cols:
+            qvd_val = _decode_single_symbol_at_row(col, raw_rec)
+            if col.header.name not in hidden:
+                if not matches(qvd_val, pos_c):
                     mismatches += 1
                     if len(details) < 10:
                         details.append(
-                            f"Fila {idx_r}: cantidad de columnas CSV={len(csv_row)} != {len(expected_names)}"
+                            f"Fila {idx_r}, col '{col.header.name}': QVD={qvd_val!r} vs CSV={csv_row[pos_c]!r}"
                         )
-                    continue
-                row_start = rec_off + (idx_r if rows is None else int(rows[idx_r])) * rec_sz
-                raw_rec = mm[row_start : row_start + rec_sz]
-                pos_c = 0
-                for col in cols:
-                    qvd_val = _decode_single_symbol_at_row(col, raw_rec)
-                    if col.header.name not in hidden:
-                        if not _csv_value_matches(qvd_val, csv_row[pos_c]):
-                            mismatches += 1
-                            if len(details) < 10:
-                                details.append(
-                                    f"Fila {idx_r}, col '{col.header.name}': QVD={qvd_val!r} vs CSV={csv_row[pos_c]!r}"
-                                )
-                        pos_c += 1
-                    if col.header.name in clean_set:
-                        exp_clean = limpieza.limpiar(_carried_value(col, idx_r, carried, qvd_val), clean_set[col.header.name])
-                        if not _csv_value_matches(exp_clean, csv_row[pos_c]):
-                            mismatches += 1
-                            if len(details) < 10:
-                                details.append(
-                                    f"Fila {idx_r}, col '{col.header.name}_LIMPIO': Esperado={exp_clean!r} vs CSV={csv_row[pos_c]!r}"
-                                )
-                        pos_c += 1
-                for name, mark in marks.items():
-                    if not _csv_value_matches(bool(mark[idx_r]), csv_row[pos_c]):
-                        mismatches += 1
-                        if len(details) < 10:
-                            details.append(f"Fila {idx_r}, col '{name}': Esperado={bool(mark[idx_r])} vs CSV={csv_row[pos_c]!r}")
-                    pos_c += 1
+                pos_c += 1
+            if col.header.name in clean_set:
+                exp_clean = limpieza.limpiar(_carried_value(col, idx_r, carried, qvd_val), clean_set[col.header.name])
+                if not matches(exp_clean, pos_c):
+                    mismatches += 1
+                    if len(details) < 10:
+                        details.append(
+                            f"Fila {idx_r}, col '{col.header.name}_LIMPIO': Esperado={exp_clean!r} vs CSV={csv_row[pos_c]!r}"
+                        )
+                pos_c += 1
+        for name, mark in marks.items():
+            if not matches(bool(mark[idx_r]), pos_c):
+                mismatches += 1
+                if len(details) < 10:
+                    details.append(f"Fila {idx_r}, col '{name}': Esperado={bool(mark[idx_r])} vs CSV={csv_row[pos_c]!r}")
+            pos_c += 1
 
-        if full_scan and row_count != n_records:
-            raise AssertionError(
-                f"Cantidad de filas distinta en {csv_path.name}: CSV={row_count}, QVD={n_records}"
-            )
-
-        return {
-            "status": "OK" if mismatches == 0 else "FAIL",
-            "parquet_rows": n_records,
-            "output_rows": row_count,
-            "checked_rows": checked,
-            "mismatches": mismatches,
-            "details": details,
-        }
-    finally:
-        if text_stream is not None:
-            try:
-                text_stream.close()
-            except Exception:
-                pass
-        if raw_stream is not None:
-            try:
-                raw_stream.close()
-            except Exception:
-                pass
-        if zf is not None:
-            try:
-                zf.close()
-            except Exception:
-                pass
+    return {
+        "status": "OK" if mismatches == 0 else "FAIL",
+        "parquet_rows": n_records,
+        "output_rows": row_count,
+        "checked_rows": checked,
+        "mismatches": mismatches,
+        "details": details,
+    }
 
 
 # ============================================================================
@@ -2229,6 +2203,8 @@ def process_qvd_file(
     save_receipt: bool = False,
     recipe_name: str = "",
     verify_full: bool = False,
+    csv_extras: Iterable[str] = (),
+    include_values: bool = False,
 ) -> dict[str, Any]:
     """Orquesta el flujo completo de un archivo QVD: cabecera, conversión (Parquet o CSV), verificación e informe.
 
@@ -2243,6 +2219,9 @@ def process_qvd_file(
     `clean_html_cols` son los campos de texto a limpiar: una lista de nombres quita el HTML, y un mapa indica las
     operaciones de cada uno (ver `limpieza.py`). Lo que no se puede convertir queda vacío y se informa en
     `clean_not_converted`.
+
+    `csv_extras` son las opciones de `escritores.CSV_EXTRAS`. El reporte y la constancia que se guardan no llevan valores
+    de los datos, salvo con `include_values`; lo que devuelve esta función los tiene siempre.
 
     `renames` cambia nombres de campos ({original: nuevo}); el resto de los argumentos usa siempre los originales.
     `dual_modes` indica, para los campos que guardan número y texto, si exportar "texto", "numero" o "ambos".
@@ -2296,11 +2275,13 @@ def process_qvd_file(
         "status": "OK",
         "inspect_only": inspect_only,
     }
+    extras = tuple(e for e in escritores.CSV_EXTRAS if e in tuple(csv_extras)) if fmt == "csv" else ()
     if fmt == "csv":
         report["csv_options"] = {
             "delimiter": normalize_csv_delimiter(csv_sep),
             "compression": csv_compression.lower(),
             "quoting": csv_quoting.lower(),
+            **({"extras": list(extras)} if extras else {}),
         }
 
     renames, dual_modes = dict(renames or {}), {k: v for k, v in (dual_modes or {}).items() if v != "texto"}
@@ -2314,7 +2295,7 @@ def process_qvd_file(
 
     request: dict[str, Any] = {
         "formato": fmt,
-        "opciones": [compression] if fmt == "parquet" else [normalize_csv_delimiter(csv_sep), csv_compression, csv_quoting],
+        "opciones": [compression] if fmt == "parquet" else [normalize_csv_delimiter(csv_sep), csv_compression, csv_quoting, *extras],
         "exportar": sorted(export_cols) if export_cols is not None else None,
         "limpiar_html": sorted(c for c, ops in clean_ops.items() if ops == limpieza.HTML),
         "detectar_html": clean_html_auto,
@@ -2380,6 +2361,10 @@ def process_qvd_file(
             f"Columnas={len(header.fields)} | RecordByteSize={header.record_byte_size}"
         )
         report["qvd_size_bytes"] = header.file_size
+        if header.notices:
+            report["header_notices"] = list(header.notices)
+            for text in header.notices:
+                print(f"[AVISO] {text}")
         report["no_of_records"] = header.no_of_records
 
         fields = header.fields
@@ -2509,7 +2494,7 @@ def process_qvd_file(
                     clean_set = {name: done_ops[source] for name, source in zip(active_clean_cols, source_names)}
                     for name, ops in clean_set.items():
                         if ops != tuple(report["clean_operations"][name]):
-                            print(f"Limpieza de {name}: {limpieza.describe(ops)}")
+                            print_values(f"Limpieza de {name}: {limpieza.describe(ops)}", f"Limpieza de {name}: (valor oculto)")
                             report.setdefault("clean_values", {})[name] = limpieza.describe(ops)
                 carried: dict[str, np.ndarray] = {}
                 if not inspect_only:
@@ -2604,6 +2589,7 @@ def process_qvd_file(
                     csv_compression=csv_compression,
                     csv_quoting=csv_quoting,
                     zip_threads=plan.zip_threads,
+                    csv_extras=extras,
                 )
 
                 try:
@@ -2699,6 +2685,7 @@ def process_qvd_file(
                             check=_check_cancel,
                             carried=carried,
                             marks=marks,
+                            extras=extras,
                         )
                     if verify_full:
                         if with_html and plan.clean_processes:
@@ -2718,11 +2705,11 @@ def process_qvd_file(
                             clean_set, hidden, {name: {} for name in active_clean_cols}, cleaner, reader=reader, carried=carried)
                         with (
                             closing(_with_marks(reader.batches(rows, chunk_rows, plain_schema, derive), schema, marks)) as expected,
-                            closing(
-                                read_output_batches(tmp_output_path, schema, fmt, csv_sep, csv_compression, inner_csv_name)
-                            ) as actual,
+                            closing(read_output_batches(
+                                tmp_output_path, escritores.csv_schema(schema, extras), fmt, csv_sep, csv_compression, inner_csv_name
+                            )) as actual,
                         ):
-                            full = compare_all_rows(expected, actual, "Parquet" if fmt == "parquet" else "CSV", _on_rows)
+                            full = compare_all_rows((escritores.csv_batch(b, extras) for b in expected), actual, "Parquet" if fmt == "parquet" else "CSV", _on_rows)
                         verification = merge_verifications(verification, full)
                     verification["level"] = verification_level(verification)
                     ver_secs = time.perf_counter() - t_ver
@@ -2794,6 +2781,7 @@ def process_qvd_file(
         # Renombrado atómico: la salida definitiva aparece solo si todas las etapas terminaron.
         escritores.replace_file(tmp_output_path, output_path)
         tmp_pending = False
+        shown = report if include_values else _without_values(report, row_filter)
         if write_receipt:
             ver = report.get("verification") or {}
             try:
@@ -2816,7 +2804,7 @@ def process_qvd_file(
                         "bytes": out_size,
                         "sha256": output_hash,
                     },
-                    "filtro": (report.get("row_filter") or {}).get("description", []),
+                    "filtro": shown.get("row_filter", {}).get("description", []),
                     "campos_no_exportados": report.get("excluded_columns", []),
                     **({"fechas_fuera_de_rango": report["bad_dates"]} if report.get("bad_dates") else {}),
                     "verificacion": {
@@ -2825,7 +2813,7 @@ def process_qvd_file(
                         "filas_comparadas": ver.get("checked_rows", 0),
                         "diferencias": ver.get("mismatches", 0),
                     },
-                    "pedido": request,
+                    "pedido": request if include_values else constancia.sealed(request),
                 })
                 report["receipt_path"] = str(receipt_path)
                 print(f"Constancia guardada en: {receipt_path}")
@@ -2836,9 +2824,10 @@ def process_qvd_file(
         report["elapsed_seconds"] = round(time.perf_counter() - t_start, 3)
         if save_report:
             rep_path = out_base / f"{final_stem}.report.json"
+            shown = report if include_values else _without_values(report, row_filter)
             try:
                 with escritores.saving(rep_path) as fp:
-                    fp.write(json.dumps(report, indent=2, ensure_ascii=False))
+                    fp.write(json.dumps(shown, indent=2, ensure_ascii=False))
                 print(f"Reporte JSON guardado en: {rep_path}")
             except OSError as exc:  # la salida ya está guardada
                 report["report_error"] = str(exc)
@@ -2862,6 +2851,30 @@ def process_qvd_file(
                 tmp_output_path.unlink(missing_ok=True)
             except OSError as exc:
                 print(f"[AVISO] No se pudo borrar el temporal {tmp_output_path}: {exc}")
+
+
+def _without_values(report: dict[str, Any], row_filter: Optional[Any]) -> dict[str, Any]:
+    """El reporte sin valores de los datos: ni los del filtro, ni los de las limpiezas, ni los de los campos."""
+    import filtros
+    import registro
+
+    out = dict(report)
+    if "row_filter" in out:
+        conditions = [{**c, **{k: registro.HIDDEN for k in ("value", "value2") if c[k]}} for c in out["row_filter"]["conditions"]]
+        out["row_filter"] = {**out["row_filter"], "conditions": conditions, "description": filtros.describe(row_filter, values=False)}
+    if "profiles" in out:
+        out["profiles"] = [{**p, "notes": registro.hide_values(p["notes"])} for p in out["profiles"]]
+    if out.get("verification"):
+        details = [registro.hide_values(f"[DIFF] {d}").removeprefix("[DIFF] ") for d in out["verification"]["details"]]
+        out["verification"] = {**out["verification"], "details": details}
+    if "clean_values" in out:
+        out["clean_values"] = dict.fromkeys(out["clean_values"], registro.HIDDEN)
+    if "clean_operations" in out:
+        out["clean_operations"] = {
+            name: [f"{op.partition('=')[0]}={registro.HIDDEN}" if "=" in op else op for op in ops]
+            for name, ops in out["clean_operations"].items()
+        }
+    return out
 
 
 def resolve_inputs(raw_inputs: list[str], recursive: bool = False) -> list[Path]:
@@ -2987,25 +3000,54 @@ def _pairs_from_args(raw: list[str], option: str, names: list[str]) -> dict[str,
     return out
 
 
-class _Tee(io.TextIOBase):
-    """Escribe en la consola y en el archivo de registro."""
+def print_values(text: str, without: Optional[str]) -> None:
+    """Muestra un renglón con valores de los datos. En el registro va `without` en su lugar, o nada si es None."""
+    out = sys.stdout
+    if getattr(out, "hides", False):
+        out.write_apart(text + "\n", "" if without is None else without + "\n")
+    else:
+        print(text)
 
-    def __init__(self, *streams: Any) -> None:
-        self._streams = [s for s in streams if s is not None]
+
+class _Tee(io.TextIOBase):
+    """Escribe en la consola y en el archivo de registro. Con `hides`, el registro no lleva valores de los datos."""
+
+    def __init__(self, console: Any, log: Any, hides: bool = False) -> None:
+        self._console, self._log, self.hides, self._line = console, log, hides, ""
 
     def write(self, text: str) -> int:
-        for s in self._streams:
-            s.write(text)
+        self.write_apart(text, text)
         return len(text)
 
+    def write_apart(self, text: str, logged: str) -> None:
+        if self._console is not None:
+            self._console.write(text)
+        if not self.hides:
+            self._log.write(logged)
+            return
+        import registro
+
+        *lines, self._line = (self._line + logged).split("\n")  # se oculta de a renglones completos
+        for line in lines:
+            self._log.write(registro.hide_values(line) + "\n")
+
+    def finish(self) -> None:
+        if self._line:
+            self.write_apart("", "\n")
+
     def flush(self) -> None:
-        for s in self._streams:
-            s.flush()
+        for s in (self._console, self._log):
+            if s is not None:
+                s.flush()
+
+
+def csv_extras_of(args: argparse.Namespace) -> tuple[str, ...]:
+    return tuple(name for name, on in ((escritores.DECIMAL_COMMA, args.csv_decimal_comma), (escritores.SAFE_FORMULAS, args.csv_safe_formulas)) if on)
 
 
 # Opciones que ya vienen en la receta: indicarlas además sería ambiguo.
 _RECIPE_OWNED = (
-    "format", "compression", "csv_sep", "csv_compression", "csv_quoting", "clean_html", "clean", "columns", "exclude_columns",
+    "format", "compression", "csv_sep", "csv_compression", "csv_quoting", "csv_decimal_comma", "csv_safe_formulas", "clean_html", "clean", "columns", "exclude_columns",
     "filter", "filter_combine", "rename", "dual", "inspect_only", "skip_verify", "skip_profile",
 )
 
@@ -3231,7 +3273,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Guardar una constancia (<salida>.constancia.json) con SHA-256, filas, filtros y nivel de verificación.",
     )
     parser.add_argument(
-        "--log", type=Path, default=None, metavar="ARCHIVO", help="Agregar todo lo que se muestra a este archivo de texto.",
+        "--log", type=Path, default=None, metavar="ARCHIVO",
+        help="Agregar todo lo que se muestra a este archivo de texto, sin los valores de los datos.",
+    )
+    parser.add_argument(
+        "--include-values", action="store_true",
+        help="Incluir valores de los datos (filtros, ejemplos, diferencias) en --log, --save-report y --receipt. Sin esto se ocultan.",
+    )
+    parser.add_argument(
+        "--csv-decimal-comma", action="store_true", help="En el CSV, escribir los decimales con coma (1234,5), como los espera Excel en español.",
+    )
+    parser.add_argument(
+        "--csv-safe-formulas", action="store_true",
+        help="En el CSV, poner un apóstrofo delante de los textos que Excel tomaría por una fórmula: los que empiezan con =, +, - o @.",
     )
     parser.add_argument(
         "--workers",
@@ -3239,7 +3293,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help=(
             "Cantidad máxima de núcleos a usar (0: todos los de la PC; 1: un solo núcleo). "
-            "Acelera la compresión ZIP y la limpieza HTML."
+            "Acelera la compresión ZIP o GZIP y la limpieza HTML."
         ),
     )
     parser.add_argument(
@@ -3270,14 +3324,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--quality-examples necesita --quality")
     if args.format == DATABASE and args.query is None:
         no_base = ("skip_existing", "only_changed", "receipt", "save_report", "inspect_only", "compression", "csv_sep",
-                   "csv_compression", "csv_quoting")
+                   "csv_compression", "csv_quoting", "csv_decimal_comma", "csv_safe_formulas", "include_values")
         extra = [n for n in no_base if getattr(args, n) != parser.get_default(n)]
         if extra:
             parser.error("con --format duckdb no se usa " + ", ".join("--" + n.replace("_", "-") for n in extra))
         if not args.inputs or args.output_dir is None or args.output_dir.suffix.lower() != ".duckdb":
             parser.error("con --format duckdb hay que indicar los archivos .qvd y, en -o, la base: por ejemplo, -o ventas.duckdb")
     if args.query is not None:
-        used = ("output_dir", "csv_sep", "csv_quoting", "compression", "recursive", "query", "log", "inputs", "recipe",
+        used = ("output_dir", "csv_sep", "csv_quoting", "csv_decimal_comma", "csv_safe_formulas", "include_values", "compression", "recursive", "query", "log", "inputs", "recipe",
                 "filter", "filter_combine")
         extra = [n for n, v in vars(args).items() if n not in used and v != parser.get_default(n)]
         if extra:
@@ -3285,7 +3339,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not args.inputs and args.recipe is None:
             parser.error("con --query hay que indicar los archivos .qvd o su carpeta, o una receta")
     if args.quality is not None:
-        used = ("recipe", "quality", "quality_examples", "log", "inputs", "recursive")
+        used = ("recipe", "quality", "quality_examples", "log", "include_values", "inputs", "recursive")
         extra = [n for n, v in vars(args).items() if n not in used and v != parser.get_default(n)]
         if args.recipe is None:
             parser.error("--quality necesita --recipe: las reglas de calidad se guardan en la receta")
@@ -3306,12 +3360,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     with log:
         log.write(f"\n##### {datetime.datetime.now():%d/%m/%Y %H:%M:%S} · ConversorQVD {__version__}\n")
-        with redirect_stdout(_Tee(sys.stdout, log)), redirect_stderr(_Tee(sys.stderr, log)):
+        out, err = (_Tee(s, log, hides=not args.include_values) for s in (sys.stdout, sys.stderr))
+        with redirect_stdout(out), redirect_stderr(err):
             try:
                 code = _run_cli(args)
             except Exception as exc:
                 print(f"[ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
                 code = 1
+        out.finish()
+        err.finish()
         log.write(f"Código de salida: {code}\n")
     return code
 
@@ -3336,10 +3393,10 @@ def _run_quality(recipe: Any, qvd_files: list[Path], out_path: Path, incomplete:
         failed = failed or report.has_errors
         print(f"\n{qvd_path.name}: {report.summary}")
         for res in report.results:
-            print(
-                f"  [{calidad.STATE_LABELS[res.state]}] {res.rule.field} {calidad.describe(res.rule, res.kind)}: "
-                f"{calidad.result_text(res, report.rows)}"
-            )
+            print_values(*(
+                f"  [{calidad.STATE_LABELS[res.state]}] {res.rule.field} {calidad.describe(res.rule, res.kind, values)}: "
+                f"{calidad.result_text(res, report.rows)}" for values in (True, False)
+            ))
     if not reports:
         print("No se comprobó ninguna regla de calidad.", file=sys.stderr)
         return 1
@@ -3395,6 +3452,8 @@ def _run_cli(args: argparse.Namespace) -> int:
             return 2
         args.format, args.compression, args.csv_sep = recipe.output_format, recipe.compression, recipe.csv_sep
         args.csv_compression, args.csv_quoting = recipe.csv_compression, recipe.csv_quoting
+        args.csv_decimal_comma, args.csv_safe_formulas = (name in recipe.csv_extras for name in escritores.CSV_EXTRAS)
+        args.include_values = args.include_values or recipe.include_values
         args.skip_verify, args.skip_profile = not (recipe.verify or args.verify_full), not recipe.profile
         args.verify_full = args.verify_full or recipe.verify_full
         args.only_changed = args.only_changed or recipe.only_changed
@@ -3565,6 +3624,8 @@ def _run_cli(args: argparse.Namespace) -> int:
                 csv_sep=csv_sep,
                 csv_compression=csv_compression,
                 csv_quoting=csv_quoting,
+                csv_extras=csv_extras_of(args),
+                include_values=args.include_values,
                 output_stem=output_stem,
                 workers=args.workers,
                 recipe_name=recipe.name if recipe is not None else "",

@@ -16,7 +16,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 import duckdb
 import numpy as np
@@ -361,6 +361,7 @@ def _reject_repeated(con: duckdb.DuckDBPyConnection, table: str, name: str, keys
 def export(
     res: Comparison, path: Path, whole_rows: bool = False, cancel: Optional[threading.Event] = None,
     progress: Optional[Progress] = None, compression: str = "zstd", csv_sep: str = ";", csv_quoting: str = "needed",
+    csv_extras: Iterable[str] = (),
 ) -> consultas.Exported:
     """Guarda todas las diferencias.
 
@@ -379,7 +380,7 @@ def export(
         schema = _export_schema(res, a, b, whole_rows)
         inner = path.name[: -len(".zip")] + ".csv" if csv_compression == "zip" else path.name
         writer = escritores.open_writer(partial, schema, kind, compression, inner, csv_sep, csv_compression, csv_quoting,
-                                        zip_threads=cqvd.plan_parallelism().zip_threads)
+                                        zip_threads=cqvd.plan_parallelism().zip_threads, csv_extras=csv_extras)
         rows, done, total = 0, 0, len(res.changed_new) + len(res.added) + len(res.removed)
         try:
             for state, old_rows, new_rows in ((CHANGED, res.changed_old, res.changed_new), (NEW, None, res.added), (REMOVED, res.removed, None)):

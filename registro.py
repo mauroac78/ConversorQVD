@@ -44,8 +44,9 @@ def format_secs(secs: float) -> str:
 
 HIDDEN = "(oculto)"
 _LISTED = re.compile(r"\b(valores|símbolos|rango)=\[.*\]")
+_CLEANING = re.compile(r"(vacíos con|el resto) «.*»|(atípicos (?:vacíos|al límite)) \(entre [^()]*\)")
 _DIFF = re.compile(r"^(\s*\[DIFF\] Fila \d+, col .*?': ).*")
-_FILTER = re.compile(r"^(Filtro de filas: ).*")
+_FILTER = re.compile(r"^(Filtro de [^:]+: ).*")
 _ERROR_LINE = re.compile(r"^\[ERROR|^Detalle técnico|(Error|Exception|ArrowInvalid)\b.*:")
 # Errores que pueden citar datos o la consulta: los de DuckDB, los de PyArrow y los que explica la aplicación.
 _DATA_ERROR = re.compile(
@@ -73,6 +74,7 @@ def hide_values(text: str) -> str:
     out = []
     for line in text.split("\n"):
         line = _LISTED.sub(rf"\1={HIDDEN}", line)
+        line = _CLEANING.sub(lambda m: f"{m[1] or m[2]} {HIDDEN}", line)
         line = _DIFF.sub(rf"\1{HIDDEN}", line)
         line = _FILTER.sub(rf"\1{HIDDEN}", line)
         if _ERROR_LINE.search(line):

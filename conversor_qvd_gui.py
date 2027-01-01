@@ -1357,6 +1357,8 @@ class BatchWorker(QThread):
                 csv_sep=options["csv_sep"],
                 csv_compression=options["csv_compression"],
                 csv_quoting=options["csv_quoting"],
+                csv_extras=options["csv_extras"],
+                include_values=options["include_values"],
                 output_stem=item.get("output_stem"),
                 export_cols=item.get("export_cols"),
                 row_filter=item.get("row_filter"),
@@ -1401,7 +1403,7 @@ class BatchWorker(QThread):
 
         extra = {"compression": options["compression"]}
         if options["output_format"] == "csv":
-            extra = {"csv_sep": options["csv_sep"], "csv_quoting": options["csv_quoting"]}
+            extra = {k: options[k] for k in ("csv_sep", "csv_quoting", "csv_extras")}
         try:
             done = consultas.export(
                 consultas.make_tables(item["paths"], item["row_filters"]), item["sql"], path, self.cancel_event, report,
@@ -2708,7 +2710,7 @@ class MainWindow(QMainWindow):
         page = self.convert_page = ConvertPage()
         for name in (
             "btn_out_clear", "btn_out_dir", "btn_scan_ctl", "btn_use_sep", "chk_only_changed", "chk_profile",
-            "chk_receipt", "chk_save_report", "chk_skip_existing", "chk_verify", "chk_verify_full",
+            "chk_receipt", "chk_save_report", "chk_values", "chk_decimal_comma", "chk_safe_formulas", "chk_skip_existing", "chk_verify", "chk_verify_full",
             "cmb_compression", "cmb_csv_compression", "cmb_csv_quoting", "cmb_csv_sep", "cmb_format",
             "lbl_estimate", "lbl_sep_check", "lbl_sep_error", "txt_csv_sep_custom", "txt_out_dir", "w_csv_check",
             "w_csv_opts", "w_csv_opts2", "w_parquet_opts", "tbl_plan",
@@ -4042,7 +4044,7 @@ class MainWindow(QMainWindow):
             name, [it.to_recipe() for it in self.items if it.included], os.path.abspath(folder) if folder else "",
             verify=self.chk_verify.isChecked(), verify_full=self.chk_verify_full.isChecked(),
             profile=self.chk_profile.isChecked(), only_changed=self.chk_only_changed.isChecked() and not base,
-            receipt=self.chk_receipt.isChecked() and not base, **out,
+            receipt=self.chk_receipt.isChecked() and not base, include_values=self.chk_values.isChecked() and not base, **out,
         )
 
     def _save_recipe_as(self) -> None:
@@ -4155,6 +4157,8 @@ class MainWindow(QMainWindow):
         for box, on in (
             (self.chk_verify, recipe.verify), (self.chk_verify_full, recipe.verify_full), (self.chk_profile, recipe.profile),
             (self.chk_skip_existing, False), (self.chk_only_changed, recipe.only_changed), (self.chk_receipt, recipe.receipt),
+            (self.chk_values, recipe.include_values),
+            *((box, name in recipe.csv_extras) for box, name in zip((self.chk_decimal_comma, self.chk_safe_formulas), escritores.CSV_EXTRAS)),
         ):
             box.setChecked(on)
 
@@ -4367,7 +4371,7 @@ class MainWindow(QMainWindow):
         options = {"csv_sep": ";", "csv_quoting": "needed"}
         if path.suffix.lower() == ".csv":
             try:
-                options = {"csv_sep": self._resolve_selected_csv_sep(), "csv_quoting": self.cmb_csv_quoting.currentData() or "needed"}
+                options = self._csv_options()
             except ValueError as exc:
                 QMessageBox.warning(self, "Separador CSV inválido", str(exc))
                 return
@@ -4797,7 +4801,7 @@ class MainWindow(QMainWindow):
         opts = {}
         if consultas.output_kind(path)[0] == "csv":
             try:
-                opts = {"csv_sep": self._resolve_selected_csv_sep(), "csv_quoting": self.cmb_csv_quoting.currentData() or "needed"}
+                opts = self._csv_options()
             except ValueError as exc:
                 QMessageBox.warning(self, "Separador CSV inválido", str(exc))
                 return
@@ -5879,6 +5883,15 @@ class MainWindow(QMainWindow):
     # Tamaño estimado de la salida y espacio libre
     # ------------------------------------------------------------------
 
+    def _csv_extras(self) -> tuple[str, ...]:
+        boxes = zip(escritores.CSV_EXTRAS, (self.chk_decimal_comma, self.chk_safe_formulas))
+        return tuple(name for name, box in boxes if box.isChecked())
+
+    def _csv_options(self) -> dict[str, Any]:
+        """Para guardar un CSV con las opciones de Convertir. Lanza ValueError si el separador no sirve."""
+        return {"csv_sep": self._resolve_selected_csv_sep(), "csv_quoting": self.cmb_csv_quoting.currentData() or "needed",
+                "csv_extras": self._csv_extras()}
+
     def _output_settings(self) -> dict[str, Any]:
         """Opciones que cambian el tamaño de la salida."""
         try:
@@ -5891,6 +5904,7 @@ class MainWindow(QMainWindow):
             "csv_sep": sep,
             "csv_compression": self.cmb_csv_compression.currentData() or "none",
             "csv_quoting": self.cmb_csv_quoting.currentData() or "needed",
+            "csv_extras": self._csv_extras() if self._is_csv() else (),
         }
 
     def _planned_outputs(self) -> list[Output]:
@@ -6530,6 +6544,9 @@ class MainWindow(QMainWindow):
             self.chk_save_report,
             self.chk_only_changed,
             self.chk_receipt,
+            self.chk_values,
+            self.chk_decimal_comma,
+            self.chk_safe_formulas,
             self.btn_recipes,
             self.files_page,
         ):
@@ -6725,6 +6742,8 @@ class MainWindow(QMainWindow):
             "csv_sep": csv_sep,
             "csv_compression": csv_compression,
             "csv_quoting": self.cmb_csv_quoting.currentData() or "needed",
+            "csv_extras": self._csv_extras(),
+            "include_values": self.chk_values.isChecked(),
             "target_chunk_mb": 128,
             "inspect_only": inspect_only,
             "skip_existing": skip_existing,
@@ -7202,6 +7221,8 @@ class MainWindow(QMainWindow):
                 registro.OK if res.get("no_of_records") else registro.WARN,
                 f"cumplen {cqvd.format_number(res.get('no_of_records', 0))} de {cqvd.format_number(res['source_rows'])} filas",
             )
+        for text in res.get("header_notices", ()):
+            task.note(text)
         if res.get("excluded_columns"):
             task.note(f"Campos que no se exportan: {', '.join(res['excluded_columns'])}", "info")
         if res.get("renamed_columns"):
@@ -7344,6 +7365,9 @@ class MainWindow(QMainWindow):
         if res.get("clean_not_converted"):
             state = state or "aviso"
             parts.append(cqvd.describe_not_converted(res["clean_not_converted"]))
+        if res.get("header_notices"):
+            state = state or "aviso"
+            parts += res["header_notices"]
         if res.get("bad_dates"):
             state = state or "aviso"
             parts.append(cqvd.describe_bad_dates(res["bad_dates"]))
@@ -7811,7 +7835,7 @@ def _result_name(res: dict[str, Any]) -> str:
 
 def _has_warning(res: dict[str, Any]) -> bool:
     """Se convirtió, pero hay algo para revisar."""
-    return any(res.get(k) for k in ("clean_html_skipped", "dual_text_columns", "dual_only_text", "clean_not_converted", "bad_dates", "receipt_error", "query_notices"))
+    return any(res.get(k) for k in ("clean_html_skipped", "dual_text_columns", "dual_only_text", "clean_not_converted", "bad_dates", "header_notices", "receipt_error", "query_notices"))
 
 
 def _level(ver: dict[str, Any]) -> str:

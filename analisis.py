@@ -808,7 +808,7 @@ TECH_HEADERS = ("Campo", "Formato", "Valores distintos", "Peso de los valores", 
 
 def technical_info(path: Path) -> TechnicalInfo:
     hdr = cqvd.parse_qvd_header(Path(path))
-    root = ET.fromstring(lector.read_header_xml(Path(path)).decode("utf-8", errors="replace"))
+    root = lector.parse_header_xml(Path(path), lector.read_header_xml(Path(path)))
 
     def text(tag: str, node: Any = root) -> str:
         return (node.findtext(tag) or "").strip()
@@ -819,7 +819,7 @@ def technical_info(path: Path) -> TechnicalInfo:
         ("Creado (UTC)", text("CreateUtcTime")), ("Versión de QlikView o Qlik Sense", text("QvBuildNo")),
         ("Documento que lo generó", text("CreatorDoc")), ("Comentario", text("Comment")),
         ("Tamaño", f"{cqvd._format_size(hdr.file_size)} ({number(hdr.file_size)} bytes)"),
-        ("Filas", number(hdr.no_of_records)), ("Campos", number(len(hdr.fields))),
+        ("Filas", number(hdr.no_of_records)), ("Campos", number(len(hdr.fields))), *(("Aviso", text) for text in hdr.notices),
         ("Bytes por fila", number(hdr.record_byte_size)),
         ("Peso de las filas", cqvd._format_size(rows_bytes)),
         ("Peso de los valores distintos", cqvd._format_size(sum(f.length for f in hdr.fields))),
@@ -1260,6 +1260,7 @@ def estimate_output_size(
     csv_sep: str = ";",
     csv_compression: str = "none",
     csv_quoting: str = "needed",
+    csv_extras: Iterable[str] = (),
     clean_cols: Iterable[str] = (),
     cancel_event: Optional[threading.Event] = None,
     export_cols: Optional[Iterable[str]] = None,
@@ -1304,6 +1305,8 @@ def estimate_output_size(
     opts = pacsv.WriteOptions(
         include_header=False, delimiter=cqvd.normalize_csv_delimiter(csv_sep), quoting_style=csv_quoting
     )
+    if csv_extras:
+        table = pa.Table.from_batches([escritores.csv_batch(b, csv_extras) for b in table.to_batches()])
     pacsv.write_csv(table, buf, write_options=opts)
     data = buf.getvalue()
     size = len(data)

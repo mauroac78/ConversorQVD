@@ -15,9 +15,10 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional, TextIO
+from typing import Any, Iterable, Iterator, Optional, TextIO
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
@@ -128,6 +129,43 @@ def normalize_csv_delimiter(sep: str) -> str:
     if sep in ".+-:":
         raise ValueError(f"El separador no puede ser '{sep}': aparece en números y fechas.")
     return sep
+
+
+# Opciones del CSV, apagadas por defecto: cambian cómo se escribe un valor, no qué valor es.
+DECIMAL_COMMA, SAFE_FORMULAS = "coma_decimal", "proteger_formulas"
+CSV_EXTRAS = (DECIMAL_COMMA, SAFE_FORMULAS)
+_FORMULA, _PLAIN_NUMBER = r"^[=+\-@\t\r]", r"^[+-]?[0-9.,]*$"
+
+
+def protect_text(text: str) -> str:
+    """Un apóstrofo delante de lo que una planilla tomaría por fórmula. Un número con signo queda como está."""
+    return f"'{text}" if re.match(_FORMULA, text) and not re.fullmatch(_PLAIN_NUMBER[1:-1], text) else text
+
+
+def csv_schema(schema: pa.Schema, extras: Iterable[str]) -> pa.Schema:
+    """Tipos y nombres con los que queda el CSV: con coma decimal, los números con decimales van como texto."""
+    fields = []
+    for f in schema:
+        number = pa.types.is_floating(f.type) or pa.types.is_decimal(f.type)
+        fields.append(pa.field(protect_text(f.name) if SAFE_FORMULAS in extras else f.name,
+                               pa.string() if number and DECIMAL_COMMA in extras else f.type))
+    return pa.schema(fields)
+
+
+def csv_batch(batch: pa.RecordBatch, extras: Iterable[str]) -> pa.RecordBatch:
+    """El lote como se escribe en el CSV."""
+    if not extras:
+        return batch
+    schema, arrays = csv_schema(batch.schema, extras), []
+    for arr, new in zip(batch.columns, schema):
+        if arr.type != new.type:
+            arr = pc.replace_substring(arr.cast(pa.string()), ".", ",")
+        elif SAFE_FORMULAS in extras and pa.types.is_string(arr.type):
+            risky = pc.and_not(pc.match_substring_regex(arr, _FORMULA), pc.match_substring_regex(arr, _PLAIN_NUMBER))
+            if pc.any(risky).as_py():
+                arr = pc.if_else(risky, pc.binary_join_element_wise("'", arr, ""), arr)
+        arrays.append(arr)
+    return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
 _ZIP_BLOCK_BYTES = 1 << 20
@@ -301,6 +339,7 @@ class _CsvWriterBundle:
         csv_compression: str,
         csv_quoting: str,
         zip_threads: int = 1,
+        csv_extras: Iterable[str] = (),
     ) -> None:
         delim = normalize_csv_delimiter(csv_sep)
         comp = csv_compression.lower()
@@ -312,6 +351,7 @@ class _CsvWriterBundle:
             delimiter=delim,
             quoting_style=quoting,
         )
+        self._extras = tuple(csv_extras)
         self._stream: Any = None
         try:
             if comp == "none":
@@ -327,13 +367,13 @@ class _CsvWriterBundle:
                 raise ValueError(f"Compresión CSV no soportada: {csv_compression}")
             # Marca UTF-8 (BOM): sin ella, Excel abre el CSV con doble clic y muestra mal tildes y eñes.
             self._stream.write(UTF8_BOM)
-            self._writer = pacsv.CSVWriter(self._stream, schema, write_options=opts)
+            self._writer = pacsv.CSVWriter(self._stream, csv_schema(schema, self._extras), write_options=opts)
         except Exception:
             self.close()
             raise
 
     def write_batch(self, batch: pa.RecordBatch) -> None:
-        self._writer.write_batch(batch)
+        self._writer.write_batch(csv_batch(batch, self._extras))
 
     def close(self) -> None:
         if getattr(self, "_writer", None) is not None:
@@ -367,6 +407,7 @@ def open_writer(
     csv_compression: str = "none",
     csv_quoting: str = "needed",
     zip_threads: int = 1,
+    csv_extras: Iterable[str] = (),
 ) -> Any:
     """Abre la salida. Lo que devuelve tiene `write_batch(lote)` y `close()`."""
     protect_qvd(path)
@@ -380,4 +421,5 @@ def open_writer(
         csv_compression=csv_compression,
         csv_quoting=csv_quoting,
         zip_threads=zip_threads,
+        csv_extras=csv_extras,
     )

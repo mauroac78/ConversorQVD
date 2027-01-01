@@ -480,7 +480,7 @@ def _rounded(value: Any, unit: str) -> Any:
     """El 5 redondea hacia arriba, como en Excel."""
     if isinstance(value, int) or not math.isfinite(value) or abs(value) >= 1e15:
         return value
-    return float(Decimal(repr(float(value))).quantize(Decimal(unit), ROUND_HALF_UP))
+    return float(Decimal(repr(float(value))).quantize(Decimal(unit), ROUND_HALF_UP)) + 0.0  # «-0» se guarda como 0
 
 
 def _bounds(op: str) -> Callable[[Any], Any]:

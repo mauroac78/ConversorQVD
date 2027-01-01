@@ -156,20 +156,22 @@ def _check_without_data(rule: Rule, kind: str) -> None:
     raise problem or FilterError("No se reconoce la regla: elegí otra.")
 
 
-def describe(rule: Rule, kind: str = TEXTO) -> str:
-    """La regla en palabras, sin el nombre del campo."""
+def describe(rule: Rule, kind: str = TEXTO, values: bool = True) -> str:
+    """La regla en palabras, sin el nombre del campo. Con `values=False`, sin los valores con los que compara."""
     labels = {op: text for k in (*CHECKS, kind) for op, text in CHECKS[k]}
     label = labels.get(rule.check, rule.check)
     if rule.check in NO_VALUE:
         return label
     if rule.check in _LENGTHS:
         return f"{label} {rule.value.strip()} caracteres"
+    if not values:
+        return f"{label} (valor oculto)"
     if rule.check == "in":
         try:
-            values = filtros.split_list(rule.value)
+            listed = filtros.split_list(rule.value)
         except FilterError:
-            values = []
-        shown = "; ".join(values[:8]) + ("; …" if len(values) > 8 else "")
+            listed = []
+        shown = "; ".join(listed[:8]) + ("; …" if len(listed) > 8 else "")
         return f"{label}: {shown}"
     text = f"{label} {rule.value.strip()}"
     if rule.check == "between":

@@ -701,7 +701,7 @@ def describe(rf: RowFilter, kinds: Optional[dict[str, str]] = None, values: bool
         lines.append(f"Combinación: {rf.formula.strip()}")
     elif len(rf.conditions) > 1:
         lines.append("Se cumplen todas" if rf.mode == "all" else "Se cumple alguna")
-    return lines + filas.describe(rf.drop)
+    return lines + filas.describe(rf.drop, values)
 
 
 def explain(rf: RowFilter, kinds: Optional[dict[str, str]] = None) -> str:

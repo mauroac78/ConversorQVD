@@ -8,7 +8,10 @@ Corre sin mostrar ventanas. Para verlas: QT_QPA_PLATFORM=windows.
 
 from __future__ import annotations
 
+import contextlib
+import csv
 import dataclasses
+import io
 import json
 import os
 import random
@@ -8176,6 +8179,168 @@ def test_no_perder_lo_preparado(tmp: Path, chico: Path, grande: Path) -> None:
     w._open_recipe(tmp / "llena.receta.json")
     assert not it.renames and w.close(), "aceptó perderlo, y lo que queda está en la receta"
     assert len(preguntas) == cuantas + 2
+
+
+def _dato_secreto(tmp: Path, **opciones) -> tuple[dict, str, str]:
+    """Convierte con un filtro, una limpieza y un perfil que llevan SECRETO; devuelve el resultado, el reporte y la constancia."""
+    q = tmp / "s.qvd"
+    if not q.exists():
+        crear_qvd(q, {"NOMBRE": ("TXT", ["SECRETO", "SECRETO", "otro"]), "N": ("FIX", [1, 2, 3]), "RARO": ("TXT", ["SECRETO", None, "x"])})
+    regla = filtros.RowFilter((filtros.Condition("NOMBRE", "eq", "SECRETO"),), "all", "")
+    out = tmp / "s"
+    rep = cqvd.process_qvd_file(
+        q, out, "zstd", 128, False, False, False, False, 10, True, row_filter=regla,
+        clean_html_cols={"RARO": ("completar=SECRETO",)}, save_receipt=True, **opciones)
+    if rep["status"] == "SKIPPED":
+        return rep, "", ""
+    assert rep["status"] == "OK", rep
+    return rep, (out / "s_filtrado.report.json").read_text(encoding="utf-8"), Path(rep["receipt_path"]).read_text(encoding="utf-8")
+
+
+def test_archivos_sin_valores(tmp: Path, chico: Path, grande: Path) -> None:
+    """El reporte y la constancia no llevan valores, la constancia igual nota un filtro distinto, y se pueden incluir."""
+    rep, reporte, constancia = _dato_secreto(tmp)
+    assert "SECRETO" not in reporte and "SECRETO" not in constancia, (reporte, constancia)
+    assert "NOMBRE" in reporte and "(oculto)" in reporte and "(valor oculto)" in constancia
+    assert "SECRETO" in json.dumps(rep["row_filter"]) and "SECRETO" in json.dumps(rep["profiles"]), "Resultados los sigue mostrando"
+    pedido = json.loads(constancia)["pedido"]
+    assert pedido["filtro"].keys() == {"sal", "huella"}
+    assert _dato_secreto(tmp, only_changed=True)[0]["status"] == "SKIPPED", "el mismo pedido no se repite"
+    con = gui.constancia
+    igual = {"filtro": ["A", "x"], "formato": "csv"}
+    for guardado in (json.loads(json.dumps(igual)), con.sealed(igual)):
+        assert con.same_request(guardado, igual)
+        assert not con.same_request(guardado, {**igual, "filtro": ["A", "y"]}) and not con.same_request(guardado, {**igual, "filtro": None})
+    assert not con.same_request(con.sealed({**igual, "filtro": None}), igual) and con.sealed(igual) != con.sealed(igual)
+    _rep, reporte, constancia = _dato_secreto(tmp, include_values=True)
+    assert "SECRETO" in reporte and "SECRETO" in constancia
+
+
+def test_registro_sin_valores(tmp: Path, chico: Path, grande: Path) -> None:
+    """--log no lleva valores de los datos, tampoco los de una consulta o de las reglas; la consola sí."""
+    q = crear_qvd(tmp / "s.qvd", {"NOMBRE": ("TXT", ["SECRETO", "otro"]), "N": ("FIX", [1, 2])})
+    casos = (
+        [str(q), "-o", str(tmp / "a"), "--filter", "NOMBRE = SECRETO", "--clean", "NOMBRE=completar=SECRETO"],
+        [str(q), "--query", "SELECT NOMBRE, N FROM s"],
+        [str(q), "--query", "SELECT CAST(NOMBRE AS INTEGER) FROM s"],
+        [str(q), "--query", "SELECT N FROM s", "--filter", "NOMBRE = SECRETO"],
+    )
+    assert gui.registro.hide_values("x: vacíos con «A» + atípicos vacíos (entre 1 y 5)") == "x: vacíos con (oculto) + atípicos vacíos (oculto)"
+    for i, args in enumerate(casos):
+        for extra in ([], ["--include-values"]):
+            log, consola = tmp / f"{i}{len(extra)}.log", io.StringIO()
+            with contextlib.redirect_stdout(consola), contextlib.redirect_stderr(consola):
+                cqvd.main([*args, "--log", str(log), *extra])
+            texto = log.read_text(encoding="utf-8")
+            assert "SECRETO" in consola.getvalue(), (i, consola.getvalue())
+            assert ("SECRETO" in texto) == bool(extra), (i, extra, texto)
+            assert "Código de salida" in texto and ("s (2 filas)" in texto or "s.qvd" in texto), texto
+
+
+def test_cabeceras_raras(tmp: Path, chico: Path, grande: Path) -> None:
+    """Nombres repetidos, bytes de más y XML con entidades."""
+    q = crear_qvd(tmp / "r.qvd", {"AA": ("FIX", [1, 2, 3]), "BB": ("FIX", [4, 5, 6]), "AA_2": ("TXT", ["x", "y", "z"])})
+    datos = q.read_bytes().replace(b"<FieldName>BB<", b"<FieldName>AA<")
+    q.write_bytes(datos)
+    hdr = cqvd.parse_qvd_header(q)
+    assert [f.name for f in hdr.fields] == ["AA", "AA_3", "AA_2"] and "AA_3 (antes AA)" in hdr.notices[0], hdr
+    for fmt in ("parquet", "csv"):
+        rep = cqvd.process_qvd_file(q, tmp, "zstd", 128, False, False, False, False, 10, False, output_format=fmt, verify_full=True)
+        assert rep["status"] == "OK" and rep["header_notices"] == list(hdr.notices), rep
+    assert cqvd.pq.read_table(tmp / "r.parquet").to_pydict() == {"AA": [1, 2, 3], "AA_3": [4, 5, 6], "AA_2": ["x", "y", "z"]}
+    w = ventana(tmp / "w", q)
+    convertir(w)
+    assert w.results[0]["status"] == "OK" and "mismo nombre" in w.lbl_result_msg.text() and gui._has_warning(w.results[0])
+    # Filas que la cabecera no cuenta.
+    sobra = tmp / "sobra.qvd"
+    sobra.write_bytes(chico.read_bytes() + b"\0" * 12)
+    aviso = cqvd.parse_qvd_header(sobra).notices
+    assert len(aviso) == 1 and "12 bytes" in aviso[0] and "2 filas" in aviso[0], aviso
+    assert not cqvd.parse_qvd_header(chico).notices
+    assert ("Aviso", aviso[0]) in gui.analisis.technical_info(sobra).general
+    # Entidades: se rechaza antes de expandirlas. Nombrar DOCTYPE en un comentario no molesta.
+    bomba = b'<!DOCTYPE q [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">]>'
+    mala, buena = tmp / "mala.qvd", tmp / "buena.qvd"
+    mala.write_bytes(datos.replace(b"?><Qvd", b"?>" + bomba + b"<Qvd", 1))
+    buena.write_bytes(datos.replace(b"?><Qvd", b"?><!-- <!DOCTYPE x> --><Qvd", 1))
+    assert cqvd.parse_qvd_header(buena).no_of_records == 3
+    for leer in (cqvd.parse_qvd_header, gui.analisis.technical_info):
+        try:
+            leer(mala)
+        except cqvd.QvdCorruptError as exc:
+            assert "entidades" in str(exc)
+        else:
+            raise AssertionError("tenía que rechazarlo")
+
+
+def test_vacio_no_es_nulo_en_la_muestra(tmp: Path, chico: Path, grande: Path) -> None:
+    """La verificación por muestra nota si un nulo quedó como texto vacío, o al revés."""
+    q = crear_qvd(tmp / "v.qvd", {"A": ("TXT", ["", None, "x;\"y"]), "B": ("FIX", [1, 2, 3])})
+    una = crear_qvd(tmp / "u.qvd", {"A": ("TXT", ["", None, "x"])})
+    for comillas in ("needed", "all_valid"):
+        for archivo in (q, una):
+            rep = cqvd.process_qvd_file(archivo, tmp, "zstd", 128, False, False, False, False, 10, False, output_format="csv",
+                                        csv_quoting=comillas, verify_full=True)
+            assert rep["status"] == "OK", rep["verification"]
+    bien = (tmp / "v.csv").read_bytes()
+    for antes, despues in ((b'\n"";', b"\n;"), (b"\n;", b'\n"";')):
+        mal = bien.replace(antes, despues, 1)
+        assert mal != bien
+        (tmp / "v.csv").write_bytes(mal)
+        with cqvd.QvdReader(q) as r:
+            v = cqvd.verify_csv_vs_qvd(r.header, r.mm, r.columns, tmp / "v.csv", ";", "none", "")
+        assert v["mismatches"] == 1, (antes, v)
+    assert cqvd._quoted_cells('"a;""b";;"";x\r\n', ";") == [True, False, True, False]
+
+
+def test_opciones_del_csv(tmp: Path, chico: Path, grande: Path) -> None:
+    """Decimales con coma y textos que parecen fórmulas, con la verificación completa y en la receta."""
+    valores = [-1234.5, 0.1, None, 1e22]
+    textos = ["=1+1", "-5,20", "@x", None]
+    otros = ["+54 11 4", "-", "normal", "-a\nb"]
+    q = crear_qvd(tmp / "c.qvd", {"D": ("REAL", valores), "T": ("TXT", textos), "=U": ("TXT", otros)})
+    extras = cqvd.escritores.CSV_EXTRAS
+    for sep, comillas, comp in ((";", "needed", "none"), (",", "all_valid", "gzip"), (",", "needed", "zip")):
+        rep = cqvd.process_qvd_file(q, tmp, "zstd", 128, False, False, False, False, 10, False, output_format="csv", csv_sep=sep,
+                                    csv_quoting=comillas, csv_compression=comp, csv_extras=extras, verify_full=True)
+        assert rep["status"] == "OK" and rep["csv_options"]["extras"] == list(extras), rep["verification"]
+    filas = list(csv.reader(io.StringIO((tmp / "c.csv").read_text(encoding="utf-8-sig"), newline=""), delimiter=";"))
+    assert filas[0] == ["D", "T", "'=U"], filas
+    assert [f[1] for f in filas[1:]] == ["'=1+1", "-5,20", "'@x", ""] and [f[2] for f in filas[1:]] == ["'+54 11 4", "-", "normal", "'-a\nb"], filas
+    assert filas[1][0] == "-1234,5" and filas[2][0] == "0,1" and filas[3][0] == "" and float(filas[4][0]) == 1e22, filas
+    # Apagadas, el pedido es el de siempre: las constancias anteriores siguen sirviendo.
+    rep = cqvd.process_qvd_file(q, tmp, "zstd", 128, False, False, False, False, 10, False, output_format="csv", save_receipt=True)
+    assert json.loads(Path(rep["receipt_path"]).read_text(encoding="utf-8"))["pedido"]["opciones"] == [";", "none", "needed"]
+    # Una salida mal escrita no pasa.
+    with cqvd.QvdReader(q) as r:
+        assert cqvd.verify_csv_vs_qvd(r.header, r.mm, r.columns, tmp / "c.csv", ";", "none", "", extras=(extras[0],))["mismatches"] > 0
+    # Desde la ventana: conversión, receta y consulta.
+    w = ventana(tmp / "w", q)
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("csv"))
+    for caja in (w.chk_decimal_comma, w.chk_safe_formulas, w.chk_values):
+        assert not caja.isChecked()
+        caja.setChecked(True)
+    convertir(w)
+    assert "-1234,5" in (tmp / "w" / "c.csv").read_text(encoding="utf-8-sig"), w.results
+    w._save_recipe(tmp / "r")
+    receta = gui.recetas.load(tmp / "r.receta.json")
+    assert receta.csv_extras == extras and receta.include_values
+    for caja in (w.chk_decimal_comma, w.chk_safe_formulas, w.chk_values):
+        caja.setChecked(False)
+    w._save_recipe(tmp / "sin")
+    assert "opciones_csv" not in (tmp / "sin.receta.json").read_text(encoding="utf-8")
+    w._open_recipe(tmp / "r.receta.json")
+    assert w.chk_decimal_comma.isChecked() and w.chk_safe_formulas.isChecked() and w.chk_values.isChecked()
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cqvd.main(["--recipe", str(tmp / "r.receta.json")]) == 0
+        assert cqvd.main([str(q), "--query", "SELECT D, D::DECIMAL(10,2) AS E FROM c WHERE D < 1", "-o", str(tmp / "q.csv"), "--csv-decimal-comma"]) == 0
+    assert "-1234,50" in (tmp / "q.csv").read_text(encoding="utf-8-sig")
+
+
+def test_redondeo_sin_menos_cero(tmp: Path, chico: Path, grande: Path) -> None:
+    for valor in (-0.001, -0.0, 0.0):
+        assert str(gui.limpieza._rounded(valor, "0.01")) == "0.0"
+    assert gui.limpieza._rounded(-0.006, "0.01") == -0.01
 
 
 def main() -> int:

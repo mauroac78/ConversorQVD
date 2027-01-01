@@ -532,6 +532,7 @@ def _type_notices(sources: list[_Source]) -> list[str]:
             notices.append(f"«{name}» no tiene el mismo tipo en todos los archivos ({where}). Al cruzarlos o unirlos, "
                            "puede haber valores iguales que no coincidan.")
     for s in sources:
+        notices += [f"{s.table.name}: {text}" for text in s.reader.header.notices]
         bad = [c.header.name for c in s.reader.columns if c.bad_dates is not None]
         if bad:
             notices.append(f"{s.table.name} tiene fechas fuera de rango (antes del año 1 o después del 9999), que se leen "
@@ -883,7 +884,7 @@ def _replacing(path: Path, tables: list[Table]) -> Iterator[Path]:
 def export(
     tables: list[Table], sql: str, path: Path, cancel: Optional[threading.Event] = None,
     progress: Optional[Progress] = None, compression: str = "zstd", csv_sep: str = ";", csv_quoting: str = "needed",
-    kept: Optional[Kept] = None,
+    csv_extras: Iterable[str] = (), kept: Optional[Kept] = None,
 ) -> Exported:
     """Guarda el resultado completo. El formato sale de la extensión de `path`. Con `kept`, no ejecuta la consulta."""
     start = time.perf_counter()
@@ -919,7 +920,7 @@ def export(
                 inner = path.name[: -len(".zip")] + ".csv" if csv_compression == "zip" else path.name
                 writer = escritores.open_writer(
                     partial, run.schema, kind, compression, inner, csv_sep, csv_compression, csv_quoting,
-                    zip_threads=cqvd.plan_parallelism().zip_threads,
+                    zip_threads=cqvd.plan_parallelism().zip_threads, csv_extras=csv_extras,
                 )
                 rows = 0
                 try:
@@ -1163,6 +1164,7 @@ def run_cli(args: Any) -> int:
     import recetas
 
     sql, compression, raw_sep, quoting = args.query, args.compression, args.csv_sep, args.csv_quoting
+    extras = cqvd.csv_extras_of(args)
     rules: dict[Path, filtros.RowFilter] = {}
     try:
         if sql.strip().lower().endswith(".sql"):
@@ -1170,6 +1172,7 @@ def run_cli(args: Any) -> int:
         recipe = recetas.load(args.recipe) if args.recipe is not None else None
         if recipe is not None:
             compression, raw_sep, quoting = recipe.compression, recipe.csv_sep, recipe.csv_quoting
+            extras = recipe.csv_extras
         if recipe is not None and not args.inputs:
             files, missing = recipe.sources()
             if missing:
@@ -1205,7 +1208,7 @@ def run_cli(args: Any) -> int:
     try:
         if args.output_dir is not None:
             res = export(tables, sql, args.output_dir, compression=compression, csv_sep=csv_sep,
-                         csv_quoting=quoting)
+                         csv_quoting=quoting, csv_extras=extras)
             print(f"{res.path}: {cqvd.format_number(res.rows)} filas, {cqvd._format_size(res.size)}, en {res.seconds:.1f} s.")
         else:
             res = preview(tables, sql, limit=100)
@@ -1213,7 +1216,7 @@ def run_cli(args: Any) -> int:
             cells = [[" ".join(c.split())[:60] for c in row] for row in cells]
             widths = [max(map(len, column)) for column in zip(*cells)]
             for i, row in enumerate(cells):
-                print(" | ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
+                cqvd.print_values(" | ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip(), None if i else " | ".join(row))
                 if i == 0:
                     print("-+-".join("-" * w for w in widths))
             print("Primeras 100 filas. Con -o se guardan todas." if res.more else "1 fila." if len(res.rows) == 1 else f"{len(res.rows)} filas.")

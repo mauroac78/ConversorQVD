@@ -178,8 +178,8 @@ def problem(drop: RowDrop, names: Iterable[str]) -> str:
     return ""
 
 
-def describe(drop: Optional[RowDrop]) -> list[str]:
-    """Una línea por regla. No muestra valores."""
+def describe(drop: Optional[RowDrop], values: bool = True) -> list[str]:
+    """Una línea por regla. Con `values=False`, sin los valores con los que comparan las de calidad."""
     if drop is None or drop.active is None:
         return []
     drop, lines = drop.active, []
@@ -187,7 +187,7 @@ def describe(drop: Optional[RowDrop]) -> list[str]:
     if drop.checks:
         import calidad
 
-        texts = {how: "; ".join(f"{r.field} {calidad.describe(r, kind)}" for r in drop.checks if r.action == how for kind in [calidad.TEXTO])
+        texts = {how: "; ".join(f"{r.field} {calidad.describe(r, kind, values)}" for r in drop.checks if r.action == how for kind in [calidad.TEXTO])
                  for how in (calidad.REMOVE, calidad.MARK)}
         if texts[calidad.REMOVE]:
             lines.append(f"Sin las filas que no cumplen: {texts[calidad.REMOVE]}")

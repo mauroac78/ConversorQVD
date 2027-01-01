@@ -313,6 +313,15 @@ class ConvertPage(ColumnsPage):
         csv_lay2.setSpacing(8)
         csv_lay2.addLayout(field(lbl_ccomp, self.cmb_csv_compression))
         csv_lay2.addLayout(field(lbl_quote, self.cmb_csv_quoting))
+        self.chk_decimal_comma = QCheckBox("Decimales con coma")
+        self.chk_decimal_comma.setToolTip("Escribe 1234,5 en lugar de 1234.5, como los espera Excel en español.")
+        self.chk_safe_formulas = QCheckBox("Proteger textos que parecen fórmulas")
+        self.chk_safe_formulas.setToolTip(
+            "Pone un apóstrofo delante de los textos que empiezan con =, +, - o @, para que Excel no los ejecute.\n"
+            "Los números con signo quedan como están. Cambia esos textos: no lo uses si el CSV lo lee otro programa."
+        )
+        csv_lay2.addWidget(self.chk_decimal_comma)
+        csv_lay2.addWidget(self.chk_safe_formulas)
 
         # Revisión del separador contra los textos de los archivos marcados.
         self.w_csv_check = QWidget()
@@ -388,6 +397,13 @@ class ConvertPage(ColumnsPage):
             "Deja junto a la salida un archivo terminado en .constancia.json, con la huella SHA-256 del QVD y de la salida,\n"
             "las filas, los filtros y el nivel de verificación."
         )
+        self.chk_values = QCheckBox("Incluir valores de los datos en ellos")
+        self.chk_values.setToolTip(
+            "El reporte y la constancia dicen qué se filtró y qué se encontró sin mostrar los valores.\n"
+            "Tildá esto si los necesitás y quien reciba esos archivos puede verlos."
+        )
+        for box in (self.chk_save_report, self.chk_receipt, self.chk_only_changed):
+            box.toggled.connect(self.show_source)
         # Omitir lo que existe impediría actualizar lo que cambió: se usa una de las dos.
         self.chk_only_changed.toggled.connect(lambda on: on and self.chk_skip_existing.setChecked(False))
         self.chk_skip_existing.toggled.connect(lambda on: on and self.chk_only_changed.setChecked(False))
@@ -400,7 +416,7 @@ class ConvertPage(ColumnsPage):
         existing.addWidget(self.chk_only_changed)
         existing.addStretch(1)
         o_lay.addWidget(self.w_existing)
-        for box in (self.chk_verify, self.chk_verify_full, self.chk_profile, self.chk_save_report, self.chk_receipt):
+        for box in (self.chk_verify, self.chk_verify_full, self.chk_profile, self.chk_save_report, self.chk_receipt, self.chk_values):
             v_lay.addWidget(box)
         self.lbl_query_info = QLabel("")
         self.lbl_query_info.setProperty("class", "Muted")
@@ -462,7 +478,7 @@ class ConvertPage(ColumnsPage):
         """Si todo va a una sola base DuckDB."""
         return self.output_format() == "duckdb"
 
-    def show_source(self) -> None:
+    def show_source(self, _on: bool = False) -> None:
         """Deja a la vista solo las opciones que valen para lo que se va a convertir y su formato."""
         kinds, base, fmt = self.selected(), self.is_base(), self.output_format()
         query, only_query = "query" in kinds, kinds == ("query",)
@@ -476,7 +492,9 @@ class ConvertPage(ColumnsPage):
             (self.w_csv_opts2, fmt == "csv"), (self.lbl_query_info, query), (self.lbl_base_info, base),
             (self.chk_verify, files), (self.chk_verify_full, files), (self.chk_profile, files),
             (self.w_existing, files and not base), (self.chk_save_report, files and not base),
-            (self.chk_receipt, files and not base),
+            (self.chk_receipt, files and not base), (self.chk_values, files and not base and any(
+                box.isChecked() for box in (self.chk_save_report, self.chk_receipt, self.chk_only_changed)
+            )),
         ):
             widget.setVisible(visible)
         one = base or only_query
