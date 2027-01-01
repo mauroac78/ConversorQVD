@@ -16,12 +16,11 @@ from PyQt5.QtWidgets import (
 )
 
 import conversor_qvd as cqvd
-import iconos
 import limpieza
 import piezas
 import tema
 from ayudas_qt import font, resize_to_screen, set_hint_color
-from seccion_limpieza import ActionPicker, CleanPanel, CleanRow, brief, dress_examples, fill_examples, shown, visible
+from seccion_limpieza import ActionPicker, CleanPanel, CleanRow, alone_text, brief, dress_examples, fill_examples, shown, visible
 
 ROW_ROLE = Qt.UserRole
 DONE, LATER = "Aceptado", "Pospuesto"
@@ -346,17 +345,18 @@ class ReviewDialog(QDialog):
         if limpieza.problem(kept, sample.kind):
             kept = tuple(op for op in kept if "texto" in limpieza.BY_KEY[limpieza.base(op)].kinds)
         if panel.alone(row) and not extra:
-            empty = sample.alone == "vacía"
-            why = "No tiene ningún dato." if empty else (
+            why = alone_text(sample) if sample.alone != "única" else (
                 f"Todas las filas con dato valen «{visible(next(v for v in sample.values if v is not None), 40)}».")
             return "¿Exportar esta columna?", why, [Option("No exportarla"), Option("Exportarla igual", row.ops, True)], 0
         style = next((op for op in base if op.startswith("numero_")), "")
         if style or panel.doubt(row):
             why = panel.doubt(row) or "Elegí cómo leer los números y compará el resultado antes de aceptar."
-            options = [Option(title, panel.applicable(row, op, base) or base) for title, op in (
-                ("Coma decimal", "numero_coma"), ("Punto decimal", "numero_punto"))]
+            styles = [("Coma decimal", "numero_coma"), ("Punto decimal", "numero_punto")]
+            if style == "numero_mixto":
+                styles.append(("Coma o punto, según cada valor", "numero_mixto"))
+            options = [Option(title, panel.applicable(row, op, base) or base) for title, op in styles]
             return "¿Cómo leer los números?", why, [*options, Option("Dejar como texto", kept, True)], (
-                -1 if not style else 0 if style == "numero_coma" else 1)
+                -1 if not style else limpieza.NUMBERS.index(style))
         if base == row.ops and row.ops:
             return "¿Dejar estas acciones?", "Ya están elegidas para este campo.", [
                 Option(brief(row.ops), row.ops), Option("Quitar la limpieza", (), True)], 0
@@ -437,9 +437,9 @@ class ReviewDialog(QDialog):
         for widget in (self.lbl_export, self.original):
             widget.setVisible(bool(ops) and not gone)
         self.original.set(exported)
-        names = [f"{row.title} ({limpieza.kind_of(self.panel.sample(row.name).kind).replace('numero', 'número')})"] if exported and not gone else []
+        names = [f"{row.title} ({limpieza._KIND_NAMES[limpieza.kind_of(self.panel.sample(row.name).kind)]})"] if exported and not gone else []
         if ops and not gone:
-            names.append(f"{row.title}{limpieza.SUFFIX} ({limpieza.kind_of(result.kind).replace('numero', 'número')})")
+            names.append(f"{row.title}{limpieza.SUFFIX} ({limpieza._KIND_NAMES[limpieza.kind_of(result.kind)]})")
         self.lbl_columns.setText(f"Se genera{'n' if len(names) > 1 else ''} {' y '.join(names)}." if names else "La columna no se exporta.")
         self.btn_accept.setEnabled(option is not None and not result.waiting)
         self.btn_accept.setText("Aceptar y seguir" if self._next() else "Aceptar y terminar")
@@ -450,7 +450,7 @@ class ReviewDialog(QDialog):
 
     def _open_picker(self) -> None:
         row, option = self._row(self._name), self._option()
-        self.picker.open(self.btn_add, (), self.panel.choices([row], option.ops if option is not None and option.ops else self._suggested(row)))
+        self.picker.open(self.btn_add, (), self.panel.choices([row], option.ops if option is not None and option.ops else self._suggested(row), False))
 
     def _add(self, op: str) -> None:
         row, option = self._row(self._name), self._option()

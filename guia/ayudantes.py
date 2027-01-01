@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 import conversor_qvd as cqvd  # noqa: E402
 import conversor_qvd_gui as gui  # noqa: E402
+import ejemplo  # noqa: E402
 
 app = QApplication.instance() or QApplication(["guia"])
 mensajes: list[tuple[str, str]] = []
@@ -91,6 +92,17 @@ def facturas(dst: Path) -> None:
                      f"<Compression></Compression><RecordByteSize>{ancho}</RecordByteSize><NoOfRecords>200</NoOfRecords>"
                      f"<Offset>{len(tablas)}</Offset><Length>{ancho * 200}</Length></QvdTableHeader>\r\n").encode()
                     + b"\0" + tablas + b"".join(filas))
+
+
+def ventas(dst: Path) -> Path:
+    """4.000 ventas inventadas: 80 números repetidos, 10 importes disparatados y provincias escritas de varias formas."""
+    n, formas = 4000, ["Córdoba", "CORDOBA", "cordoba", "Santa Fe", "Santa Fe", " Salta"]
+    return ejemplo.write_qvd(dst, "VENTAS", {
+        "NRO": ("INTEGER", [i if i % 50 else i - 1 for i in range(1, n + 1)]),
+        "FECHA": ("DATE", [45000 + i // 40 for i in range(n)]),
+        "PROVINCIA": ("UNKNOWN", [formas[i % 6] for i in range(n)]),
+        "IMPORTE": ("REAL", [90000.5 if i % 400 == 7 else 1000.5 + i % 100 for i in range(n)]),
+    })
 
 
 def agrandar(src: Path, dst: Path, veces: int) -> None:

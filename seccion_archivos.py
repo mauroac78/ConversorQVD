@@ -25,13 +25,15 @@ Mark = tuple[str, tuple[str, str]]  # texto y sus colores: fondo y letra
 def file_marks(it: Any) -> list[Mark]:
     """Qué tiene de particular un archivo de la lista."""
     marks: list[Mark] = []
-    if it.active_filter is not None:
+    if it.row_filter.conditions:
         try:
             if it.kinds:  # sin los tipos todavía no se puede saber si está bien
-                filtros.validate(it.active_filter, it.kinds)
+                filtros.validate(it.row_filter, it.kinds)
             marks.append(("Con filtro", tema.TYPE_COLORS["fecha"]))
         except filtros.FilterError:
             marks.append(("Filtro incompleto", (tema.CAUTION_SOFT, tema.CAUTION)))
+    if it.drop.active is not None:
+        marks.append(("Quita filas" if it.drop.only_removes is not None else "Marca filas", tema.TYPE_COLORS["fecha"]))
     if it.new_fields:
         n = len(it.new_fields)
         marks.append((f"{n} campo{'' if n == 1 else 's'} nuevo{'' if n == 1 else 's'}", (tema.CAUTION_SOFT, tema.CAUTION)))
@@ -50,10 +52,10 @@ def file_marks(it: Any) -> list[Mark]:
 def rows_text(it: Any) -> str:
     """Filas del archivo; con un filtro ya contado, cuántas lo cumplen."""
     total = cqvd.format_number(it.header.no_of_records)
-    if it.active_filter is None:
+    if it.query_filter is None:
         return f"{total} filas"
     if it.matched is None:
-        return f"{total} filas, filtro sin contar"
+        return f"{total} filas, {'filtro' if it.row_filter.conditions else 'salida'} sin contar"
     return f"{cqvd.format_number(len(it.matched))} de {total} filas"
 
 
@@ -238,7 +240,7 @@ class FilesPage(QFrame):
     def refresh(self, items: list, current: int) -> None:
         included = [it for it in items if it.included]
         for label, value in zip(self._values, (
-            len(items), len(included), sum(it.active_filter is not None for it in items),
+            len(items), len(included), sum(it.query_filter is not None for it in items),
             sum(it.header.no_of_records for it in items), sum(it.header.no_of_records for it in included),
         )):
             label.setText(cqvd.format_number(value))
@@ -248,7 +250,7 @@ class FilesPage(QFrame):
         self.table.setRowCount(len(items))
         for r, it in enumerate(items):
             try:
-                columns = cqvd.format_number(sum(map(len, it.output_names().values())))
+                columns = cqvd.format_number(it.output_width)
             except cqvd.SelectionError:
                 columns = "Revisar"
             changes = ", ".join(text for text, _colors in file_marks(it) if text != "Fuera del lote")

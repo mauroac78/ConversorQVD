@@ -97,8 +97,10 @@ class Table:
         return self.rows > 0 and self.symbols(source) >= self.rows
 
 
-def _unique(name: str, taken: set[str]) -> str:
-    """SQL no distingue mayúsculas: dos nombres que solo difieren en eso necesitan un sufijo."""
+def _unique(name: str, taken: set[str], suffix: str = "") -> str:
+    """SQL no distingue mayúsculas: dos nombres que solo difieren en eso necesitan un sufijo, que es `suffix` o un número."""
+    if suffix and name.casefold() in taken:
+        name = f"{name}_{suffix}"
     base, n = name, 2
     while name.casefold() in taken:
         name, n = f"{base}_{n}", n + 1
@@ -255,9 +257,13 @@ def _mentioned(tables: list[Table], sql: str) -> list[Table]:
     return [t for t in tables if t.name.casefold() in words]
 
 
+def _tree(con: duckdb.DuckDBPyConnection, sql: str) -> Any:
+    return json.loads(con.execute("SELECT json_serialize_sql(?::VARCHAR)", [sql]).fetchall()[0][0])
+
+
 def plan(con: duckdb.DuckDBPyConnection, tables: list[Table], sql: str) -> dict[str, set[str]]:
     """Por cada tabla que usa la consulta, las columnas que hay que leer."""
-    tree = json.loads(con.execute("SELECT json_serialize_sql(?::VARCHAR)", [sql]).fetchall()[0][0])
+    tree = _tree(con, sql)
     if tree.get("error"):  # DESCRIBE, SUMMARIZE y otras formas que DuckDB no describe
         return {t.name: {c.name for c in t.columns} for t in _mentioned(tables, sql)}
     usage = _Usage(tree)
@@ -267,6 +273,53 @@ def plan(con: duckdb.DuckDBPyConnection, tables: list[Table], sql: str) -> dict[
         if columns is not None:
             found[t.name] = columns
     return found
+
+
+def _origins(tree: Any, tables: list[Table]) -> list[tuple[str, str]]:
+    """Nombre y tabla de cada columna del resultado, en orden; la tabla es '' si es un cálculo. [] si no se puede saber."""
+    fields = {t.name.casefold(): (t.name, [c.name for c in t.columns]) for t in tables}
+    sources: list[tuple[str, str, list[str]]] = []  # alias, tabla y columnas
+    merged: dict[str, set[str]] = {}  # por alias, las de USING, que con «*» ya salieron de la primera tabla
+
+    def add(part: dict[str, Any], defined: set[str]) -> None:
+        if part["type"] == "JOIN" and part.get("ref_type") != "NATURAL":
+            add(part["left"], defined)
+            first = len(sources)
+            add(part["right"], defined)
+            for alias, _name, _names in sources[first:]:
+                merged.setdefault(alias, set()).update(str(c).casefold() for c in part.get("using_columns") or ())
+            return
+        if part["type"] != "BASE_TABLE" or part["table_name"].casefold() in defined or part.get("column_name_alias"):
+            raise LookupError
+        name, names = fields[part["table_name"].casefold()]
+        sources.append(((part.get("alias") or name).casefold(), name, names))
+
+    def label(alias: str) -> str:
+        name = next((n for a, n, _names in sources if a == alias), "")
+        # La misma tabla dos veces se distingue por el alias.
+        return alias if sum(n == name for _a, n, _names in sources) > 1 else name
+
+    try:
+        node = tree["statements"][0]["node"]
+        add(node["from_table"], {str(entry["key"]).casefold() for entry in (node.get("cte_map") or {}).get("map", ())})
+        out: list[tuple[str, str]] = []
+        for item in node["select_list"]:
+            if item["type"] != "STAR":
+                parts = item.get("column_names") or [""]
+                out.append((item.get("alias") or parts[-1], label(parts[0].casefold()) if len(parts) == 2 else ""))
+                continue
+            if item.get("columns") or item.get("expr") or item.get("rename_list"):
+                return []
+            wanted = (item.get("relation_name") or "").casefold()
+            skip = {("", str(n).casefold()) for n in item.get("exclude_list") or ()}
+            skip |= {(n.get("table", "").casefold(), n["column"].casefold()) for n in item.get("qualified_exclude_list") or ()}
+            for alias, _name, names in sources:
+                if wanted in ("", alias):
+                    gone = {c for t, c in skip if t in ("", alias)} | (set() if wanted else merged.get(alias, set()))
+                    out += [(n, label(alias)) for n in names if n.casefold() not in gone]
+        return out
+    except (LookupError, TypeError, AttributeError):
+        return []
 
 
 # ----------------------------------------------------------------------------
@@ -522,15 +575,21 @@ def _running(
                             f"POSITIONAL JOIN (SELECT NULL::BOOLEAN AS __z FROM range({sources[-1].rows}))"
                         )
                     progress("Resolviendo la consulta…")
+                    tree = _tree(con, sql)
                     relation = con.sql(sql)
                     kinds = [str(t).upper() for t in relation.types]
                     reader = (getattr(relation, "to_arrow_reader", None) or relation.fetch_record_batch)(100_000)
                     taken: set[str] = set()
+                    # De qué tabla es cada columna. Si no coincide con lo que entregó DuckDB, a las repetidas se les pone un número.
+                    origins = _origins(tree, tables)
+                    if [n.casefold() for n, _t in origins if _t] != [f.name.casefold() for f, (_n, t) in zip(reader.schema, origins) if t] or (
+                            len(origins) != len(reader.schema)):
+                        origins = [("", "")] * len(reader.schema)
                     # Un total es de 128 bits: se entrega como entero común, salvo que no entre.
                     head = next(iter(reader), None)
                     bigints = [i for i, k in enumerate(kinds) if k == "HUGEINT" and (head is None or _fits(head.column(i)))]
                     fields = [
-                        pa.field(_unique(f.name, taken), pa.int64() if i in bigints else f.type)
+                        pa.field(_unique(f.name, taken, origins[i][1]), pa.int64() if i in bigints else f.type)
                         for i, f in enumerate(reader.schema)
                     ]
                     rest = reader if head is None else chain((head,), reader)
@@ -1124,7 +1183,7 @@ def run_cli(args: Any) -> int:
             files = [p for p in files if recipe.match(p) is not None]
             if ignored:
                 print(f"[AVISO] No están en la receta y no se pueden consultar: {', '.join(ignored)}.")
-            rules = {p: part.row_filter for p in files if (part := recipe.match(p)).row_filter is not None}
+            rules = {p: rows for p in files if (part := recipe.match(p)).row_filter is not None and (rows := part.row_filter.rows_only) is not None}
         elif args.filter:
             for p in files:
                 try:

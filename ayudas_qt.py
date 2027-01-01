@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import Iterable
 
 from PyQt5.QtCore import QEvent, QObject, QSize, Qt, QUrl
-from PyQt5.QtGui import QColor, QDesktopServices, QFont, QPalette
-from PyQt5.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QScrollArea, QSizePolicy, QStyle, QWidget
+from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QPalette
+from PyQt5.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QPushButton, QScrollArea, QSizePolicy, QStyle, QToolButton, QWidget
 
+import iconos
 import tema
 
 HINT_COLOR = QColor(tema.MUTED)  # 5,9 a 1 sobre blanco
@@ -92,6 +94,25 @@ def font(weight: int = QFont.Normal, points: float = tema.PT) -> QFont:
     return result
 
 
+class EdgeToggle(QToolButton):
+    """Flecha chica, al borde de un panel, para ocultarlo o volver a mostrarlo."""
+
+    WIDTH = 14
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("SideToggle")
+        self.setFixedSize(self.WIDTH, 44)
+        self.setIconSize(QSize(14, 14))
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def describe(self, to_left: bool, name: str, tip: str) -> None:
+        self.setIcon(QIcon(iconos.pixmap("plegar" if to_left else "desplegar", tema.MUTED, 14, self.devicePixelRatioF())))
+        self.setAccessibleName(name)
+        self.setToolTip(tip)
+
+
 def resize_to_screen(widget: QWidget, width: int, height: int) -> None:
     """Tamaño inicial, sin pasarse de la pantalla."""
     parent = widget.parentWidget()
@@ -100,6 +121,30 @@ def resize_to_screen(widget: QWidget, width: int, height: int) -> None:
     title = widget.style().pixelMetric(QStyle.PM_TitleBarHeight)
     free = screen.availableGeometry().size() - QSize(16, title + 16)
     widget.resize(QSize(width, height).boundedTo(free))
+
+
+class ElidedButton(QPushButton):
+    """Botón que abrevia su texto al ancho disponible, en lugar de ensanchar lo que lo contiene."""
+
+    def __init__(self, tip: str) -> None:
+        super().__init__()
+        self._full_text, self._tip = "", tip
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def set_text(self, text: str, names: Iterable[str] = ()) -> None:
+        """`names`: lo que el texto resume, para verlo completo en el tooltip."""
+        self._full_text = text
+        self.setAccessibleName(text)
+        self.setToolTip("\n".join([*names, *([""] if names else []), self._tip]))
+        self._refresh()
+
+    def _refresh(self) -> None:
+        room = max(0, self.width() - 26)  # los márgenes y el borde
+        self.setText(self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, room))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._refresh()
 
 
 class ElidedLabel(QLabel):

@@ -13,7 +13,7 @@ import mmap
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -22,21 +22,25 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import conversor_qvd as cqvd
+import filas
 
 _BLOCK_ROWS = 1_000_000
 _BLOCK_TEXT_BYTES = 16 * 1024 * 1024
 
 FECHA, NUMERO, TEXTO = "fecha", "numero", "texto"
+_CUIT = [("cuit", "es un CUIT o CUIL válido"), ("not_cuit", "no es un CUIT o CUIL válido")]
+_EMAIL = [("email", "es un e-mail bien escrito"), ("not_email", "no es un e-mail bien escrito")]
 _EMPTY = [("empty", "está vacío"), ("not_empty", "no está vacío")]
 OPERATORS: dict[str, list[tuple[str, str]]] = {
     FECHA: [("gt", "es posterior a"), ("ge", "desde"), ("lt", "es anterior a"), ("le", "hasta"),
             ("between", "está entre"), ("eq", "es igual a"), *_EMPTY],
     NUMERO: [("gt", "es mayor que"), ("ge", "es mayor o igual a"), ("lt", "es menor que"), ("le", "es menor o igual a"),
              ("between", "está entre"), ("eq", "es igual a"), ("ne", "es distinto de"), ("in", "está en la lista"),
-             *_EMPTY],
+             *_CUIT, *_EMPTY],
     TEXTO: [("contains", "contiene"), ("starts", "empieza con"), ("ends", "termina con"), ("eq", "es igual a"),
-            ("ne", "es distinto de"), ("in", "está en la lista"), *_EMPTY],
+            ("ne", "es distinto de"), ("in", "está en la lista"), *_CUIT, *_EMAIL, *_EMPTY],
 }
+NO_VALUE = ("empty", "not_empty", "cuit", "not_cuit", "email", "not_email")
 _KIND_NAMES = {FECHA: "de fecha", NUMERO: "numérico", TEXTO: "de texto"}
 
 
@@ -63,6 +67,28 @@ class RowFilter:
     conditions: tuple[Condition, ...] = field(default_factory=tuple)
     mode: str = "all"  # all | any | formula
     formula: str = ""
+    drop: Optional[filas.RowDrop] = None  # filas que se quitan o se marcan después, por repetidas o por valores atípicos
+
+    def fields(self, names: Iterable[str]) -> list[str]:
+        """Campos que hace falta leer para saber qué filas quedan. `names`: los del archivo."""
+        return list(dict.fromkeys([c.field for c in self.conditions] + (self.drop.fields(names) if self.drop is not None else [])))
+
+    @property
+    def rows_only(self) -> Optional["RowFilter"]:
+        """Lo que decide qué filas salen, sin las columnas que solo las marcan. None: salen todas."""
+        drop = self.drop.only_removes if self.drop is not None else None
+        return replace(self, drop=drop) if self.conditions or drop is not None else None
+
+    def as_request(self) -> dict[str, Any]:
+        """Para la constancia. Sin filas quitadas es igual al de las versiones anteriores, y las constancias siguen sirviendo."""
+        out = asdict(self)
+        if self.drop is None:
+            del out["drop"]
+        elif self.drop.checks:  # «hoy» no es lo mismo mañana
+            today = f"{datetime.date.today():%d/%m/%Y}"
+            for rule in out["drop"]["checks"]:
+                rule.update({k: today for k in ("value", "value2") if rule[k].strip().lower() == "hoy"})
+        return out
 
 
 # ============================================================================
@@ -231,7 +257,7 @@ def _numbers_in_list(text: str) -> list[float]:
 def _check_value(cond: Condition, kind: str) -> None:
     if cond.op not in dict(OPERATORS[kind]):
         raise FilterError(f"El campo {cond.field} es {_KIND_NAMES[kind]}: elegí un operador para ese tipo.", cond.field, kind)
-    if cond.op in ("empty", "not_empty"):
+    if cond.op in NO_VALUE:
         return
     if kind == TEXTO:
         if cond.op == "in":
@@ -268,7 +294,19 @@ def validate(rf: RowFilter, kinds: dict[str, str]) -> None:
             _check_value(cond, kinds[cond.field])
         except FilterError as exc:
             raise FilterError(f"Condición {i}: {exc}", exc.field, exc.kind) from None
-    _tree(rf)
+    if rf.drop is not None:
+        wrong = filas.problem(rf.drop, kinds)
+        if wrong:
+            raise FilterError(wrong)
+        for rule in rf.drop.checks:
+            import calidad
+
+            try:
+                calidad.validate_rule(rule, kinds)
+            except FilterError as exc:
+                raise FilterError(f"Regla de Calidad de {rule.field}: {exc}", exc.field, exc.kind) from None
+    if rf.conditions or rf.drop is None:
+        _tree(rf)
 
 
 def field_kinds(header: cqvd.QvdHeader) -> dict[str, str]:
@@ -437,6 +475,12 @@ def condition_marks(
     nsym = 0 if col.storage_kind == "empty" else col.header.no_of_symbols
     if nsym == 0:
         return null_mark
+    if cond.op in ("cuit", "not_cuit", "email", "not_email"):  # los vacíos no son válidos ni inválidos, igual que en Calidad
+        import calidad
+
+        bad = (calidad._bad_cuits if "cuit" in cond.op else calidad._bad_emails)(col, nsym, cancelled, progress)
+        blank = None if bad is None else condition_marks(col, Condition(cond.field, "empty"), cancelled)
+        return None if blank is None else np.append((bad if cond.op.startswith("not_") else ~bad) & ~blank[:-1], False)
     if kind == TEXTO:
         marks = _text_marks(col, cond, cancelled, progress)
         if marks is None:
@@ -469,11 +513,22 @@ def find_rows(
     cancelled: Callable[[], bool] = lambda: False,
     progress: Callable[[float, str], None] = lambda _f, _t: None,
     each: Optional[list[int]] = None,
+    found: Optional[filas.Findings] = None,
+    examples: int = 0,
 ) -> Optional[np.ndarray]:
     """Números de las filas que cumplen, en orden. `column` entrega el campo preparado. None si se canceló.
 
-    `each` recibe cuántas filas cumplen cada condición por separado.
+    `each` recibe cuántas filas cumplen cada condición por separado, y `found`, qué se encontró de repetidas y atípicos.
     """
+    if rf.drop is not None:
+        rows = None
+        share = 0.5 if rf.conditions else 0.0
+        if rf.conditions:
+            only = RowFilter(rf.conditions, rf.mode, rf.formula)
+            rows = find_rows(mm, header, only, column, cancelled, lambda f, t: progress(share * f, t), each)
+            if rows is None:
+                return None
+        return _without(mm, header, rf.drop, rows, column, cancelled, lambda f, t: progress(share + (1 - share) * f, t), found, examples)
     tree = _tree(rf)
     by_name = {fh.name: fh for fh in header.fields}
     marks: list[np.ndarray] = []
@@ -526,14 +581,30 @@ def find_rows(
     return np.concatenate(parts) if parts else np.empty(0, dtype=dtype)
 
 
+def _without(mm, header, drop, rows, column, cancelled, progress, found, examples) -> Optional[np.ndarray]:
+    class Stop(Exception):
+        pass
+
+    def check() -> None:
+        if cancelled():
+            raise Stop
+
+    try:
+        return filas.remove(mm, header, drop, rows, column, check, progress, found, examples)
+    except Stop:
+        return None
+
+
 def count_rows(
     qvd_path: Path,
     rf: RowFilter,
     cancel_event: Optional[threading.Event] = None,
     progress: Callable[[float, str], None] = lambda _f, _t: None,
     each: Optional[list[int]] = None,
+    found: Optional[filas.Findings] = None,
+    examples: int = 0,
 ) -> Optional[np.ndarray]:
-    """Abre el QVD en modo lectura y devuelve las filas que cumplen (None si se canceló). `each`: ver `find_rows`."""
+    """Abre el QVD en modo lectura y devuelve las filas que cumplen (None si se canceló). Lo demás: ver `find_rows`."""
     header = cqvd.parse_qvd_header(Path(qvd_path))
     try:
         validate(rf, {fh.name: _loose_kind(rf, fh.name) for fh in header.fields})
@@ -554,7 +625,7 @@ def count_rows(
                     cols[name] = cqvd.prepare_symbol_column(mm, header, fields[name])
                 return cols[name]
 
-            return find_rows(mm, header, rf, column, cancelled, progress, each)
+            return find_rows(mm, header, rf, column, cancelled, progress, each, found, examples)
         finally:
             cqvd.release_prepared_columns(list(cols.values()))
             try:
@@ -564,7 +635,21 @@ def count_rows(
 
 
 def _loose_kind(rf: RowFilter, name: str) -> str:
-    """Un tipo que admite las condiciones pedidas; el real se comprueba al leer el campo."""
+    """Un tipo que admite las condiciones y las reglas pedidas; el real se comprueba al leer el campo."""
+    rules = [rule for rule in rf.drop.checks if rule.field == name] if rf.drop is not None else []
+    if rules:
+        import calidad
+
+        for kind in (TEXTO, NUMERO, FECHA):
+            try:
+                for cond in rf.conditions:
+                    if cond.field == name:
+                        _check_value(cond, kind)
+                for rule in rules:
+                    calidad.validate_rule(rule, {name: kind})
+                return kind
+            except FilterError:
+                continue
     for cond in rf.conditions:
         if cond.field == name:
             for kind in (TEXTO, NUMERO, FECHA):
@@ -593,7 +678,7 @@ def describe_condition(cond: Condition, kind: str = TEXTO, values: bool = True) 
     dated = re.search(r"\d[/-]\d", cond.value) is not None
     labels = {op: text for k in (*((NUMERO, FECHA) if dated else (FECHA, NUMERO)), TEXTO, kind) for op, text in OPERATORS[k]}
     text = f"{cond.field} {labels.get(cond.op, cond.op)}"
-    if cond.op in ("empty", "not_empty"):
+    if cond.op in NO_VALUE:
         return text
     if not values:
         return f"{text} (valor oculto)"
@@ -616,7 +701,7 @@ def describe(rf: RowFilter, kinds: Optional[dict[str, str]] = None, values: bool
         lines.append(f"Combinación: {rf.formula.strip()}")
     elif len(rf.conditions) > 1:
         lines.append("Se cumplen todas" if rf.mode == "all" else "Se cumple alguna")
-    return lines
+    return lines + filas.describe(rf.drop)
 
 
 def explain(rf: RowFilter, kinds: Optional[dict[str, str]] = None) -> str:
@@ -640,13 +725,14 @@ def summary(rf: RowFilter, kinds: Optional[dict[str, str]] = None) -> str:
     if rf.mode == "formula":
         return "; ".join(describe(rf, kinds))
     parts = [describe_condition(c, (kinds or {}).get(c.field, TEXTO)) for c in rf.conditions]
-    return (" y " if rf.mode == "all" else " o ").join(parts)
+    return "; ".join(filter(None, [(" y " if rf.mode == "all" else " o ").join(parts), *filas.describe(rf.drop)]))
 
 
 CLI_HELP = (
     "Condición para filtrar filas; se puede repetir y se numeran en orden. Formas: \"CAMPO > 2024-01-01\" "
     "(también >=, <, <=, =, !=), \"CAMPO contiene texto\", \"CAMPO empieza texto\", \"CAMPO termina texto\", "
-    "\"CAMPO entre A y B\", \"CAMPO lista A;B;C\", \"CAMPO vacio\", \"CAMPO no vacio\"."
+    "\"CAMPO entre A y B\", \"CAMPO lista A;B;C\", \"CAMPO vacio\", \"CAMPO no vacio\", \"CAMPO es cuit\", \"CAMPO no es cuit\", "
+    "\"CAMPO es email\", \"CAMPO no es email\"."
 )
 
 
@@ -667,6 +753,9 @@ def parse_cli_condition(text: str, names: Iterable[str]) -> Condition:
                 return Condition(name, "empty")
             if re.fullmatch(r"no\s+(est[aá]\s+)?vac[ií]o", rest, re.I):
                 return Condition(name, "not_empty")
+            m = re.fullmatch(r"(no\s+)?es\s+(?:cui[tl]|(e-?mail))", rest, re.I)
+            if m:
+                return Condition(name, ("not_" if m[1] else "") + ("email" if m[2] else "cuit"))
             m = re.fullmatch(r"entre\s+(\S+)\s+y\s+(\S+)", rest, re.I)
             if m:
                 return Condition(name, "between", m[1], m[2])

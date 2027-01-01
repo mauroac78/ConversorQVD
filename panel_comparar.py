@@ -33,8 +33,11 @@ class CompareWorker(QueryWorker):
 class FieldsDialog(QDialog):
     """Elegir campos de una lista, con buscador."""
 
-    def __init__(self, parent: Optional[QWidget], title: str, text: str, names: list[str], checked: list[str], likely: list[str] = ()) -> None:
+    def __init__(self, parent: Optional[QWidget], title: str, text: str, names: list[str], checked: list[str], likely: list[str] = (),
+                 empty: bool = False) -> None:
+        """`empty`: si se puede aceptar sin elegir ninguno."""
         super().__init__(parent)
+        self._empty = empty
         self.setWindowTitle(title)
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         lay = QVBoxLayout(self)
@@ -84,7 +87,7 @@ class FieldsDialog(QDialog):
             item.setCheckState(state)
 
     def _sync(self) -> None:
-        self.btn_ok.setEnabled(bool(self.chosen()))
+        self.btn_ok.setEnabled(self._empty or bool(self.chosen()))
         self.btn_all.setText("Ninguno" if self.chosen() else "Todos")
 
     def _search(self, text: str) -> None:

@@ -1,5 +1,28 @@
 # Cambios de ConversorQVD
 
+## 1.8.0 (01/01/2027)
+
+- **Quitar filas repetidas:** en **Limpieza → Filas**, **Buscar** encuentra las que se repiten en toda la fila o en los campos que elijas, y las muestra. Nada se quita hasta que lo decidas. Puede quedar la primera, la última o la de mayor valor en un campo, por ejemplo la fecha más reciente. Se comparan los valores ya limpios: si se quitan los espacios, `Ana` y `Ana ` son la misma.
+- **Quitar filas con valores atípicos:** en el mismo lugar, para los campos numéricos que elijas. Se puede combinar con las repetidas y con el filtro, y siempre se ve cuántas filas quedan. Las quitadas se pueden guardar en otro archivo.
+- **Marcar en vez de quitar:** las filas repetidas y las que tienen atípicos se pueden dejar, con una columna de verdadero o falso que dice cuáles son: `REPETIDA` y `ATIPICO`. Se cambia entre dejar, marcar y quitar sin volver a buscar.
+- **Cambiar el tipo de dato:** en Limpieza, un campo se pasa a número, fecha, verdadero o falso, o texto.
+- **Números con coma y con punto en el mismo campo:** el formato **Ambos** lee cada valor con su separador. Lo que se puede leer de dos maneras, como «1.234», queda vacío y se avisa.
+- **Números muy chicos:** un valor como 0,00000007 ya no se ve como 0,0000. Siempre se guardó completo: era solo la forma de mostrarlo.
+- **Consultas que cruzan tablas:** si un campo está en las dos, el segundo lleva el nombre de su tabla, como `ID_CLIENTES`, en lugar de `ID_2`.
+- **Reemplazar valores:** una tabla con lo que dice un campo y lo que debe decir. Muestra cada valor con sus filas y propone unir los que se distinguen solo por mayúsculas, tildes, espacios o signos. La tabla se guarda en CSV y se usa en otros archivos.
+- **Completar con el valor anterior:** para planillas donde el dato está solo en la primera fila de cada grupo.
+- **Acciones por categoría:** el buscador de Limpieza las agrupa, con un color y un ícono para cada una.
+- **CUIT y CUIL:** una regla de **Calidad** comprueba que tengan 11 dígitos y el verificador correcto, escritos con guiones, barras, puntos o sin nada. Cada fila que no cumple dice por qué. **Sugerir…** la propone si el campo parece tener CUIT.
+- **Marcar o quitar las filas que no cumplen una regla:** en **Calidad**, cada regla puede agregar una columna de verdadero o falso, como `CUIT_ERROR`, o dejar esas filas afuera de la salida.
+- **E-mail:** una regla de **Calidad** comprueba que tengan la forma `nombre@dominio.com` y dice qué está mal en cada uno. También está en **Filtrar** y en **Limpieza**.
+- **Filtrar por CUIT:** en **Filtrar** hay condiciones para quedarse con los CUIT válidos o con los que no lo son, y en **Limpieza**, una acción que vacía los que están mal.
+- **Columnas casi vacías:** se propone no exportar las que tienen dato en menos del 1 % de las filas.
+- **Consultar, más simple:** **Guardar resultado…** reemplaza a **Convertir resultado** y al menú **Exportar**, que hacían lo mismo. La lista de tablas se puede ocultar con una flecha.
+- **Encabezado más claro:** ya no aparecen el nombre interno de la tabla ni las etiquetas **Original** y **Salida**, que parecían botones.
+- **Sugerencias que no se confunden:** la tabla de Limpieza dice «Se sugiere: …» y deja el valor como está hasta que la apliques. Se pueden descartar, y una acción que quitás no se vuelve a sugerir.
+- **Filtro incompleto:** la ayuda del archivo dice qué falta y dónde completarlo, y deja de figurar como listo para convertir.
+- **Línea de comandos:** `--replace`, `--drop-duplicates`, `--keep`, `--drop-outliers`, `--mark-duplicates`, `--mark-outliers` y `--drop-original`. Las recetas que usan algo de esto se abren con la 1.8.0 o una posterior.
+
 ## 1.7.0 (01/01/2027)
 
 - **Comparar dos versiones de un archivo:** en **Explorar → Comparar** elegís el QVD de antes, el de ahora y la clave, uno o varios campos que identifican a cada fila. Muestra cuántas filas son nuevas, se eliminaron, cambiaron o siguen iguales, y cada valor antes y después. Se comparan todas las filas de los originales, sin filtros ni limpiezas.

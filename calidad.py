@@ -8,12 +8,15 @@ from __future__ import annotations
 import datetime
 import html
 import mmap
+import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 
 import analisis
 import conversor_qvd as cqvd
@@ -25,14 +28,19 @@ ERROR, WARNING = "error", "aviso"
 SEVERITIES = {ERROR: "Error", WARNING: "Aviso"}
 NOT_EMPTY, UNIQUE, LENGTH, MAX_LENGTH = "not_empty", "unique", "length", "max_length"
 _LENGTHS = (LENGTH, MAX_LENGTH)
-NO_VALUE = (NOT_EMPTY, UNIQUE)
+CUIT, EMAIL = "cuit", "email"
+NO_VALUE = (NOT_EMPTY, UNIQUE, CUIT, EMAIL)
 _COMMON = [(NOT_EMPTY, "no está vacío"), (UNIQUE, "no se repite")]
 CHECKS: dict[str, list[tuple[str, str]]] = {
-    kind: _COMMON + [(op, text) for op, text in ops if op not in ("empty", "not_empty")]
+    kind: _COMMON + [(op, text) for op, text in ops if op not in filtros.NO_VALUE]
     for kind, ops in filtros.OPERATORS.items()
 }
+for _kind in (TEXTO, NUMERO):
+    CHECKS[_kind].insert(len(_COMMON), (CUIT, "es un CUIT o CUIL válido"))
+CHECKS[TEXTO].insert(len(_COMMON) + 1, (EMAIL, "es un e-mail bien escrito"))
 CHECKS[TEXTO] += [(LENGTH, "tiene de largo"), (MAX_LENGTH, "tiene de largo hasta")]
 TODAY = "hoy"
+MARK, REMOVE = "marcar", "quitar"  # qué se hace en la salida con las filas que no cumplen
 EXAMPLES = 5
 ROWS = 1000  # filas que no cumplen de las que se guarda el número, para mostrarlas
 # Resultado de una regla.
@@ -50,6 +58,12 @@ class Rule:
     value2: str = ""
     exact: bool = False
     severity: str = ERROR
+    action: str = ""  # MARK | REMOVE; vacío: las filas salen igual
+
+    @property
+    def test(self) -> "Rule":
+        """Lo que se comprueba, sin lo que se hace después: si es igual, el resultado sigue sirviendo."""
+        return replace(self, action="")
 
     def condition(self, kind: str = FECHA) -> Condition:
         """La regla como condición. En un campo de fecha, «hoy» es la fecha del día; en los demás, un texto más."""
@@ -163,6 +177,137 @@ def describe(rule: Rule, kind: str = TEXTO) -> str:
     return text + (" (exacto)" if rule.exact else "")
 
 
+# ============================================================================
+# CUIT y CUIL
+# ============================================================================
+
+_CUIT_WEIGHTS = (5, 4, 3, 2, 7, 6, 5, 4, 3, 2)
+_CUIT_NAME = re.compile(r"(?:^|[^a-z])(?:cuit|cuil)(?:[^a-z]|$)", re.IGNORECASE)
+
+
+def _digits(value: Any) -> str:
+    """Los dígitos de un CUIT, sin guiones, barras, puntos ni letras."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return re.sub("[^0-9]", "", str(value))
+
+
+def cuit_digit(first: str) -> Optional[int]:
+    """El dígito verificador de los primeros 10. None si con esos números no puede haber un CUIT."""
+    rest = 11 - sum(int(d) * w for d, w in zip(first, _CUIT_WEIGHTS)) % 11
+    return None if rest == 10 or not first.strip("0") else rest % 11
+
+
+def cuit_problem(value: Any) -> str:
+    """Qué tiene mal un CUIT, o '' si está bien."""
+    if not isinstance(value, str) and (value < 0 or value != int(value)):
+        return "No es un número entero positivo"
+    digits = _digits(value)
+    if not digits:
+        return "No tiene ningún número"
+    if len(digits) != 11:
+        return f"Tiene {len(digits)} dígito{'' if len(digits) == 1 else 's'}, y tienen que ser 11"
+    right = cuit_digit(digits[:10])
+    if right is None:
+        return "Ningún CUIT empieza con esos 10 dígitos"
+    return "" if right == int(digits[10]) else f"El dígito verificador es {digits[10]}, y tendría que ser {right}"
+
+
+def _bad_cuits(col: cqvd.PreparedColumn, size: int, cancelled: Callable[[], bool], progress: Callable[[float], None]) -> Optional[np.ndarray]:
+    """Lo mismo que `cuit_problem`, para todos los valores distintos de un campo. None si se canceló."""
+    out = np.ones(size, dtype=bool)
+    for start in range(0, size, 200_000):
+        if cancelled():
+            return None
+        ids = np.arange(start, min(size, start + 200_000), dtype=np.int64)
+        values = cqvd.materialize_column_chunk(col, ids)
+        if pa.types.is_integer(values.type) or pa.types.is_floating(values.type):
+            plain = np.nan_to_num(pc.fill_null(values, 0).to_numpy(zero_copy_only=False))
+            good = (plain >= 10**9) & (plain < 10**11) & (plain == np.floor(plain))
+            number = np.where(good, plain, 0).astype(np.int64)
+            good &= number >= 10**10
+        else:
+            digits = pc.fill_null(pc.replace_substring_regex(values.cast(pa.large_string()), "[^0-9]", ""), "")
+            right = pc.equal(pc.binary_length(digits), 11)
+            number = pc.if_else(right, digits, "0").cast(pa.int64()).to_numpy(zero_copy_only=False)
+            good = right.to_numpy(zero_copy_only=False).copy()
+        total = np.zeros(ids.size, dtype=np.int64)
+        for place, weight in enumerate(_CUIT_WEIGHTS):
+            total += number // 10 ** (10 - place) % 10 * weight
+        rest = 11 - total % 11
+        out[ids] = ~(good & (number >= 10) & (rest != 10) & (rest % 11 == number % 10))
+        progress((start + ids.size) / size)
+    return out
+
+
+def looks_like_cuit(name: str, values: Iterable[Any]) -> bool:
+    """Si un campo parece tener CUIT: por su nombre, o porque casi todos los valores mirados lo son."""
+    seen = [v for v in values if isinstance(v, (str, int, float)) and str(v).strip()]
+    if _CUIT_NAME.search(name):
+        return not seen or sum(len(_digits(v)) >= 8 for v in seen) * 2 >= len(seen)
+    return len(seen) >= 3 and sum(len(_digits(v)) == 11 and not cuit_problem(v) for v in seen) >= 0.8 * len(seen)
+
+
+# ============================================================================
+# E-mail
+# ============================================================================
+
+_LOCAL = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_EMAIL = rf"{_LOCAL}@(?:{_LABEL}\.)+(?:[A-Za-z]{{2,63}}|[Xx][Nn]--[A-Za-z0-9-]{{1,58}}[A-Za-z0-9])"
+_EMAIL_NAME = re.compile(r"(?:^|[^a-z])(?:e[-_ ]?mails?|mails?|correos?)(?:[^a-z]|$)", re.IGNORECASE)
+
+
+def email_problem(value: Any) -> str:
+    """Qué tiene mal escrita una dirección de e-mail, o '' si está bien. No dice si la casilla existe."""
+    text = str(value)
+    local, at, domain = text.partition("@")
+    if len(text) <= 254 and len(local) <= 64 and re.fullmatch(_EMAIL, text, re.A):
+        return ""
+    if text != text.strip():
+        return "Tiene espacios al principio o al final"
+    if not at:
+        return "No tiene @"
+    if "@" in domain:
+        return "Tiene más de una @"
+    if re.search(r"\s", text):
+        return "Tiene espacios"
+    if not local or not domain:
+        return f"Falta lo que va {'antes' if not local else 'después'} de la @"
+    wrong = next((c for c in text if not re.fullmatch(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~@.-]", c)), "")
+    if wrong:
+        return f"«{wrong}» no puede ir en un e-mail"
+    if ".." in text or local.startswith(".") or local.endswith(".") or domain.startswith(".") or domain.endswith("."):
+        return "Tiene un punto de más"
+    if "." not in domain:
+        return "Después de la @ falta la terminación, como .com"
+    if len(text) > 254 or len(local) > 64:
+        return "Es demasiado largo"
+    return "Lo que va después de la @ no es un dominio válido"
+
+
+def _bad_emails(col: cqvd.PreparedColumn, size: int, cancelled: Callable[[], bool], progress: Callable[[float], None]) -> Optional[np.ndarray]:
+    """Lo mismo que `email_problem`, para todos los valores distintos de un campo. None si se canceló."""
+    out = np.ones(size, dtype=bool)
+    for start in range(0, size, 200_000):
+        if cancelled():
+            return None
+        ids = np.arange(start, min(size, start + 200_000), dtype=np.int64)
+        texts = pc.fill_null(cqvd.materialize_column_chunk(col, ids).cast(pa.large_string()), "")
+        good = pc.and_(pc.match_substring_regex(texts, rf"\A{_EMAIL}\z"),
+                       pc.and_(pc.match_substring_regex(texts, r"\A[^@]{1,64}@"), pc.less_equal(pc.utf8_length(texts), 254)))
+        out[ids] = ~good.to_numpy(zero_copy_only=False)
+        progress((start + ids.size) / size)
+    return out
+
+
+def looks_like_email(name: str, values: Iterable[Any]) -> bool:
+    """Si un campo parece tener direcciones de e-mail: casi todos los valores mirados tienen @, o la mitad si el nombre lo dice."""
+    seen = [v for v in values if isinstance(v, str) and v.strip()]
+    share = sum("@" in v for v in seen) / len(seen) if seen else 0
+    return share >= (0.5 if _EMAIL_NAME.search(name) else 0.8)
+
+
 def reason(rule: Rule, value: Any) -> str:
     """Por qué `value` no cumple la regla."""
     dated = isinstance(value, datetime.date)
@@ -177,6 +322,10 @@ def reason(rule: Rule, value: Any) -> str:
     if rule.check in _LENGTHS:
         n = len(str(value))
         return f"Tiene {cqvd.format_number(n)} {'carácter' if n == 1 else 'caracteres'}"
+    if rule.check == CUIT:
+        return cuit_problem(value) or "No cumple"
+    if rule.check == EMAIL:
+        return email_problem(value) or "No cumple"
     return {
         NOT_EMPTY: "Está vacío", UNIQUE: "Se repite", "in": "No está en la lista", "ge": f"{below} {low}", "le": f"{above} {low}",
         "gt": f"No es posterior a {low}" if dated else f"No es mayor que {low}",
@@ -209,6 +358,9 @@ def _failing(
     if rule.check == UNIQUE:
         rows = analisis.merge_counts(counts, same)
         return ((rows if same is None else rows[same]) > 1) & ~blank
+    if rule.check in (CUIT, EMAIL):
+        bad = (_bad_cuits if rule.check == CUIT else _bad_emails)(col, counts.size, cancelled, progress)
+        return None if bad is None else bad & ~blank
     if rule.check in _LENGTHS:
         lengths = _symbol_lengths(col, cancelled)
         if cancelled():
@@ -279,6 +431,42 @@ def check_file(
             analisis._close_map(mm)
     progress(1.0, "")
     return report
+
+
+def failing_values(
+    mm: mmap.mmap, hdr: cqvd.QvdHeader, rules: Iterable[Rule], column: Callable[[str], cqvd.PreparedColumn], check: Callable[[], None],
+    progress: Callable[[float], None] = lambda _f: None,
+) -> dict[Rule, np.ndarray]:
+    """Por regla, qué valores distintos no cumplen (al final, si tampoco los nulos). Las que cumplen todas las filas no están.
+
+    Se mira el archivo entero, igual que en `check_file`. `check` puede lanzar una excepción para cancelar.
+    """
+
+    def cancelled() -> bool:
+        check()
+        return False
+
+    by_name = {fh.name: fh for fh in hdr.fields}
+    pending: dict[str, list[Result]] = {}
+    for rule in rules:
+        pending.setdefault(rule.field, []).append(Result(rule))
+    counts = {name: np.zeros(max(by_name[name].no_of_symbols, 0), dtype=np.int64) for name in pending}
+    nulls, seen = dict.fromkeys(counts, 0), 0
+    for rec in analisis._index_blocks(mm, hdr):
+        for name in pending:
+            nulls[name] += analisis._count_values(cqvd.unpack_field_indices(rec, by_name[name]), by_name[name], counts[name])
+        seen += len(rec)
+        del rec
+        check()
+        progress(0.3 * seen / max(1, hdr.no_of_records))
+    failing: list[tuple[Result, np.ndarray]] = []
+    for i, (name, results) in enumerate(pending.items()):
+        _check_field(column(name), results, counts[name], nulls[name], failing, cancelled,
+                     lambda f, i=i: progress(0.3 + 0.7 * (i + f) / len(pending)))
+        for res in results:
+            if res.problem:
+                raise FilterError(f"Regla de Calidad de {name}: {res.problem}")
+    return {res.rule: marks for res, marks in failing}
 
 
 def _find_failing_rows(
@@ -383,12 +571,19 @@ def suggest_rules(stats: Iterable[analisis.FieldStats]) -> list[Rule]:
             out.append(Rule(s.name, NOT_EMPTY))
         elif blanks <= 0.01 * s.rows:
             out.append(Rule(s.name, NOT_EMPTY, severity=WARNING))
+        cuit = s.kind in ("texto", "numero") and looks_like_cuit(s.name, s.sample)
+        if cuit:
+            out.append(Rule(s.name, CUIT))
+        elif s.kind == "texto" and looks_like_email(s.name, s.sample):
+            out.append(Rule(s.name, EMAIL))
         whole_or_short = s.kind == "texto" and (s.len_max or 0) <= 40 or s.kind == "numero" and isinstance(s.minimum, int)
         used = s.rows - s.nulls
         if used <= 0:
             continue
         if used > 1 and whole_or_short and s.distinct >= 0.99 * used:
             out.append(Rule(s.name, UNIQUE, severity=ERROR if s.distinct == used else WARNING))
+        if cuit:
+            continue
         if s.kind == "numero" and s.negatives is not None and s.minimum is not None and s.negatives <= 0.01 * used:
             out.append(Rule(s.name, "ge", "0", severity=WARNING))
         if s.kind == "fecha" and s.minimum is not None:
@@ -484,6 +679,8 @@ def to_dict(rule: Rule) -> dict[str, Any]:
         out["valor2"] = rule.value2
     if rule.exact:
         out["exacta"] = True
+    if rule.action:
+        out["filas"] = rule.action
     return out
 
 
@@ -491,16 +688,18 @@ def from_dict(data: Any) -> Rule:
     """Lanza ValueError, con un mensaje para la persona, si no es una regla."""
     if not isinstance(data, dict) or not isinstance(data.get("campo"), str) or not data["campo"].strip():
         raise ValueError("Hay una regla de calidad sin el nombre del campo.")
-    unknown = set(data) - {"campo", "regla", "gravedad", "valor", "valor2", "exacta"}
+    unknown = set(data) - {"campo", "regla", "gravedad", "valor", "valor2", "exacta", "filas"}
     if unknown:
         raise ValueError(f"No se reconoce «{sorted(unknown)[0]}» en una regla de {data['campo']}.")
     if str(data.get("regla")) not in {op for ops in CHECKS.values() for op, _ in ops}:
         raise ValueError(f"No se reconoce la regla «{data.get('regla')}» de {data['campo']}.")
     if str(data.get("gravedad", ERROR)) not in SEVERITIES:
         raise ValueError(f"«gravedad» admite {', '.join(SEVERITIES)}.")
+    if data.get("filas", "") not in ("", MARK, REMOVE):
+        raise ValueError(f"«filas» de una regla de {data['campo']} admite {MARK} y {REMOVE}.")
     if not all(isinstance(data.get(k, ""), str) for k in ("valor", "valor2")) or not isinstance(data.get("exacta", False), bool):
         raise ValueError(f"Una regla de {data['campo']} no tiene el formato esperado.")
     return Rule(
         data["campo"], data["regla"], data.get("valor", ""), data.get("valor2", ""), data.get("exacta", False),
-        data.get("gravedad", ERROR),
+        data.get("gravedad", ERROR), data.get("filas", ""),
     )

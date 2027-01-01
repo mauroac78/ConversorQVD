@@ -13,6 +13,7 @@ from PyQt5.QtWidgets import (
 import analisis
 import calidad
 import conversor_qvd as cqvd
+import filas
 import filtros
 import piezas
 from ayudas_qt import ignore_wheel, resize_to_screen, set_hint_color
@@ -45,17 +46,45 @@ class RuleEditor(ConditionEditor):
         label.setBuddy(self.cmb_severity)
         self.extra.addWidget(label)
         self.extra.addWidget(self.cmb_severity)
+        label = QLabel("Filas que no cumplen")
+        label.setProperty("class", "Muted")
+        self.action = piezas.Segment((("", "Dejar"), (calidad.MARK, "Marcar"), (calidad.REMOVE, "Quitar")), "Qué hacer en la salida con las filas que no cumplen")
+        for key, tip in (("", "Salen igual que las demás."), (calidad.MARK, "No quita ninguna fila: agrega una columna que dice cuáles son."),
+                         (calidad.REMOVE, "No van a la salida. El QVD no cambia.")):
+            self.action.buttons[key].setToolTip(tip)
+        self.action.chosen.connect(self._on_action)
+        self._action = ""
+        self.lbl_action = QLabel("")
+        self.lbl_action.setProperty("class", "Muted")
+        self.lbl_action.setWordWrap(True)
+        for widget in (label, self.action, self.lbl_action):
+            self.extra.addWidget(widget)
+        self.cmb_field.currentIndexChanged.connect(lambda _i: self._show_action())
         self.cmb_severity.currentIndexChanged.connect(lambda _i: self.changed.emit())
 
     def load_rule(self, kinds: dict[str, str], rule: calidad.Rule) -> None:
         self.blockSignals(True)
         self.cmb_severity.setCurrentIndex(self.cmb_severity.findData(rule.severity))
+        self._action = rule.action
+        self.action.set(rule.action)
         self.load(kinds, filtros.Condition(rule.field, rule.check, rule.value, rule.value2, rule.exact))
+        self._show_action()
         self.blockSignals(False)
+
+    def _on_action(self, action: str) -> None:
+        self._action = action
+        self._show_action()
+        self.changed.emit()
+
+    def _show_action(self) -> None:
+        name = self.cmb_field.currentText() or self._loaded.field
+        self.lbl_action.setText(f"Se agrega la columna {name}{filas.WRONG}: verdadero en las que no cumplen." if self._action == calidad.MARK
+                                else "No van a la salida." if self._action else "")
+        self.lbl_action.setVisible(bool(self._action))
 
     def rule(self) -> calidad.Rule:
         c = self.condition()
-        return calidad.Rule(c.field, c.op, c.value, c.value2, c.exact, self.cmb_severity.currentData())
+        return calidad.Rule(c.field, c.op, c.value, c.value2, c.exact, self.cmb_severity.currentData(), self._action)
 
 
 class QualityPanel(piezas.DetailPanel):
@@ -65,6 +94,7 @@ class QualityPanel(piezas.DetailPanel):
     COLUMNS = (
         ("Estado", "Resultado de la última comprobación.", False), ("Campo", "", False), ("Regla", "", False),
         ("No cumplen", "Filas que no cumplen la regla.", True), ("% del total", "De todas las filas del archivo.", True),
+        ("En la salida", "Qué se hace con las filas que no cumplen.", False),
     )
 
     def __init__(self) -> None:
@@ -142,7 +172,7 @@ class QualityPanel(piezas.DetailPanel):
         """Último resultado de una regla, si no cambió desde entonces."""
         if self._report is None or not 0 <= row < len(self._rules):
             return None
-        return next((res for res in self._report.results if res.rule == self._rules[row]), None)
+        return next((res for res in self._report.results if res.rule.test == self._rules[row].test), None)
 
     def state(self, row: int) -> str:
         res = self.result(row)
@@ -224,7 +254,7 @@ class QualityPanel(piezas.DetailPanel):
         if not self._rules:
             text = (
                 "Sin reglas. Agregá lo que cada campo tiene que cumplir, por ejemplo: no está vacío, no se repite o está entre "
-                "dos fechas.\nSugerir propone algunas según los datos. Las reglas no cambian la conversión."
+                "dos fechas.\nSugerir propone algunas según los datos. Cada una puede marcar o quitar las filas que no cumplen."
             )
         else:
             text = "" if shown or keep and row >= 0 else "Ninguna regla coincide con lo elegido arriba."
@@ -265,13 +295,15 @@ class QualityPanel(piezas.DetailPanel):
                 if rule.field not in self._kinds:
                     pill = "! Sin campo"
             text = _capital(calidad.describe(rule, self._kinds.get(rule.field, filtros.TEXTO)))
-            for c, value in enumerate((pill, rule.field, text, failed, share)):
+            done = {calidad.MARK: "Se marcan", calidad.REMOVE: "Se quitan"}.get(rule.action, "Se dejan")
+            for c, value in enumerate((pill, rule.field, text, failed, share, done)):
                 self.table.item(r, c).setText(value)
                 self.table.item(r, c).setToolTip(problem if c == 0 else value)
             self.table.item(r, 0).setData(piezas.TONE_ROLE, tone)
         for key, card in self.cards.items():
             card.set_value(number(counts[key]))
         self.chk_issues.setEnabled(bool(self._rules))
+        self.table.setColumnHidden(5, not any(rule.action for rule in self._rules))  # si todas salen igual, no agrega nada
         self.table.fit()
         self._apply_filter(keep=True)
         self._show_result()

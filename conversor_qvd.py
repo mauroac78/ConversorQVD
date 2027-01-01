@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 import argparse
 import csv
@@ -287,7 +287,7 @@ class HtmlCleanPool:
 
 def clean_arrow_type(ops: Iterable[str], source: Any = "string") -> pa.DataType:
     """Tipo de la columna limpia de un campo de tipo `source`."""
-    types = {"double": pa.float64(), "date32": pa.date32(), "int64": pa.int64(), "timestamp": pa.timestamp("us")}
+    types = {"double": pa.float64(), "date32": pa.date32(), "int64": pa.int64(), "timestamp": pa.timestamp("us"), "bool": pa.bool_()}
     return types.get(limpieza.result_type(ops, source), pa.string())
 
 
@@ -954,6 +954,13 @@ def _sample_indices(n_records: int, max_samples: int) -> list[int]:
     return sorted(idxs)
 
 
+def _carried_value(col: PreparedColumn, row: int, carried: Optional[dict[str, np.ndarray]], value: Any) -> Any:
+    """El valor que se limpia en una fila de la salida: el propio o, si se completa con el anterior, el que le toca."""
+    if not carried or col.header.name not in carried:
+        return value
+    return materialize_column_chunk(col, carried[col.header.name][row : row + 1].astype(np.int64)).to_pylist()[0]
+
+
 def verify_parquet_vs_qvd(
     header: QvdHeader,
     mm: mmap.mmap,
@@ -963,11 +970,15 @@ def verify_parquet_vs_qvd(
     clean_html_cols: Optional[list[str] | limpieza.Specs] = None,
     hidden: frozenset[str] = frozenset(),
     rows: Optional[np.ndarray] = None,
+    carried: Optional[dict[str, np.ndarray]] = None,
+    marks: Optional[dict[str, np.ndarray]] = None,
 ) -> dict[str, Any]:
     """Verifica metadatos y paridad valor-a-valor del Parquet contra los bytes del QVD.
 
-    Con `rows` (filas del QVD exportadas), cada fila de la salida se compara con su fila original.
+    Con `rows` (filas del QVD exportadas), cada fila de la salida se compara con su fila original. `marks`: las columnas
+    agregadas que dicen qué filas son repetidas o tienen atípicos.
     """
+    marks = marks or {}
     n_records = header.no_of_records if rows is None else len(rows)
     pf = pq.ParquetFile(parquet_path)
     meta = pf.metadata
@@ -977,7 +988,7 @@ def verify_parquet_vs_qvd(
         )
     clean_set = limpieza.specs(clean_html_cols)
     pq_names = pf.schema_arrow.names
-    expected_names = _output_names(cols, clean_set, hidden)
+    expected_names = [*_output_names(cols, clean_set, hidden), *marks]
     if pq_names != expected_names:
         raise AssertionError(
             f"Columnas distintas en {parquet_path.name}: Parquet={pq_names}, Esperadas={expected_names}"
@@ -1034,7 +1045,7 @@ def verify_parquet_vs_qvd(
                         )
                 if col.header.name in clean_set:
                     clean_name = f"{col.header.name}_LIMPIO"
-                    exp_clean = limpieza.limpiar(qvd_val, clean_set[col.header.name])
+                    exp_clean = limpieza.limpiar(_carried_value(col, global_row, carried, qvd_val), clean_set[col.header.name])
                     pq_clean = pq_row[clean_name]
                     if not _values_equal(exp_clean, pq_clean):
                         mismatches += 1
@@ -1042,6 +1053,11 @@ def verify_parquet_vs_qvd(
                             details.append(
                                 f"Fila {global_row}, col '{clean_name}': Esperado={exp_clean!r} vs Parquet={pq_clean!r}"
                             )
+            for name, mark in marks.items():
+                if pq_row[name] is not bool(mark[global_row]):
+                    mismatches += 1
+                    if len(details) < 10:
+                        details.append(f"Fila {global_row}, col '{name}': Esperado={bool(mark[global_row])} vs Parquet={pq_row[name]!r}")
 
     return {
         "status": "OK" if mismatches == 0 else "FAIL",
@@ -1149,14 +1165,17 @@ def verify_csv_vs_qvd(
     hidden: frozenset[str] = frozenset(),
     rows: Optional[np.ndarray] = None,
     check: Optional[Callable[[], None]] = None,
+    carried: Optional[dict[str, np.ndarray]] = None,
+    marks: Optional[dict[str, np.ndarray]] = None,
 ) -> dict[str, Any]:
     """Verifica encabezado, estructura con saltos de línea y valores del CSV contra el QVD."""
+    marks = marks or {}
     csv.field_size_limit(min(sys.maxsize, 128 * 1024 * 1024))
     delim = normalize_csv_delimiter(csv_sep)
     comp = csv_compression.lower()
     clean_set = limpieza.specs(clean_html_cols)
 
-    expected_names = _output_names(cols, clean_set, hidden)
+    expected_names = [*_output_names(cols, clean_set, hidden), *marks]
 
     zf: Optional[zipfile.ZipFile] = None
     raw_stream: Any = None
@@ -1255,7 +1274,7 @@ def verify_csv_vs_qvd(
                                 )
                         pos_c += 1
                     if col.header.name in clean_set:
-                        exp_clean = limpieza.limpiar(qvd_val, clean_set[col.header.name])
+                        exp_clean = limpieza.limpiar(_carried_value(col, idx_r, carried, qvd_val), clean_set[col.header.name])
                         if not _csv_value_matches(exp_clean, csv_row[pos_c]):
                             mismatches += 1
                             if len(details) < 10:
@@ -1263,6 +1282,12 @@ def verify_csv_vs_qvd(
                                     f"Fila {idx_r}, col '{col.header.name}_LIMPIO': Esperado={exp_clean!r} vs CSV={csv_row[pos_c]!r}"
                                 )
                         pos_c += 1
+                for name, mark in marks.items():
+                    if not _csv_value_matches(bool(mark[idx_r]), csv_row[pos_c]):
+                        mismatches += 1
+                        if len(details) < 10:
+                            details.append(f"Fila {idx_r}, col '{name}': Esperado={bool(mark[idx_r])} vs CSV={csv_row[pos_c]!r}")
+                    pos_c += 1
 
         if full_scan and row_count != n_records:
             raise AssertionError(
@@ -1571,7 +1596,7 @@ def profile_parquet_types(
                 else:
                     column = '"' + clean_name.replace('"', '""') + '"'
                     c_nulls = total_rows - con.execute(f"SELECT count({column}) FROM read_parquet({pq_sql})").fetchone()[0]
-                    c_rec, c_note = {"double": "DOUBLE", "date32": "DATE"}[kind], ""
+                    c_rec, c_note = {"double": "DOUBLE", "date32": "DATE", "int64": "BIGINT", "bool": "BOOLEAN"}.get(kind, kind.upper()), ""
                 c_notes = about + (f"; {c_note}" if c_note else "")
                 profiles.append(
                     ColumnProfile(
@@ -2019,8 +2044,13 @@ def _output_columns(
     timings: Optional[dict[str, float]] = None,
     failed: Optional[dict[str, set[int]]] = None,
     bad_dates: Optional[dict[str, int]] = None,
+    reader: Optional[QvdReader] = None,
+    carried: Optional[dict[str, np.ndarray]] = None,
 ) -> Callable[[PreparedColumn, pa.Array, np.ndarray], list[pa.Array]]:
-    """Qué columnas de salida genera cada campo leído: el original, su versión `_LIMPIO` o ambas."""
+    """Qué columnas de salida genera cada campo leído: el original, su versión `_LIMPIO` o ambas.
+
+    `carried`: en los campos que se completan con el valor anterior, qué símbolo le toca a cada fila de la salida.
+    """
 
     def derive(col: PreparedColumn, arr: pa.Array, idx: np.ndarray) -> list[pa.Array]:
         name = col.header.name
@@ -2029,6 +2059,9 @@ def _output_columns(
             bad_dates[name] = bad_dates.get(name, 0) + int(col.bad_dates[idx[idx >= 0]].sum())
         if name in clean_set:
             t_clean = time.perf_counter()
+            if carried and name in carried:
+                idx = carried[name][reader.position : reader.position + len(idx)].astype(np.int64)
+                arr = materialize_column_chunk(col, idx)
             out.append(clean_html_chunk_from_indices(
                 arr, idx, cache=caches.get(name), cleaner=cleaner, ops=clean_set[name],
                 failed=failed.setdefault(name, set()) if failed is not None else None,
@@ -2038,6 +2071,27 @@ def _output_columns(
         return out
 
     return derive
+
+
+def _mark_profiles(marks: dict[str, np.ndarray], about: dict[str, str]) -> list[ColumnProfile]:
+    """El resumen de las columnas que dicen qué filas son repetidas o tienen atípicos."""
+    return [
+        ColumnProfile(
+            name=name, xml_format="(derivada)", symbol_summary="Marca de filas", parquet_type="bool", total_rows=len(mark), null_count=0,
+            recommendation="BOOLEAN", notes=f"{about[name]}; verdadero en {format_number(int(np.count_nonzero(mark)))} filas",
+        )
+        for name, mark in marks.items()
+    ]
+
+
+def _with_marks(batches: Iterator[pa.RecordBatch], schema: pa.Schema, marks: dict[str, np.ndarray]) -> Iterator[pa.RecordBatch]:
+    """Los mismos lotes con las columnas de `marks`, que traen un valor por fila de la salida."""
+    done = 0
+    with closing(batches):
+        for batch in batches:
+            extra = [pa.array(mark[done : done + batch.num_rows]) for mark in marks.values()]
+            done += batch.num_rows
+            yield pa.RecordBatch.from_arrays([*batch.columns, *extra], schema=schema)
 
 
 def output_field_names(
@@ -2241,13 +2295,15 @@ def process_qvd_file(
     clean_html_cols = list(limpieza.specs(clean_html_cols))
     source_stat = qvd_path.stat()
     # Lo que define la salida: si algo de esto cambia, hay que volver a convertir.
+    import filas
+
     request: dict[str, Any] = {
         "formato": fmt,
         "opciones": [compression] if fmt == "parquet" else [normalize_csv_delimiter(csv_sep), csv_compression, csv_quoting],
         "exportar": sorted(export_cols) if export_cols is not None else None,
         "limpiar_html": sorted(c for c, ops in clean_ops.items() if ops == limpieza.HTML),
         "detectar_html": clean_html_auto,
-        "filtro": asdict(row_filter) if row_filter is not None else None,
+        "filtro": row_filter.as_request() if row_filter is not None else None,
         "renombrar": renames,
         "numero_o_texto": dual_modes,
     }
@@ -2268,6 +2324,9 @@ def process_qvd_file(
     profiles: list[ColumnProfile] = []
     hidden: frozenset[str] = frozenset()
     rows: Optional[np.ndarray] = None  # filas del QVD a exportar; None: todas
+    found = filas.Findings()
+    marks: dict[str, np.ndarray] = {}  # columnas que dicen qué filas son repetidas o tienen atípicos
+    mark_notes: dict[str, str] = {}
 
     def _hashing(message: str, start: float) -> Callable[[float], None]:
         def on_block(frac: float) -> None:
@@ -2323,7 +2382,7 @@ def process_qvd_file(
             to_clean = {n for n in names if n.lower() in {c.lower() for c in clean_html_cols or []}}
             if not wanted and not to_clean:
                 raise SelectionError("No hay ningún campo para exportar.")
-            in_filter = {c.field for c in row_filter.conditions} if row_filter is not None else set()
+            in_filter = set(row_filter.fields(names)) if row_filter is not None else set()
             hidden = frozenset(to_clean - wanted)
             filter_only = in_filter - wanted - to_clean
             fields = [fh for fh in fields if fh.name in wanted | to_clean | in_filter]
@@ -2357,6 +2416,7 @@ def process_qvd_file(
                         by_name.__getitem__,
                         cancelled=lambda: cancel_event is not None and cancel_event.is_set(),
                         progress=lambda f, label: _emit("filtering", 0.13 + 0.01 * f, f"Filtrando filas: {label}"),
+                        found=found,
                     )
                     _check_cancel()
                     out_rows = len(rows)
@@ -2369,10 +2429,13 @@ def process_qvd_file(
                     }
                     report["source_rows"] = header.no_of_records
                     report["no_of_records"] = out_rows
+                    if row_filter.drop is not None and row_filter.drop.only_removes is not None:
+                        report["dropped_rows"] = {"filtered": found.filtered, "outliers": found.outlier_rows if row_filter.drop.drop_outliers else 0,
+                                                  "duplicates": found.extra if row_filter.drop.duplicates else 0, "rules": found.rejected}
                     report["filter_seconds"] = round(time.perf_counter() - t_filter, 3)
                     print("Filtro de filas: " + " | ".join(lines))
                     print(
-                        f"Cumplen {format_number(out_rows)} de {format_number(header.no_of_records)} filas "
+                        f"{'Cumplen' if row_filter.conditions else 'Salen'} {format_number(out_rows)} de {format_number(header.no_of_records)} filas "
                         f"({format_number(report['filter_seconds'], 2)}s)"
                     )
                     if out_rows == 0:
@@ -2433,6 +2496,12 @@ def process_qvd_file(
                         if ops != tuple(report["clean_operations"][name]):
                             print(f"Limpieza de {name}: {limpieza.describe(ops)}")
                             report.setdefault("clean_values", {})[name] = limpieza.describe(ops)
+                carried: dict[str, np.ndarray] = {}
+                if not inspect_only:
+                    for c in cols:
+                        if limpieza.PREVIOUS in clean_set.get(c.header.name, ()):
+                            _emit("symbols", 0.145, f"Buscando el valor anterior de {c.header.name}...")
+                            carried[c.header.name] = filas.carry_forward(mm, header, c, clean_set[c.header.name], rows, _check_cancel)
                 clean_caches = {name: {} for name in active_clean_cols}
                 report["clean_html_columns"] = active_clean_cols
                 prep_secs = time.perf_counter() - t_prep
@@ -2465,7 +2534,15 @@ def process_qvd_file(
                         schema_fields.append(pa.field(f"{c.header.name}_LIMPIO", clean_arrow_type(clean_set[c.header.name], c.arrow_type), nullable=True))
                 if not schema_fields:
                     raise SelectionError("No hay ningún campo para exportar.")
-                schema = pa.schema(schema_fields)
+                schema = plain_schema = pa.schema(schema_fields)
+                if row_filter is not None:
+                    names_of = filas.mark_names(row_filter.drop, schema.names)
+                    marks = {name: found.marks[mark] for mark, name in names_of.items()}
+                    mark_notes = {name: {filas.REPEATED: "repetidas de más", filas.OUTLIER: "filas con valores atípicos"}.get(mark, "filas que no cumplen las reglas") for mark, name in names_of.items()}
+                if marks:
+                    schema = pa.schema([*schema_fields, *(pa.field(name, pa.bool_()) for name in marks)])
+                    report["mark_columns"] = {name: int(np.count_nonzero(mark)) for name, mark in marks.items()}
+                    print("Columnas agregadas: " + ", ".join(f"{name} (verdadero en {format_number(n)} filas)" for name, n in report["mark_columns"].items()))
                 chunk_rows = choose_chunk_rows(cols, target_chunk_mb, clean_html_set=clean_set)
                 clean_msg = (
                     f" | +limpieza: {', '.join(f'{c}_LIMPIO' for c in active_clean_cols)}"
@@ -2519,8 +2596,8 @@ def process_qvd_file(
                 try:
                     total_chunks = max(1, (out_rows + chunk_rows - 1) // chunk_rows)
                     done = 0
-                    derive = _output_columns(clean_set, hidden, clean_caches, cleaner, timings, not_converted, bad_dates)
-                    with closing(reader.batches(rows, chunk_rows, schema, derive)) as batches:
+                    derive = _output_columns(clean_set, hidden, clean_caches, cleaner, timings, not_converted, bad_dates, reader, carried)
+                    with closing(_with_marks(reader.batches(rows, chunk_rows, plain_schema, derive), schema, marks)) as batches:
                         _check_cancel()
                         for batch in batches:
                             writer.write_batch(batch)
@@ -2590,6 +2667,8 @@ def process_qvd_file(
                             clean_html_cols=clean_set,
                             hidden=hidden,
                             rows=rows,
+                            carried=carried,
+                            marks=marks,
                         )
                     else:
                         verification = verify_csv_vs_qvd(
@@ -2605,6 +2684,8 @@ def process_qvd_file(
                             hidden=hidden,
                             rows=rows,
                             check=_check_cancel,
+                            carried=carried,
+                            marks=marks,
                         )
                     if verify_full:
                         if with_html and plan.clean_processes:
@@ -2620,9 +2701,10 @@ def process_qvd_file(
                                 total_rows=out_rows,
                             )
 
-                        derive = _output_columns(clean_set, hidden, {name: {} for name in active_clean_cols}, cleaner)
+                        derive = _output_columns(
+                            clean_set, hidden, {name: {} for name in active_clean_cols}, cleaner, reader=reader, carried=carried)
                         with (
-                            closing(reader.batches(rows, chunk_rows, schema, derive)) as expected,
+                            closing(_with_marks(reader.batches(rows, chunk_rows, plain_schema, derive), schema, marks)) as expected,
                             closing(
                                 read_output_batches(tmp_output_path, schema, fmt, csv_sep, csv_compression, inner_csv_name)
                             ) as actual,
@@ -2649,7 +2731,7 @@ def process_qvd_file(
                     t_prof = time.perf_counter()
                     profiles = build_profiles_from_symbols_and_nulls(
                         header, cols, null_counts, clean_html_cols=clean_set, hidden=hidden, total_rows=out_rows
-                    )
+                    ) + _mark_profiles(marks, mark_notes)
                     prof_secs = time.perf_counter() - t_prof
                     print(f"\nResumen de campos y nulos ({format_number(prof_secs, 2)}s):")
                     _print_profiles_table(profiles, inspect_mode=False)
@@ -2672,7 +2754,7 @@ def process_qvd_file(
                 on_column=lambda i, n, name: _emit(
                     "profiling", 0.94 + 0.05 * i / n, f"Perfilando campos ({i + 1}/{n}): {name}"
                 ),
-            )
+            ) + _mark_profiles(marks, mark_notes)
             prof_secs = time.perf_counter() - t_prof
             print(f"\nInforme de tipos según datos reales ({format_number(prof_secs, 2)}s):")
             _print_profiles_table(profiles, inspect_mode=False)
@@ -2825,9 +2907,19 @@ def _filter_help() -> str:
     return filtros.CLI_HELP.replace("%", "%%")
 
 
-def _selection_from_args(args: argparse.Namespace, qvd_path: Path) -> tuple[Optional[list[str]], Optional[Any]]:
-    """Campos a exportar y filtro de filas pedidos por línea de comandos, para un archivo."""
-    if not (args.columns or args.exclude_columns or args.filter or args.filter_combine):
+def _selection_from_args(
+    args: argparse.Namespace, qvd_path: Path, clean: Optional[limpieza.Specs] = None
+) -> tuple[Optional[list[str]], Optional[Any]]:
+    """Campos a exportar y filas pedidas por línea de comandos, para un archivo. `clean`: con qué limpiezas se comparan."""
+    import filas
+
+    repeated, outliers = args.drop_duplicates or args.mark_duplicates, args.drop_outliers or args.mark_outliers
+    if args.keep and not repeated:
+        raise ValueError("--keep necesita --drop-duplicates o --mark-duplicates.")
+    for what in ("duplicates", "outliers"):
+        if getattr(args, f"drop_{what}") and getattr(args, f"mark_{what}"):
+            raise ValueError(f"--drop-{what} y --mark-{what} no van juntas: las filas se quitan o se marcan.")
+    if not (args.columns or args.exclude_columns or args.filter or args.filter_combine or repeated or outliers):
         return None, None
     import filtros
 
@@ -2846,13 +2938,26 @@ def _selection_from_args(args: argparse.Namespace, qvd_path: Path) -> tuple[Opti
         wanted = resolve(args.columns) if args.columns else set(names)
         wanted -= resolve(args.exclude_columns) if args.exclude_columns else set()
         export = [n for n in names if n in wanted]
+    drop = None
+    if repeated or outliers:
+        keep, _eq, by = args.keep.partition("=")
+        in_order = lambda raw: tuple(n for n in names if n in resolve(raw))  # noqa: E731
+        drop = filas.RowDrop(
+            bool(args.drop_duplicates), in_order(repeated) if (repeated or "*") != "*" else (),
+            keep.strip() or filas.FIRST, by_lower.get(by.strip().lower(), by.strip()),
+            bool(args.drop_outliers), in_order(outliers) if outliers else (), tuple((clean or {}).items()),
+            mark_duplicates=bool(args.mark_duplicates), mark_outliers=bool(args.mark_outliers),
+        )
+        wrong = filas.problem(drop, names)
+        if wrong:
+            raise SelectionError(wrong)
     if not args.filter:
         if args.filter_combine:
             raise ValueError("--filter-combine necesita al menos un --filter.")
-        return export, None
+        return export, filtros.RowFilter(drop=drop) if drop is not None else None
     conditions = tuple(filtros.parse_cli_condition(text, names) for text in args.filter)
     mode = "formula" if args.filter_combine else "all"
-    return export, filtros.RowFilter(conditions, mode, args.filter_combine or "")
+    return export, filtros.RowFilter(conditions, mode, args.filter_combine or "", drop)
 
 
 def _pairs_from_args(raw: list[str], option: str, names: list[str]) -> dict[str, str]:
@@ -2999,8 +3104,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--clean", action="append", default=None, metavar="CAMPO=LIMPIEZA+LIMPIEZA",
         help=(
             "Agrega <CAMPO>_LIMPIO con el texto limpio o convertido a número o fecha. Limpiezas: "
-            + ", ".join("completar=VALOR" if key == "completar" else key for key in limpieza.BY_KEY) + ". Se puede repetir."
+            + ", ".join("completar=VALOR" if key == "completar" else key for key in limpieza.BY_KEY if key != "reemplazar")
+            + ". Se puede repetir."
         ),
+    )
+    parser.add_argument(
+        "--replace", action="append", default=None, metavar="CAMPO=TABLA.csv",
+        help="Agrega <CAMPO>_LIMPIO con los valores cambiados según un CSV de dos columnas: dice y debe decir. Busca los valores "
+             "como quedan después de las otras limpiezas de texto. Se puede repetir.",
+    )
+    parser.add_argument(
+        "--drop-duplicates", default=None, metavar="CAMPO,CAMPO",
+        help="Deja una sola de las filas que repiten esos campos. Con * se compara la fila completa.",
+    )
+    parser.add_argument(
+        "--keep", default="", metavar="CUÁL",
+        help="Con --drop-duplicates o --mark-duplicates, con cuál quedarse: primera (por defecto), ultima o mayor=CAMPO.",
+    )
+    parser.add_argument(
+        "--drop-outliers", default=None, metavar="CAMPO,CAMPO",
+        help="Quita las filas con valores atípicos en esos campos numéricos: más de 1,5 veces el rango entre cuartiles.",
+    )
+    parser.add_argument(
+        "--mark-duplicates", default=None, metavar="CAMPO,CAMPO",
+        help="No quita filas: agrega la columna REPETIDA, verdadera en las que sobran. Con * se compara la fila completa.",
+    )
+    parser.add_argument(
+        "--mark-outliers", default=None, metavar="CAMPO,CAMPO",
+        help="No quita filas: agrega la columna ATIPICO, verdadera en las que tienen un valor atípico en esos campos.",
+    )
+    parser.add_argument(
+        "--drop-original", action="store_true",
+        help="Busca repetidas y atípicos en los valores originales. Normalmente se usan los ya limpios con --clean y --replace.",
     )
     parser.add_argument(
         "--columns",
@@ -3382,16 +3517,20 @@ def _run_cli(args: argparse.Namespace) -> int:
                     print(f"[AVISO] {qvd_path.name} tiene campos que no estaban al guardar la receta; {does}: {', '.join(fresh)}.")
                 selection = file_recipe.engine_options()
             else:
-                export_cols, row_filter = _selection_from_args(args, qvd_path)
-                selection = {"export_cols": export_cols, "row_filter": row_filter, "clean_html_cols": file_explicit}
-                if args.clean:
+                selection: dict[str, Any] = {"clean_html_cols": file_explicit}
+                if args.clean or args.replace:
                     names = [fh.name for fh in parse_qvd_header(qvd_path).fields]
-                    wanted = _pairs_from_args(args.clean, "--clean", names)
+                    wanted = {n: ops.split("+") for n, ops in _pairs_from_args(args.clean or [], "--clean", names).items()}
                     try:
-                        extra = {name: limpieza.normalize(op.strip() for op in ops.split("+")) for name, ops in wanted.items()}
+                        for name, table in _pairs_from_args(args.replace or [], "--replace", names).items():
+                            wanted.setdefault(name, []).append(limpieza.replacing(limpieza.read_table(Path(table))))
+                        extra = {name: limpieza.normalize(op if op.startswith("reemplazar=") else op.strip() for op in ops)
+                                 for name, ops in wanted.items()}
                     except ValueError as exc:
                         raise SelectionError(str(exc)) from None
                     selection["clean_html_cols"] = {**limpieza.specs(file_explicit), **extra}
+                selection["export_cols"], selection["row_filter"] = _selection_from_args(
+                    args, qvd_path, limpieza.specs(selection["clean_html_cols"]) if not args.drop_original else {})
                 if args.rename or args.dual:
                     names = [fh.name for fh in parse_qvd_header(qvd_path).fields]
                     selection["renames"] = _pairs_from_args(args.rename or [], "--rename", names)
@@ -3439,7 +3578,7 @@ def _run_cli(args: argparse.Namespace) -> int:
         else:
             results += _build_database(database, qvd_files, convert)
     else:
-        partial = bool(args.columns or args.exclude_columns or args.filter) and not args.inspect_only
+        partial = bool(args.columns or args.exclude_columns or args.filter or args.drop_duplicates or args.drop_outliers) and not args.inspect_only
         output_stems = assign_output_stems(
             qvd_files, output_dir, [recipe.match(p).is_partial if recipe is not None else partial for p in qvd_files]
         )

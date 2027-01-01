@@ -183,7 +183,7 @@ explorar.close()
 ver(w, gui.QUALITY_VIEW)
 R_ = gui.calidad.Rule
 actual.rules = [
-    R_("COD_PRODUCTO", "unique"), R_("PRECIO", "ge", "1000", severity="aviso"),
+    R_("COD_PRODUCTO", "unique"), R_("PRECIO", "ge", "1000", severity="aviso", action="marcar"),
     R_("FECHA_ALTA", "between", "01/01/2019", "hoy"),
 ]
 w._refresh_extra_views()
@@ -194,7 +194,7 @@ panel_q.edit(1)
 t.esperar(lambda: w._rows_worker is None and panel_q.rows_view.table.rowCount() > 0)
 guardar(w, "23_calidad", [
     w.view_buttons[gui.QUALITY_VIEW], panel_q.cards_box, w.btn_add_rule, w.btn_suggest, w.btn_check, panel_q.table,
-    panel_q.editor.cmb_severity, panel_q.rows_view, w.btn_quality_report,
+    panel_q.editor.cmb_severity, panel_q.editor.action, panel_q.rows_view, w.btn_quality_report,
 ])
 actual.rules = []
 w.tbl_files.selectRow(0)
@@ -316,6 +316,50 @@ guardar(w, "03c_completar", [
     encabezado(limpieza.examples, 2), limpieza.original,
 ])
 w.close()
+import tabla_reemplazos  # noqa: E402
+
+w = t.ventana(W / "out3e", t.ventas(DATOS / "VENTAS.qvd"))
+w.resize(1260, 840)
+w.tbl_files.selectRow(0)
+ver(w, gui.CLEAN_VIEW)
+limpieza = w.clean_panel
+t.esperar(lambda: w._sample_worker is None and limpieza.table.rowCount())
+limpieza.select(limpieza.row_of("PROVINCIA"))
+limpieza.add_action("extremos")
+original = tabla_reemplazos.TableDialog.exec_
+
+
+def retratar(dialogo) -> int:
+    dialogo.resize(760, 470)
+    dialogo.show()
+    t.esperar(lambda: bool(dialogo._found))
+    dialogo.table.item(0, tabla_reemplazos.SHOULD).setText("SANTA FE")
+    pausa()
+    guardar_ventana(dialogo, "03e_reemplazar", [
+        encabezado(dialogo.table, 0), encabezado(dialogo.table, 2), encabezado(dialogo.table, 3), dialogo.btn_similar, dialogo.cmb_rest,
+        dialogo.btn_load, dialogo.btn_ok,
+    ])
+    return dialogo.Rejected
+
+
+tabla_reemplazos.TableDialog.exec_ = retratar
+limpieza.add_action("reemplazar")
+tabla_reemplazos.TableDialog.exec_ = original
+w.clean_mode.buttons[True].click()
+filas = w.rows_panel
+filas._change(keys=("NRO",), outliers=("IMPORTE",))
+filas.btn_search.click()
+t.esperar(lambda: w._detect_worker is None)
+filas.repeated.buttons[True].click()
+pausa()
+t.esperar(lambda: w._detect_worker is None and w.items[0].found is not None)
+filas.select(1)
+t.esperar(lambda: filas.rows_view.table.rowCount() == 2)
+guardar(w, "03f_filas", [
+    w.clean_mode, filas.whole, filas.repeated, filas.btn_outliers, filas.btn_search, filas.cards_box, filas.table, filas.rows_view.table,
+    filas.btn_save,
+])
+w.close()
 w = principal
 
 # 4 · Opciones de CSV, con la revisión del separador
@@ -426,13 +470,13 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="1.7.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="1.8.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 
 
 w.resize(1260, 840)
-w.update_notice.show_version("1.7.0")
+w.update_notice.show_version("1.8.0")
 guardar(w, "21_aviso", [w.update_notice], recorte=QRect(0, 0, 1260, 100))
 
 
@@ -471,7 +515,7 @@ assert panel.results.rowCount() == 8, panel.lbl_status.text()
 panel.tree.expandAll()  # empiezan cerradas, y la guía explica los íconos de los campos
 guardar(w, "20_consultar", [
     panel.tree, panel.cmb_rows, panel.btn_examples, panel.btn_run, panel.lbl_status, panel.results, panel.btn_convert,
-    panel.btn_export,
+    panel.btn_tables,
 ])
 
 # 27 · Convertir a una base DuckDB, con la consulta

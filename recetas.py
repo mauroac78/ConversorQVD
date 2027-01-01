@@ -10,13 +10,14 @@ import fnmatch
 import json
 import os
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 import calidad
 import conversor_qvd as cqvd
 import escritores
+import filas
 import filtros
 import limpieza
 
@@ -41,18 +42,18 @@ class FileRecipe:
     row_filter: Optional[filtros.RowFilter] = None
     renames: dict[str, str] = field(default_factory=dict)
     duals: dict[str, str] = field(default_factory=dict)
-    rules: list[calidad.Rule] = field(default_factory=list)  # no cambian la conversión: se comprueban aparte
+    rules: list[calidad.Rule] = field(default_factory=list)  # se comprueban aparte; las que llevan `action` también quitan o marcan filas
     clean_ops: dict[str, tuple[str, ...]] = field(default_factory=dict)  # los de `clean` que no son solo quitar HTML
 
     @property
     def is_partial(self) -> bool:
-        return self.export is not None or self.row_filter is not None
+        return self.export is not None or self.row_filter is not None and self.row_filter.rows_only is not None
 
     def missing_fields(self, names: Iterable[str]) -> list[str]:
         """Campos que la receta necesita y el archivo no tiene. Si exporta todos, necesita todos los que había."""
         needed = [*(self.fields if self.export is None else self.export), *self.clean, *self.renames, *self.duals]
         if self.row_filter is not None:
-            needed += [c.field for c in self.row_filter.conditions]
+            needed += self.row_filter.fields(())
         have = set(names)
         return [n for n in dict.fromkeys(needed) if n not in have]
 
@@ -140,8 +141,10 @@ def to_dict(recipe: Recipe) -> dict[str, Any]:
         if only_html:
             item["limpiar_html"] = only_html
         if len(only_html) < len(f.clean):
-            item["limpieza"] = {c: list(f.clean_ops[c]) for c in f.clean if c in f.clean_ops}
-        if f.row_filter is not None:
+            item["limpieza"] = {c: [_op_to_json(op) for op in f.clean_ops[c]] for c in f.clean if c in f.clean_ops}
+        if f.row_filter is not None and f.row_filter.drop is not None and (drop := replace(f.row_filter.drop, checks=()).active) is not None:
+            item["quitar_filas"] = _drop_to_dict(drop)  # lo que hacen las reglas va en cada una, en «calidad»
+        if f.row_filter is not None and f.row_filter.conditions:
             item["filtro"] = {
                 "condiciones": [
                     {"campo": c.field, "operador": c.op, "valor": c.value, "valor2": c.value2, "exacta": c.exact}
@@ -162,6 +165,56 @@ def to_dict(recipe: Recipe) -> dict[str, Any]:
         "receta": recipe.name, "version": VERSION, "salida": {es: out[en] for es, en in keys.items()},
         "archivos": files,
     }
+
+
+def _op_to_json(op: str) -> Any:
+    """Una limpieza. La tabla de reemplazos va como datos, para que se pueda leer y corregir."""
+    if not op.startswith("reemplazar="):
+        return op
+    table, rest = limpieza.replacements(op)
+    return {"reemplazar": table} if rest is None else {"reemplazar": table, "resto": rest}
+
+
+def _op_from_json(data: Any, where: str) -> str:
+    if isinstance(data, str):
+        return data
+    if not isinstance(data, dict) or not isinstance(data.get("reemplazar"), dict):
+        raise RecipeError(f"«limpieza» tiene que indicar una lista de limpiezas para {where}.")
+    _reject_unknown(data, ("reemplazar", "resto"), f"la limpieza de {where}")
+    return limpieza.replacing({str(k): v for k, v in data["reemplazar"].items()}, data.get("resto"))
+
+
+def _drop_to_dict(drop: filas.RowDrop) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if drop.duplicates or drop.mark_duplicates:
+        out["repetidas"] = {"campos": list(drop.keys) or "todos", "queda": drop.keep, **({"segun": drop.by} if drop.by else {})}
+    if drop.drop_outliers or drop.mark_outliers:
+        out["atipicos"] = list(drop.outliers)
+    only_mark = [name for name, on in (("repetidas", drop.mark_duplicates), ("atipicos", drop.mark_outliers)) if on]
+    if only_mark:  # en vez de quitarlas, se agrega una columna
+        out["marcar"] = only_mark
+    out["valores_limpios"] = bool(drop.clean)
+    return out
+
+
+def _drop_from_dict(data: Any, where: str, clean: limpieza.Specs) -> filas.RowDrop:
+    _reject_unknown(data, ("repetidas", "atipicos", "marcar", "valores_limpios"), f"«quitar_filas» de {where}")
+    repeated = _typed(data, "repetidas", dict, {})
+    _reject_unknown(repeated, ("campos", "queda", "segun"), f"«repetidas» de {where}")
+    keys = () if repeated.get("campos", "todos") == "todos" else tuple(_names(repeated, "campos"))
+    outliers = tuple(_names(data, "atipicos"))
+    only_mark = _names(data, "marcar")
+    if wrong := [n for n in only_mark if n not in ("repetidas", "atipicos") or not data.get(n)]:
+        raise RecipeError(f"«marcar» de {where} no reconoce {', '.join(wrong)}: puede llevar «repetidas» y «atipicos», si también están.")
+    drop = filas.RowDrop(
+        bool(repeated) and "repetidas" not in only_mark, keys, _typed(repeated, "queda", str, filas.FIRST), _typed(repeated, "segun", str, ""), bool(outliers) and "atipicos" not in only_mark, outliers,
+        tuple(clean.items()) if _typed(data, "valores_limpios", bool, False) else (),
+        mark_duplicates="repetidas" in only_mark, mark_outliers="atipicos" in only_mark,
+    )
+    wrong = filas.problem(drop, drop.fields(()))
+    if wrong or drop.active is None or repeated and repeated.get("campos") == []:
+        raise RecipeError(wrong or f"«quitar_filas» de {where} está incompleto.")
+    return drop.active
 
 
 _OUTPUT_KEYS = {
@@ -208,7 +261,7 @@ def _file_from_dict(data: Any) -> FileRecipe:
     if not isinstance(data, dict) or not isinstance(data.get("archivo"), str) or not data["archivo"].strip():
         raise RecipeError("Falta el nombre de un archivo.")
     _reject_unknown(
-        data, ("archivo", "ruta", "campos", "exportar", "limpiar_html", "limpieza", "filtro", "renombrar", "numero_o_texto",
+        data, ("archivo", "ruta", "campos", "exportar", "limpiar_html", "limpieza", "filtro", "quitar_filas", "renombrar", "numero_o_texto",
          "calidad"),
         data["archivo"],
     )
@@ -246,14 +299,22 @@ def _file_from_dict(data: Any) -> FileRecipe:
     clean = _names(data, "limpiar_html")
     clean_ops: dict[str, tuple[str, ...]] = {}
     for name, ops in _typed(data, "limpieza", dict, {}).items():
-        if not isinstance(ops, list) or not ops or not all(isinstance(op, str) for op in ops):
+        if not isinstance(ops, list) or not ops:
             raise RecipeError(f"«limpieza» tiene que indicar una lista de limpiezas para {name}.")
         if name in clean:
             raise RecipeError(f"{name} está a la vez en «limpiar_html» y en «limpieza».")
         try:
-            clean_ops[name] = limpieza.normalize(ops)
+            clean_ops[name] = limpieza.normalize([_op_from_json(op, name) for op in ops])
+        except RecipeError:
+            raise
         except ValueError as exc:
             raise RecipeError(str(exc)) from None
+    if data.get("quitar_filas") is not None:
+        drop = _drop_from_dict(_typed(data, "quitar_filas", dict, {}), data["archivo"], {**dict.fromkeys(clean, limpieza.HTML), **clean_ops})
+        row_filter = replace(row_filter or filtros.RowFilter(), drop=drop)
+    if acting := tuple(rule for rule in rules if rule.action):
+        row_filter = row_filter or filtros.RowFilter()
+        row_filter = replace(row_filter, drop=replace(row_filter.drop or filas.RowDrop(), checks=acting))
     return FileRecipe(
         data["archivo"].strip(), _typed(data, "ruta", str, ""), _names(data, "campos"), export, [*clean, *clean_ops],
         row_filter, _text_map(data, "renombrar"), {k: v for k, v in duals.items() if v != "texto"},

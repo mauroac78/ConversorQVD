@@ -8,10 +8,12 @@ Corre sin mostrar ventanas. Para verlas: QT_QPA_PLATFORM=windows.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import random
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,6 +31,7 @@ from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox  # n
 
 import analisis  # noqa: E402
 import consultas  # noqa: E402
+import limpieza  # noqa: E402
 import panel_consulta  # noqa: E402
 import seccion_archivos  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
@@ -3382,6 +3385,8 @@ def test_consola_base_y_consulta_con_filtro(tmp: Path, chico: Path, grande: Path
     sql = "SELECT count(*) AS n FROM VENTAS"
     code, text = cli(a, "--query", sql, "--filter", "IMPORTE > 15", "--filter", "ID = 1", "--filter-combine", "1 OR 2")
     assert code == 0 and "\n4\n" in text.replace("\r", ""), text
+    code, text = cli(a, "--query", sql, "--drop-duplicates", "ID")
+    assert code == 2 and "con --query no se usa --drop-duplicates" in text, text
     assert cli(a, "--query", sql, "--filter", "NO_ESTA > 15")[0] == 2
     for extra in (["--skip-verify", "--verify-full"], ["--filter-combine", "1"], ["--quality-examples"]):
         assert cli(a, *extra)[0] == 2, extra
@@ -3451,8 +3456,9 @@ def test_limpieza_sugerencias_a_la_vista(tmp: Path, chico: Path, grande: Path) -
     texto = lambda campo, col: p.table.item(p.row_of(campo), col).text()  # noqa: E731
     assert not it.clean_cols and not it.excluded, "nada se aplica solo"
     assert w.btn_review_clean.text() == "Revisar sugerencias (5)…"
-    assert texto("TASA", sl.STATE) == "Elegir" and texto("ID", sl.STATE) == "Original" and texto("OBS", sl.DOES) == "No exportar: sin datos"
-    assert texto("PAIS", sl.DOES) == "No exportar: un solo valor"
+    assert texto("TASA", sl.STATE) == "Elegir" and texto("ID", sl.STATE) == "Original" and texto("OBS", sl.DOES) == "Se sugiere: no exportar"
+    # Lo sugerido no se confunde con lo aplicado: el valor queda como está.
+    assert texto("CLIENTE", sl.DOES) == "Se sugiere: espacios" and texto("CLIENTE", sl.LOOKS) == texto("CLIENTE", sl.LOOKS - 1), texto("CLIENTE", sl.DOES)
     p.select(p.row_of("TASA"))
     assert "0,125 con punto decimal" in p.banner.text() and p.format.isVisibleTo(p) and not p.btn_apply.isVisibleTo(p)
     p.format.buttons["numero_punto"].click()
@@ -3721,7 +3727,7 @@ def test_limpieza_valores(tmp: Path, chico: Path, grande: Path) -> None:
     sugeridas = lambda *v: limpieza.suggest(v).ops  # noqa: E731
     assert sugeridas("$ 1.234,56", "USD 10", "N/A") == ("vacios", "numero_coma")
     assert sugeridas("1.5", "2.75") == ("numero_punto",) and sugeridas("31/12/2024", "1/2/2023") == ("fecha",)
-    assert sugeridas("007", "012") == () and sugeridas("1,5", "1.5") == (), "un código no es un número; ante la duda, nada"
+    assert sugeridas("007", "012") == () and sugeridas("1,5", "1.5") == ("numero_mixto",), "un código no es un número"
     for mal in (("numero_coma", "fecha"), ("mayusculas", "titulo"), ("inventada",)):
         try:
             limpieza.normalize(mal)
@@ -5160,7 +5166,7 @@ def test_consulta_que_cambia_se_guarda_como_se_vio(tmp: Path, chico: Path, grand
         finally:
             consultas.MIN_FREE = minimo
 
-        # En la ventana: lo que se ve, lo que sale de Convertir, de Exportar y de una base es lo mismo.
+        # En la ventana: lo que se ve, lo que sale de Convertir y de una base es lo mismo.
         w = ventana(tmp / "s", venta)
         listo = lambda: esperar(lambda: w._worker is None and w._detect_worker is None and not w._estimate_pending())
         w.tabs.setCurrentIndex(gui.QUERY)
@@ -5169,15 +5175,13 @@ def test_consulta_que_cambia_se_guarda_como_se_vio(tmp: Path, chico: Path, grand
         listo()
         visto = w._query_run["kept"]
         assert w._query_run["total"] == 5000 and "quedó reservado" in w.query_panel.lbl_status.text()
-        w._export_query(w.query_panel.editor.toPlainText(), tmp / "exportado.parquet")
-        listo()
         w._go_convert_query()
         listo()
         w.btn_convert.click()
         esperar(lambda: w._worker is None and len(w.results) == 1)
         listo()
-        exportado = pq.read_table(tmp / "exportado.parquet")
-        assert exportado.equals(pq.read_table(tmp / "s" / "consulta.parquet")) and exportado.num_rows == 5000
+        exportado = pq.read_table(tmp / "s" / "consulta.parquet")
+        assert exportado.num_rows == 5000
         w.cmb_format.setCurrentIndex(w.cmb_format.findData("duckdb"))
         w.tabs.setCurrentIndex(gui.CONVERT)
         listo()
@@ -5267,7 +5271,7 @@ def test_consultas_exportar(tmp: Path, chico: Path, grande: Path) -> None:
     out = tmp / "salida"
     res = consultas.export(tablas, sql, out / "cruce.parquet")
     t = pq.read_table(res.path)
-    assert res.rows == len(filas) == t.num_rows > 4000 and t.column_names == ["NRO", "NRO_2", "NOMBRE", "NOTA", "TOTAL"]
+    assert res.rows == len(filas) == t.num_rows > 4000 and t.column_names == ["NRO", "NRO_VENTAS_2024", "NOMBRE", "NOTA", "TOTAL"]
     assert str(t.schema.field("TOTAL").type) == "int64"
     igual = lambda otras: sorted(map(tuple, otras)) == sorted(filas)
     assert igual(zip(*(c.to_pylist() for c in t.columns)))
@@ -5582,15 +5586,11 @@ def test_vista_consultar(tmp: Path, chico: Path, grande: Path) -> None:
     p.btn_run.click()
     esperar_consulta(w)
     assert p.results.rowCount() == 1000 and "Primeras 1.000 filas" in p.lbl_status.text()
-    # Exportar guarda todas.
-    destino = tmp / "out" / "todas.parquet"
-    p.export_requested.emit(p.editor.toPlainText(), destino)
-    esperar_consulta(w)
-    assert pq.read_metadata(destino).num_rows == 5000 and p.btn_open.isVisibleTo(w), p.lbl_status.text()
-    assert p.results.rowCount() == 1000
-    p.database_requested.emit(tmp / "out" / "todo.duckdb")
-    esperar_consulta(w)
-    assert "10.300 filas" in p.lbl_status.text(), p.lbl_status.text()
+    # La lista de tablas se oculta con la flecha, y vuelve.
+    p.btn_tables.click()
+    assert not p.tables_card.isVisible() and p.btn_tables.accessibleName().startswith("Mostrar")
+    p.btn_tables.click()
+    assert p.tables_card.isVisible() and p.btn_tables.accessibleName().startswith("Ocultar")
     esperar(lambda: w._estimated is not None, 20)
     # Un error no deja a la vista el resultado anterior, y el registro para compartir no muestra la consulta.
     p.set_sql("SELECT NOMBR FROM CLIENTES WHERE NOMBRE = 'Persona Secreta'")
@@ -6029,6 +6029,7 @@ def test_ventanas_sin_boton_de_ayuda(tmp: Path, chico: Path, grande: Path) -> No
     from PyQt5.QtWidgets import QInputDialog, QProgressDialog
 
     import panel_comparar
+    import tabla_reemplazos
 
     w = ventana(tmp / "s", chico)
     w.tabs.setCurrentWidget(w.query_panel)  # carga la lista de tablas
@@ -6038,6 +6039,7 @@ def test_ventanas_sin_boton_de_ayuda(tmp: Path, chico: Path, grande: Path) -> No
         gui.CompareDialog(w, ("a", stats), ("b", stats), None),
         panel_consulta.PickDialog(w, "x", w.query_panel.tables, True), gui.SuggestDialog(w, "x", [], {}),
         panel_comparar.FieldsDialog(w, "x", "y", ["A"], ["A"]), gui.ExportDialog(w),
+        tabla_reemplazos.TableDialog(w, "A", ""),
         gui.RowsDialog(w, "x", "y"), QProgressDialog(w), QInputDialog(w), QMessageBox(w),
     ]
     propias = {c for m in list(sys.modules.values()) if getattr(m, "__file__", None)
@@ -6849,7 +6851,7 @@ def test_limpieza_filtros_y_comparacion(tmp: Path, chico: Path, grande: Path) ->
     lista = p.picker.list
     assert lista.item(0).text() == "Sugeridas" and lista.item(1).data(Qt.UserRole) == "extremos"
     p.picker.txt_find.setText("PESOS")
-    assert {lista.item(i).data(Qt.UserRole) for i in range(lista.count()) if not lista.item(i).isHidden()} == {"numero_coma", "numero_punto"}
+    assert {lista.item(i).data(Qt.UserRole) for i in range(lista.count()) if not lista.item(i).isHidden()} - {None} == {"numero_coma", "numero_punto", "numero_mixto"}
     p.picker.txt_find.setText("espacios")
     p.picker.txt_find.returnPressed.emit()
     assert it.clean_specs == {"CLIENTE": ("extremos",)} and not p.picker.isVisible()
@@ -7172,6 +7174,602 @@ def test_comparar_en_la_ventana(tmp: Path, chico: Path, grande: Path) -> None:
     p.set_choice(vieja, vieja, ["NRO"])
     assert not p.btn_compare.isEnabled() and "distintos" in p.lbl_status.text()
     w.close()
+
+
+def _ventas_repetidas(ruta: Path) -> Path:
+    """4.000 ventas inventadas: 80 números repetidos, 10 importes disparatados y provincias escritas de varias formas."""
+    n = 4000
+    formas = ["Córdoba", "CORDOBA", "cordoba", "Santa Fe", "Santa Fe", " Salta"]
+    return crear_qvd(ruta, {
+        "NRO": ("INTEGER", [i if i % 50 else i - 1 for i in range(1, n + 1)]),
+        "PROVINCIA": ("ASCII", [formas[i % 6] for i in range(n)]),
+        "IMPORTE": ("REAL", [90000.5 if i % 400 == 7 else 1000.5 + i % 100 for i in range(n)]),
+        "FECHA": ("DATE", [45000 + i // 40 for i in range(n)]),
+        "SUCURSAL": ("ASCII", [f"Suc {i // 200}" if i % 200 == 0 else "" for i in range(n)]),
+    })
+
+
+def test_quitar_filas(tmp: Path, chico: Path, grande: Path) -> None:
+    """Repetidas y atípicos: el resultado coincide con hacerlo a mano, con y sin filtro y con bloques chicos."""
+    import pyarrow.parquet as pq
+
+    import filas
+    from filtros import Condition, FilterError, RowFilter
+
+    azar, n = random.Random(1), 3000
+    a = [azar.choice([None, "", "a", "b", "á"] + [f"x{i}" for i in range(600)]) for _ in range(n)]
+    b = [azar.choice([1, 2, 3, None]) for _ in range(n)]
+    v = [azar.choice([None, 9999.5] + [i + 0.5 for i in range(40)] * 4) for _ in range(n)]
+    q = crear_qvd(tmp / "A.qvd", {"A": ("UNKNOWN", a), "B": ("INTEGER", b), "V": ("REAL", v)})
+    todo = list(zip(a, b, v))
+
+    def a_mano(cuales: tuple[int, ...], queda: str, cumple) -> list[int]:
+        grupos: dict = {}
+        sale = []
+        for i, fila in enumerate(todo):
+            if not cumple(fila):
+                continue
+            clave = tuple(fila[k] or None for k in cuales)
+            if len(cuales) < 3 and not any(clave):
+                sale.append(i)  # sin ningún dato en la clave no se puede decir que se repite
+            else:
+                grupos.setdefault(clave, []).append(i)
+        elegir = {"primera": min, "ultima": max, "mayor": lambda g: max(g, key=lambda i: (-1 if v[i] is None else v[i], -i))}[queda]
+        return sorted(sale + [elegir(g) for g in grupos.values()])
+
+    antes = filas._BLOCK_ROWS, filas._PART_ROWS
+    try:
+        for filas._BLOCK_ROWS, filas._PART_ROWS in (antes, (97, 200)):
+            for campos, cuales in ((("A",), (0,)), (("A", "B"), (0, 1)), ((), (0, 1, 2))):
+                for queda in filas.KEEPS:
+                    for conds, cumple in (((), lambda _f: True), ((Condition("B", "gt", "1"),), lambda f: (f[1] or 0) > 1)):
+                        regla = filas.RowDrop(True, campos, queda, "V" if queda == "mayor" else "")
+                        found = filas.Findings()
+                        sale = list(filtros.count_rows(q, RowFilter(conds, drop=regla), found=found, examples=10))
+                        assert sale == a_mano(cuales, queda, cumple), (campos, queda)
+                        assert found.kept == len(sale) and found.extra == found.filtered - len(sale)
+                        resto = filtros.count_rows(q, RowFilter(conds, drop=dataclasses.replace(regla, removed=True)))
+                        assert len(resto) + len(sale) == found.filtered and not set(resto) & set(sale)
+    finally:
+        filas._BLOCK_ROWS, filas._PART_ROWS = antes
+    found = filas.Findings()
+    sale = filtros.count_rows(q, RowFilter(drop=filas.RowDrop(drop_outliers=True, outliers=("V",))), found=found, examples=5)
+    assert list(sale) == [i for i in range(n) if v[i] != 9999.5] and found.outlier_rows == v.count(9999.5)
+    assert found.outlier_examples["V"] == [i for i in range(n) if v[i] == 9999.5][:100]
+    # Mirar no quita nada.
+    found = filas.Findings()
+    assert len(filtros.count_rows(q, RowFilter(drop=filas.RowDrop(False, ("A",), outliers=("V",))), found=found, examples=3)) == n
+    assert found.extra and found.outlier_rows and len(found.examples) == 3 and all(e.values for e in found.examples)
+    # Con los valores limpios, «ana» y «ANA » son la misma; el importe escrito como texto decide cuál queda.
+    q = crear_qvd(tmp / "B.qvd", {"C": ("ASCII", [" ana", "Ana", "ANA ", "beto"]), "I": ("ASCII", ["1,5", "2", "2,5", "900"])})
+    limpias = (("C", ("extremos", "mayusculas")), ("I", ("numero_coma",)))
+    assert list(filtros.count_rows(q, RowFilter(drop=filas.RowDrop(True, ("C",))))) == [0, 1, 2, 3]
+    assert list(filtros.count_rows(q, RowFilter(drop=filas.RowDrop(True, ("C",), "mayor", "I", clean=limpias)))) == [2, 3]
+    try:
+        filtros.count_rows(q, RowFilter(drop=filas.RowDrop(True, ("C",), "mayor", "I")))
+        raise AssertionError("«mayor» no sirve con un texto")
+    except FilterError:
+        pass
+    # Por línea de comandos.
+    (tmp / "t.csv").write_text("Dice;Debe decir\nBETO;Bruno\n", encoding="utf-8")
+    res = subprocess.run(
+        [sys.executable, "-B", str(Path(cqvd.__file__)), str(q), "--output-dir", str(tmp / "o"), "--clean", "C=extremos+mayusculas", "--clean",
+         "I=numero_coma", "--drop-duplicates", "C", "--keep", "mayor=I", "--replace", f"C={tmp / 't.csv'}"],
+        capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"})
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert pq.read_table(next((tmp / "o").glob("*.parquet"))).column("C_LIMPIO").to_pylist() == ["ANA", "Bruno"]
+
+
+def test_reemplazar_y_valor_anterior(tmp: Path, chico: Path, grande: Path) -> None:
+    import pyarrow.parquet as pq
+
+    import recetas
+    from filtros import Condition, RowFilter
+
+    tabla = limpieza.replacing({"beto": "Bruno", "ana": ""}, None)
+    ops = limpieza.normalize([tabla, "extremos"])
+    assert [limpieza.limpiar(x, ops) for x in (" ana", "Ana", "beto", None)] == [None, "Ana", "Bruno", None]
+    assert limpieza.limpiar("zz", (limpieza.replacing({"a": "b"}, "Otros"),)) == "Otros"
+    parecidos = limpieza.similar({"Córdoba": 9, "CORDOBA": 2, "cordoba ": 1, "Salta": 3})
+    assert parecidos == {"CORDOBA": "Córdoba", "cordoba ": "Córdoba"}, parecidos
+    assert set(limpieza.similar(dict.fromkeys(("CORDOBA", "Córdoba", "cordoba", "Córdoba "), 5)).values()) == {"Córdoba"}
+    # El valor anterior se busca en todo el archivo, aunque el filtro deje afuera la fila que lo tiene.
+    a = ["x", None, "", "y", None, None, "z"] * 500
+    b = [1, 2, 2, 1, 2, 1, 1] * 500
+    q = crear_qvd(tmp / "A.qvd", {"A": ("ASCII", a), "B": ("INTEGER", b)})
+    ops = limpieza.normalize([limpieza.PREVIOUS, "mayusculas"])
+    regla = RowFilter((Condition("B", "eq", "2"),))
+    res = procesar(q, tmp / "s", clean_html_cols={"A": ops}, row_filter=regla, verify_full=True)
+    esperado = ["X", "X", "Y"] * 500
+    assert pq.read_table(res["output_path"]).column("A_LIMPIO").to_pylist() == esperado and res["verification"]["mismatches"] == 0
+    ver = analisis.preview_rows(q, 50, row_numbers=filtros.count_rows(q, regla), carry={"A": ops})
+    assert {n: v for n, v, _ in analisis.output_columns(ver, [], {"A": ops}, {}, {})}["A_LIMPIO"] == esperado[:50]
+    # Ida y vuelta por una receta.
+    import filas
+
+    parte = recetas.FileRecipe("A.qvd", str(q), ["A", "B"], None, ["A"], dataclasses.replace(regla, drop=filas.RowDrop(True, ("A",), clean=(("A", (tabla,)),)).active),
+                               clean_ops={"A": (tabla,)})
+    vuelta = recetas.from_dict(json.loads(json.dumps(recetas.to_dict(recetas.Recipe("r", [parte]))))).files[0]
+    assert vuelta.row_filter == parte.row_filter and vuelta.clean_ops == parte.clean_ops
+
+
+def test_limpieza_filas_en_la_ventana(tmp: Path, chico: Path, grande: Path) -> None:
+    import pyarrow.parquet as pq
+
+    import seccion_limpieza as sl
+    import tabla_reemplazos
+
+    w = ventana(tmp / "s", _ventas_repetidas(tmp / "VENTAS.qvd"))
+    p, it, r = abrir_limpieza(w), w.items[0], w.rows_panel
+    libre = lambda: esperar(lambda: w._detect_worker is None and it.found is not None)
+    assert p.alone(p._rows[p.row_of("SUCURSAL")]) == "casi" and "Casi vacía: el 99,5 %" in sl.alone_text(p.sample("SUCURSAL"))
+    # Todas las acciones tienen categoría, color e ícono.
+    assert {op.key for op in limpieza.OPERATIONS} == set(sl._ICONS)
+    for clave, icono in sl._ICONS.values():
+        assert clave in sl.tema.ACTION_COLORS and (icono[0] == "«" or (sl.iconos.FOLDER / f"{icono}.svg").is_file()), icono
+    p.select(p.row_of("PROVINCIA"))
+    p._open_picker()
+    lista = p.picker.list
+    titulos = [lista.item(i).text() for i in range(lista.count()) if not lista.item(i).data(Qt.UserRole)]
+    assert titulos == ["Sugeridas", "Espacios y caracteres", "Mayúsculas y tildes", "Reemplazar", "Convertir el tipo", "Vacíos"], titulos
+    p.picker.txt_find.setText("homologar")
+    assert [lista.item(i).text() for i in range(lista.count()) if not lista.item(i).isHidden()] == ["Reemplazar", "Reemplazar valores"]
+    p.picker.hide()
+    # La tabla de reemplazos parte de los valores ya limpios, y propone los parecidos sin aplicarlos.
+    p.add_action("extremos")
+    vistas = []
+
+    def aceptar(d) -> int:
+        esperar(lambda: bool(d._found))
+        vistas.append(dict(d._found))
+        assert d.btn_ok.isEnabled() == bool(d.operation()) == (len(vistas) == 2)
+        d.btn_similar.click()
+        d.table.item([d.table.item(f, 0).text() for f in range(d.table.rowCount())].index("Salta"), tabla_reemplazos.SHOULD).setText("SALTA")
+        d.save_file(tmp / "tabla.csv")
+        return d.Accepted if d.btn_ok.isEnabled() else d.Rejected
+
+    original, tabla_reemplazos.TableDialog.exec_ = tabla_reemplazos.TableDialog.exec_, aceptar
+    try:
+        p.add_action("reemplazar")
+        assert "Salta" in vistas[0] and " Salta" not in vistas[0]
+        cambios, resto = limpieza.replacements(it.clean_specs["PROVINCIA"][1])
+        assert len(cambios) == 3 and cambios["Salta"] == "SALTA" and resto is None, cambios
+        assert limpieza.read_table(tmp / "tabla.csv") == cambios
+        p.step_cards[it.clean_specs["PROVINCIA"][1]].edit.click()
+        assert len(vistas) == 2
+    finally:
+        tabla_reemplazos.TableDialog.exec_ = original
+    # Filas: buscar no quita nada.
+    w.clean_mode.buttons[True].click()
+    assert r.isVisible() and not p.isVisible() and not w.txt_field_filter.isVisible() and not it.active_filter
+    r._change(keys=("NRO",), outliers=("IMPORTE",))
+    r.btn_search.click()
+    libre()
+    assert it.active_filter is None and not r.btn_save.isEnabled()
+    assert (it.found.extra, it.found.outlier_rows, it.found.kept) == (80, 10, 4000), it.found
+    assert r.table.item(0, 0).text() == "Atípico" and r.table.item(1, 0).text() == "Repetida" and r.table.item(1, 4).text() == "Se dejan"
+    r.repeated.buttons[True].click()
+    libre()
+    r.odd.buttons[True].click()
+    libre()
+    quedan = len(it.matched)
+    assert quedan == it.found.kept == 3910 and ("Quita filas" in [t for t, _c in gui.file_marks(it)]), (quedan, it.found)
+    r.select(1)
+    esperar(lambda: r.rows_view.table.rowCount() == 2)
+    assert [r.rows_view.table.item(f, 0).text() for f in (0, 1)] == ["Queda", "Se quita"]
+    # Lo quitado, aparte; lo demás, en la conversión.
+    destino = tmp / "s" / "quitadas.parquet"
+    w.query_panel._ask_path = lambda *_a: destino
+    r.btn_save.click()
+    esperar(lambda: w._detect_worker is None)
+    app.processEvents()
+    assert pq.read_metadata(destino).num_rows == 4000 - quedan and "Se guardó" in r.lbl_status.text(), r.lbl_status.text()
+    receta = it.to_recipe()
+    nuevo = gui.QvdFileItem(it.path, it.header)
+    nuevo.load_kinds()
+    nuevo.apply_recipe(receta)
+    assert nuevo.active_filter == it.active_filter and nuevo.drop == it.drop.active
+    w.start_batch(inspect_only=False)
+    esperar(lambda: w._worker is None and w.results)
+    assert pq.read_metadata(w.results[0]["output_path"]).num_rows == quedan
+    # Cambiar una limpieza cambia el resultado solo si se comparan los valores limpios.
+    assert it.drop_clean and nuevo.drop_clean
+    it.drop_clean = False
+    sin = it.active_filter
+    it.clean_ops["PROVINCIA"] = ("mayusculas",)
+    assert it.active_filter == sin
+    it.drop_clean = True
+    assert it.active_filter == sin and len(it.matched) == quedan, "PROVINCIA no se compara"
+    it.drop = dataclasses.replace(it.drop, keys=("NRO", "PROVINCIA"))
+    assert it.active_filter != sin and it.matched is None
+    for limpios in (True, False):  # la receta recuerda la elección
+        it.drop_clean = limpios
+        nuevo.apply_recipe(it.to_recipe())
+        assert nuevo.drop_clean is limpios and nuevo.active_filter == it.active_filter
+
+
+def test_reglas_de_filas_entran_en_el_panel(tmp: Path, chico: Path, grande: Path) -> None:
+    """Los nombres largos se abrevian: no ensanchan el panel ni cortan los botones."""
+    nombres = [f"CODIGO_DE_IDENTIFICACION_INTERNA_{i}" for i in range(5)]
+    w = ventana(tmp / "s", crear_qvd(tmp / "L.qvd", {n: ("INTEGER", [i % 3 for i in range(60)]) for n in nombres}))
+    abrir_limpieza(w)
+    w.clean_mode.buttons[True].click()
+    r = w.rows_panel
+    r._change(keys=tuple(nombres), outliers=tuple(nombres), duplicates=True, keep="mayor", by=nombres[0], drop_outliers=True)
+    for ancho in (1500, 1260, 960):
+        w.resize(ancho, 800)
+        app.processEvents()
+        app.processEvents()
+        zona = r.side.scroll
+        assert zona.widget().width() <= zona.viewport().width(), (ancho, zona.widget().width(), zona.viewport().width())
+        for boton in (r.btn_keys, r.btn_outliers):
+            assert boton.text().endswith("…") and all(n in boton.toolTip() for n in nombres), boton.text()
+
+
+def test_marcar_filas(tmp: Path, chico: Path, grande: Path) -> None:
+    """Marcar agrega columnas y no quita nada; lo marcado es justo lo que se quitaría, en todos los formatos."""
+    import itertools
+    from dataclasses import replace
+
+    import duckdb
+    import filas
+    import recetas
+
+    n = 400
+    q = crear_qvd(tmp / "V.qvd", {
+        "ID": ("FIX", [i % 150 for i in range(n)]), "MONTO": ("ASCII", [f"{i % 7},5" if i % 2 else f"{i % 7}.5" for i in range(n - 2)] + ["99999,5", "88888.5"]),
+        "ATIPICO": ("ASCII", ["ya estaba"] * n)})
+    limpia = {"MONTO": ("numero_mixto",)}
+    regla = filas.RowDrop(keys=("ID",), outliers=("MONTO",), clean=tuple(limpia.items()), mark_duplicates=True, mark_outliers=True)
+    assert regla.marks == ("REPETIDA", "ATIPICO") and regla.only_removes is None
+    quitar = filas.RowDrop(True, ("ID",), clean=regla.clean)
+    quedan = set(filtros.count_rows(q, filtros.RowFilter(drop=quitar)).tolist())
+    conds = (filtros.Condition("ID", "gt", "20"),)
+    for formato, filtro in (("parquet", filtros.RowFilter(drop=regla)), ("csv", filtros.RowFilter(conds, drop=regla))):
+        r = cqvd.process_qvd_file(q, tmp / "s", "zstd", 1, False, False, False, False, 1000, False, clean_html_cols=limpia, output_format=formato,
+                                  csv_compression="none", row_filter=filtro, verify_full=True, csv_sep=";", csv_quoting="needed")
+        assert r["status"] == "OK" and r["verification"]["mismatches"] == 0, r
+        salida = duckdb.sql(f"SELECT * FROM '{Path(r['output_path']).as_posix()}'")
+        assert salida.columns == ["ID", "MONTO", "MONTO_LIMPIO", "ATIPICO", "REPETIDA", "ATIPICO_2"], salida.columns
+        filas_ = salida.fetchall()
+        if formato == "parquet":
+            assert len(filas_) == n and {i for i, f in enumerate(filas_) if not f[4]} == quedan, "sobran las mismas que se quitarían"
+        assert sum(f[5] for f in filas_) == 2 and all(f[5] == (f[2] > 1000) for f in filas_)
+        assert r["mark_columns"]["ATIPICO_2"] == 2 and "dropped_rows" not in r
+        assert [p["parquet_type"] for p in r["profiles"][-2:]] == ["bool", "bool"]
+    # Al buscar una vez se puede cambiar qué se hace, y da lo mismo que buscar de nuevo.
+    for filtro in (filtros.RowFilter(), filtros.RowFilter(conds)):
+        for clave in (("ID",), ("ID", "MONTO"), ()):
+            base = replace(regla, keys=clave)
+            hallado = filas.Findings()
+            filtros.count_rows(q, replace(filtro, drop=base), found=hallado, examples=5)
+            for rep, odd in itertools.product(("", "quita", "marca"), repeat=2):
+                otra = replace(base, duplicates=rep == "quita", mark_duplicates=rep == "marca", drop_outliers=odd == "quita", mark_outliers=odd == "marca")
+                if otra.active is None:
+                    continue
+                assert otra.search == base.search
+                filas_rapido, f1 = hallado.search.choose(otra)
+                f2 = filas.Findings()
+                filas_lento = filtros.count_rows(q, replace(filtro, drop=otra), found=f2)
+                assert filas_rapido.tolist() == filas_lento.tolist() and f1.kept == f2.kept, (clave, rep, odd)
+                assert {k: v.tolist() for k, v in f1.marks.items()} == {k: v.tolist() for k, v in f2.marks.items()}, (clave, rep, odd)
+    # Receta y línea de comandos.
+    receta = recetas._drop_to_dict(regla)
+    assert receta["marcar"] == ["repetidas", "atipicos"] and recetas._drop_from_dict(receta, "V.qvd", limpia) == regla.active
+    assert cqvd.main([str(q), "-o", str(tmp / "c"), "--mark-duplicates", "ID", "--clean", "MONTO=numero_mixto", "--mark-outliers", "MONTO"]) == 0
+    hecho = duckdb.sql(f"SELECT count(*), count(*) FILTER (REPETIDA), count(*) FILTER (ATIPICO_2) FROM '{(tmp / 'c' / 'V.parquet').as_posix()}'").fetchall()[0]
+    assert hecho == (n, n - 150, 2), hecho
+
+
+def test_reglas_que_marcan_o_quitan(tmp: Path, chico: Path, grande: Path) -> None:
+    """Una regla de Calidad marca o quita justo las filas que cuenta Comprobar, y se combina con el filtro y las repetidas."""
+    from dataclasses import replace
+
+    import duckdb
+    import calidad
+    import filas
+    import recetas
+
+    bueno = lambda i: f"{2000000000 + i}{calidad.cuit_digit(str(2000000000 + i))}"  # noqa: E731
+    buenos = [bueno(i) for i in range(400) if calidad.cuit_digit(str(2000000000 + i)) is not None]
+    n = 300
+    cuits = [None if i % 50 == 7 else "30-12345678-9" if i % 10 == 3 else buenos[i] for i in range(n)]
+    q = crear_qvd(tmp / "V.qvd", {"CUIT": ("ASCII", cuits), "ID": ("FIX", [i % 100 for i in range(n)]), "MONTO": ("FIX", [-5 if i % 60 == 1 else i for i in range(n)])})
+    malos = {i for i, c in enumerate(cuits) if c == "30-12345678-9"}
+    cuit, positivo, vacio = calidad.Rule("CUIT", "cuit"), calidad.Rule("MONTO", "ge", "0"), calidad.Rule("CUIT", "not_empty")
+    marca, quita = (lambda r: replace(r, action=calidad.MARK)), (lambda r: replace(r, action=calidad.REMOVE))
+
+    def quedan(drop: filas.RowDrop, *conds, **kw) -> tuple[set[int], filas.Findings]:
+        hallado = filas.Findings()
+        return set(filtros.count_rows(q, filtros.RowFilter(conds, drop=drop), found=hallado, **kw).tolist()), hallado
+
+    assert calidad.check_file(q, [cuit]).results[0].failed == len(malos)
+    sin, f = quedan(filas.RowDrop(checks=(quita(cuit),)))
+    assert sin == set(range(n)) - malos and f.rejected == len(malos) and f.kept == n - len(malos)
+    sin, f = quedan(filas.RowDrop(checks=(quita(cuit), marca(positivo), marca(vacio))), filtros.Condition("ID", "lt", "50"))
+    assert sin == {i for i in range(n) if i % 100 < 50} - malos and {k: int(v.sum()) for k, v in f.marks.items()} == {
+        "MONTO_ERROR": sum(i % 60 == 1 for i in sin), "CUIT_ERROR": sum(cuits[i] is None for i in sin)}
+    # Las repetidas se buscan entre las que siguen, y cambiar de idea da lo mismo que buscar otra vez.
+    regla = filas.RowDrop(keys=("ID",), checks=(quita(cuit), marca(vacio)))
+    _r, f = quedan(regla, examples=5)
+    for otra in (replace(regla, duplicates=True), replace(regla, mark_duplicates=True), regla):
+        rapido, f1 = f.search.choose(otra)
+        lento, f2 = quedan(otra)
+        assert set(rapido.tolist()) == lento and {k: v.tolist() for k, v in f1.marks.items()} == {k: v.tolist() for k, v in f2.marks.items()}
+    sobran, f = quedan(replace(regla, duplicates=True, removed=True, checks=(quita(cuit),)))
+    assert sobran == set(range(n)) - quedan(replace(regla, duplicates=True))[0] and malos <= sobran and f.kept == len(sobran)
+    # En la conversión, con receta.
+    receta = recetas.Recipe("r", files=[recetas.FileRecipe("V.qvd", str(q), ["CUIT", "ID", "MONTO"], None, [], None, {}, {}, [quita(positivo), marca(cuit)], {})])
+    otra = recetas.from_dict(recetas.to_dict(receta)).files[0]
+    assert otra.rules == receta.files[0].rules and otra.row_filter.drop.checks == tuple(otra.rules) and "quitar_filas" not in recetas.to_dict(receta)["archivos"][0]
+    for formato in ("parquet", "csv"):
+        r = cqvd.process_qvd_file(q, tmp / "s", "zstd", 1, False, False, False, False, 1000, False, output_format=formato, csv_compression="none",
+                                  verify_full=True, csv_sep=";", csv_quoting="needed", row_filter=otra.row_filter)
+        assert r["status"] == "OK" and r["verification"]["mismatches"] == 0 and r["dropped_rows"]["rules"] == 5, r
+        hecho = duckdb.sql(f"SELECT CUIT, CUIT_ERROR FROM '{Path(r['output_path']).as_posix()}'").fetchall()
+        assert len(hecho) == n - 5 and all(e == (c == "30-12345678-9") for c, e in hecho)
+    # Un filtro y una limpieza por CUIT. Los vacíos no son válidos ni inválidos.
+    cuenta = lambda op: set(filtros.count_rows(q, filtros.RowFilter((filtros.Condition("CUIT", op),))).tolist())  # noqa: E731
+    assert cuenta("not_cuit") == malos and cuenta("cuit") == {i for i, c in enumerate(cuits) if c} - malos
+    assert filtros.parse_cli_condition("CUIT no es cuit", ["CUIT"]).op == "not_cuit" and filtros.parse_cli_condition("CUIT es CUIT", ["CUIT"]).op == "cuit"
+    assert limpieza.limpiar("30-12345678-9", ("solo_cuit",)) is None and limpieza.limpiar(buenos[0], ("solo_cuit",)) == buenos[0]
+    assert limpieza.limpiar(float(buenos[0]), ("solo_cuit",)) == float(buenos[0]) and limpieza.limpiar(5, ("solo_cuit",)) is None
+    try:
+        filtros.count_rows(q, filtros.RowFilter(drop=filas.RowDrop(checks=(quita(calidad.Rule("MONTO", "ge", "")),))))
+        raise AssertionError("una regla incompleta no se aplica")
+    except filtros.FilterError as exc:
+        assert "Regla de Calidad de MONTO" in str(exc), exc
+    # En la ventana.
+    w = ventana(tmp / "v", q)
+    w.tbl_files.selectRow(0)
+    w.tabs.setCurrentIndex(gui.EXPLORE)
+    w._set_fields_view(gui.QUALITY_VIEW)
+    it, panel = w.items[0], w.quality_panel
+    editor = panel.add_rule()
+    editor.cmb_field.setCurrentText("CUIT")
+    editor.cmb_op.setCurrentIndex(editor.cmb_op.findData("cuit"))
+    w._run_quality()
+    esperar(lambda: not w._is_busy())
+    editor.action.buttons["marcar"].click()
+    assert it.rules == [marca(cuit)] and it.drop.marks == ("CUIT_ERROR",) and it.output_width == 4 and not it.is_partial
+    assert panel.table.item(0, 3).text() == str(len(malos)) and panel.table.item(0, 5).text() == "Se marcan" and not panel.table.isColumnHidden(5), "el resultado sigue valiendo"
+    assert "CUIT_ERROR" in editor.lbl_action.text() and w.btn_quality_report.isEnabled()
+    editor.action.buttons["quitar"].click()
+    assert it.is_partial and "Quita filas" in [t for t, _c in gui.file_marks(it)] and it.to_recipe().row_filter.drop.checks == (quita(cuit),)
+    w._run_count()
+    esperar(lambda: not w._is_busy() and it.matched is not None)
+    assert len(it.matched) == n - len(malos)
+    editor.action.buttons[""].click()
+    assert it.active_filter is None and not it.is_partial and panel.table.isColumnHidden(5)
+
+
+def test_los_numeros_chicos_no_se_ven_como_cero(tmp: Path, chico: Path, grande: Path) -> None:
+    from seccion_limpieza import _decimals, shown
+
+    valores = {7.639947e-08: "0,00000007639947", 8.893592603e-05: "0,00008893592603", 12.5: "12,5000", 1234.25: "1.234,2500", 0.1 + 0.2: "0,3000", 0.0: "0,0000"}
+    decimales = max(map(_decimals, valores))
+    assert {v: shown(v, decimales) for v in valores} == valores and shown(1234.5, 2) == "1.234,50" and shown(1000.1, 1) == "1.000,1"
+    f = analisis.format_value
+    assert f(7.639947e-08, thousands=False) == "0,00000007639947" and f(1234.5, thousands=False) == "1234,5"
+    assert f(7.639947e-08) == "0,0000000764" and f(0.00017779545) == "0,0001778" and f(1234.56789) == "1.234,5679" and f(-0.5) == "-0,5"
+
+
+def test_calidad_email(tmp: Path, chico: Path, grande: Path) -> None:
+    """Un e-mail mal escrito se reconoce igual de a uno y de a muchos, y cada uno dice por qué."""
+    import calidad
+
+    bien = ["ana@ejemplo.com", "ana.paz+ventas@mail.ejemplo.com.ar", "a_b-c@sub-dominio.org", "ANA@EJEMPLO.COM", "o'higgins@ejemplo.ie", "x@xn--ejmplo-9ua.com"]
+    mal = {
+        "ana.ejemplo.com": "No tiene @", "ana@@ejemplo.com": "Tiene más de una @", "ana@ejemplo.com; luis@ejemplo.com": "Tiene más de una @",
+        "ana paz@ejemplo.com": "Tiene espacios", " ana@ejemplo.com": "Tiene espacios al principio o al final", "ana@ejemplo.com\n": "Tiene espacios al principio o al final",
+        "@ejemplo.com": "Falta lo que va antes de la @", "ana@": "Falta lo que va después de la @", "peña@ejemplo.com": "«ñ» no puede ir en un e-mail",
+        "ana..paz@ejemplo.com": "Tiene un punto de más", "ana.@ejemplo.com": "Tiene un punto de más", "ana@ejemplo": "Después de la @ falta la terminación, como .com",
+        "ana@ejemplo.c": "Lo que va después de la @ no es un dominio válido", "ana@-ejemplo.com": "Lo que va después de la @ no es un dominio válido",
+        "a" * 65 + "@ejemplo.com": "Es demasiado largo", "a@" + "b." * 130 + "com": "Es demasiado largo", "-": "No tiene @"}
+    for texto in bien:
+        assert calidad.email_problem(texto) == "", texto
+    for texto, motivo in mal.items():
+        assert calidad.email_problem(texto) == motivo, (texto, calidad.email_problem(texto))
+    valores = [*bien, *mal, None, "  "]
+    q = crear_qvd(tmp / "M.qvd", {"EMAIL": ("ASCII", valores), "N": ("FIX", list(range(len(valores))))})
+    regla = calidad.Rule("EMAIL", calidad.EMAIL)
+    res = calidad.check_file(q, [regla]).results[0]
+    malas = set(range(len(bien), len(bien) + len(mal)))
+    assert set(res.rows.tolist()) == malas and res.failed == len(mal), "los vacíos no cuentan"
+    cuenta = lambda op: set(filtros.count_rows(q, filtros.RowFilter((filtros.Condition("EMAIL", op),))).tolist())  # noqa: E731
+    assert cuenta("not_email") == malas and cuenta("email") == set(range(len(bien)))
+    assert filtros.parse_cli_condition("EMAIL no es e-mail", ["EMAIL"]).op == "not_email" and filtros.parse_cli_condition("EMAIL es email", ["EMAIL"]).op == "email"
+    assert limpieza.clean_batch(valores, ("solo_email",)) == [*bien, *[None] * (len(mal) + 2)]
+    assert limpieza.limpiar(" ana@ejemplo.com ", ("extremos", "solo_email")) == "ana@ejemplo.com", "primero se quitan los espacios"
+    assert calidad.looks_like_email("CONTACTO", bien) and calidad.looks_like_email("E_MAIL", ["a@b.com", "no tiene"]) and not calidad.looks_like_email("NOTA", ["hola", "a@b.com"])
+    assert "email" not in dict(calidad.CHECKS["numero"]) and calidad.from_dict(calidad.to_dict(regla)) == regla
+
+
+def test_marcar_filas_en_la_ventana(tmp: Path, chico: Path, grande: Path) -> None:
+    n = 300
+    q = crear_qvd(tmp / "V.qvd", {"ID": ("FIX", [i % 100 for i in range(n)]), "MONTO": ("ASCII", [f"{i % 9},5" for i in range(n - 1)] + ["9999.5"])})
+    w = ventana(tmp / "s", q)
+    p, it = abrir_limpieza(w), w.items[0]
+    w._set_rows_mode(True)
+    r = w.rows_panel
+    w._set_rows_mode(False)
+    p.select(p.row_of("MONTO"))
+    p._convert("numero")
+    p.format.buttons["numero_mixto"].click()
+    assert it.clean_specs == {"MONTO": ("numero_mixto",)}, it.clean_specs
+    w._set_rows_mode(True)
+    r._change(keys=("ID",), outliers=("MONTO",))
+    r.btn_search.click()
+    esperar(lambda: not w._is_busy() and it.found is not None)
+    vueltas, original = [], w._run_count
+    w._run_count = lambda *a: vueltas.append(a)
+    for boton, filas_, marcas in ((r.repeated.buttons["marcar"], n, ("REPETIDA",)), (r.odd.buttons["marcar"], n, ("REPETIDA", "ATIPICO")),
+                                  (r.odd.buttons[True], n - 1, ("REPETIDA",)), (r.repeated.buttons[True], 100, ()),
+                                  (r.odd.buttons["marcar"], 100, ("ATIPICO",)), (r.repeated.buttons["marcar"], n, ("REPETIDA", "ATIPICO"))):
+        boton.click()
+        app.processEvents()
+        assert w.lbl_stage.text() == f"Salen {filas_} de {n} filas.", w.lbl_stage.text()
+        assert len(it.matched) == filas_ and it.drop.marks == marcas and it.found.kept == filas_, (filas_, marcas, len(it.matched))
+    assert not vueltas, "cambiar qué se hace no vuelve a buscar"
+    w._run_count = original
+    assert r.lbl_marks.isVisibleTo(r) and not it.is_partial and it.query_filter is None and not r.btn_save.isEnabled()
+    assert "Marca filas" in [t for t, _c in gui.file_marks(it)] and it.output_width == 5
+    w._set_fields_view(gui.OUTPUT_VIEW)
+    esperar(lambda: w.tbl_output.columnCount() > 0)
+    titulos = [w.tbl_output.horizontalHeaderItem(c).text() for c in range(w.tbl_output.columnCount())]
+    assert titulos[-2:] == ["REPETIDA", "ATIPICO"] and w.tbl_output.item(0, len(titulos) - 2).text() == "Falso", titulos
+
+
+def test_tipos_y_separadores_mezclados(tmp: Path, chico: Path, grande: Path) -> None:
+    """Un campo se pasa a número, texto, fecha o verdadero/falso; los números pueden traer los dos separadores."""
+    import datetime
+
+    import duckdb
+
+    to = lambda v: limpieza.to_number(v, "numero_mixto")  # noqa: E731
+    assert [to(v) for v in ("19133,45", "79405.46", "1.234,5", "1,234.5", "12", "$ 7,25")] == [19133.45, 79405.46, 1234.5, 1234.5, 12.0, 7.25]
+    assert to("1.234") is None, "mil doscientos o uno con decimales: no se adivina"
+    assert limpieza.suggest(["19133,45", "79405.46", "5,1"]).ops == ("numero_mixto",) and limpieza.suggest(["1.234,5", "1.234", "5,5"]).ops == ("numero_coma",)
+    q = crear_qvd(tmp / "T.qvd", {
+        "MONTO": ("ASCII", ["19133,45", "79405.46", "103819.01", "5,5"]), "ACTIVO": ("ASCII", ["Sí", "no", None, "quizás"]),
+        "FLAG": ("FIX", [1, 0, 1, 0]), "N": ("REAL", [1.5, 2.0, 1234.25, 7.0]), "F": ("DATE", [45000, 45001, 45002, 45003])})
+    ops = {"MONTO": ("numero_mixto",), "ACTIVO": ("logico", "completar=no"), "FLAG": ("logico",), "N": ("texto",), "F": ("texto",)}
+    for formato in ("parquet", "csv"):
+        r = cqvd.process_qvd_file(q, tmp / "s", "zstd", 1, False, False, False, False, 1000, False, clean_html_cols=ops, output_format=formato,
+                                  csv_compression="none", verify_full=True, csv_sep=";", csv_quoting="needed")
+        assert r["status"] == "OK" and r["verification"]["mismatches"] == 0 and r["clean_not_converted"] == {"ACTIVO": 1}, r["clean_not_converted"]
+    hecho = duckdb.sql(f"SELECT MONTO_LIMPIO, ACTIVO_LIMPIO, FLAG_LIMPIO, N_LIMPIO, F_LIMPIO FROM '{(tmp / 's' / 'T.parquet').as_posix()}'")
+    assert [str(t) for t in hecho.types] == ["DOUBLE", "BOOLEAN", "BOOLEAN", "VARCHAR", "VARCHAR"], hecho.types
+    filas_ = hecho.fetchall()
+    dia = (datetime.date(1899, 12, 30) + datetime.timedelta(45000)).strftime("%d/%m/%Y")
+    assert filas_[0] == (19133.45, True, True, "1,5", dia) and filas_[1][:4] == (79405.46, False, False, "2"), filas_
+    assert [f[1] for f in filas_] == [True, False, False, False]
+    w = ventana(tmp / "v", q)
+    p, it = abrir_limpieza(w), w.items[0]
+    opciones = lambda campo: (p.select(p.row_of(campo)), [p.cmb_type.itemData(i) for i in range(p.cmb_type.count())])[1]  # noqa: E731
+    assert opciones("MONTO") == ["texto", "numero", "fecha", "logico"] and opciones("N") == ["texto", "numero", "logico"] and opciones("F") == ["texto", "fecha"]
+    p.select(p.row_of("MONTO"))
+    p.cmb_type.setCurrentIndex(p.cmb_type.findData("numero"))
+    p.cmb_type.activated.emit(p.cmb_type.currentIndex())
+    assert it.clean_specs == {"MONTO": ("numero_mixto",)} and p.format.buttons["numero_mixto"].isChecked(), it.clean_specs
+    p.format.buttons["numero_coma"].click()
+    assert "con el formato «Ambos» se convierten" in p.banner.text(), p.banner.text()
+    p._convert("logico")
+    assert it.clean_specs == {"MONTO": ("logico",)} and p.cmb_type.currentData() == "logico"
+    p._convert("texto")
+    assert not it.clean_specs, "vuelve a su tipo"
+
+
+def test_consulta_nombra_la_tabla_en_los_repetidos(tmp: Path, chico: Path, grande: Path) -> None:
+    a = crear_qvd(tmp / "VENTAS.qvd", {"ID": ("FIX", [1, 2]), "NOMBRE": ("ASCII", ["x", "y"])})
+    b = crear_qvd(tmp / "CLIENTES.qvd", {"ID": ("FIX", [1, 2]), "nombre": ("ASCII", ["Ana", "Luis"])})
+    tablas = consultas.make_tables([a, b])
+    for sql, nombres in (
+        ("SELECT * FROM VENTAS v JOIN CLIENTES c ON v.ID = c.ID", ["ID", "NOMBRE", "ID_CLIENTES", "nombre_CLIENTES"]),
+        ("SELECT * FROM VENTAS JOIN CLIENTES USING (ID)", ["ID", "NOMBRE", "nombre_CLIENTES"]),
+        ("SELECT a.*, b.* EXCLUDE (ID) FROM VENTAS a JOIN CLIENTES b ON a.ID = b.ID", ["ID", "NOMBRE", "nombre_CLIENTES"]),
+        ("SELECT * FROM VENTAS a JOIN VENTAS b ON a.ID = b.ID", ["ID", "NOMBRE", "ID_b", "NOMBRE_b"]),
+        ("WITH z AS (FROM CLIENTES) SELECT * FROM VENTAS JOIN z ON true", ["ID", "NOMBRE", "ID_2", "nombre_2"]),
+        ("SELECT v.NOMBRE, 1 AS NOMBRE FROM VENTAS v", ["NOMBRE", "NOMBRE_2"]),
+    ):
+        with consultas._running(tablas, sql, None, None) as hecho:
+            assert hecho.schema.names == nombres, (sql, hecho.schema.names)
+
+
+def test_lo_que_se_quita_no_se_vuelve_a_sugerir(tmp: Path, chico: Path, grande: Path) -> None:
+    import seccion_limpieza as sl
+
+    q = crear_qvd(tmp / "F.qvd", {"A": ("ASCII", ["  Ana", "Luis "]), "B": ("ASCII", [" Eva", "Juan  Ríos "]), "PAIS": ("ASCII", ["AR", "AR"])})
+    w = ventana(tmp / "s", q)
+    p, it = abrir_limpieza(w), w.items[0]
+    estado = lambda campo: p.table.item(p.row_of(campo), sl.STATE).text()  # noqa: E731
+    p.select(p.row_of("A"))
+    assert estado("A") == "Sugerido" and p.lbl_hint.text().startswith("Todavía no se aplica.")
+    p.btn_apply.click()
+    assert it.clean_specs == {"A": ("extremos",)} and estado("A") == "Listo"
+    p.step_cards["extremos"].remove.click()
+    assert not it.clean_specs and estado("A") == "Original" and not p.btn_apply.isVisibleTo(p), estado("A")
+    w._set_fields_view(gui.FILTER_VIEW)
+    w._set_fields_view(gui.CLEAN_VIEW)
+    assert estado("A") == "Original", "la decisión se recuerda"
+    p.add_action("extremos")
+    assert it.clean_specs == {"A": ("extremos",)}, "igual se puede agregar"
+    for campo in ("B", "PAIS"):
+        p.select(p.row_of(campo))
+        p.btn_dismiss.click()
+        assert estado(campo) == "Original" and not p.btn_dismiss.isVisibleTo(p), campo
+    assert w.btn_review_clean.text() == "Revisar sugerencias…" and set(it.clean_specs) == {"A"}, (w.btn_review_clean.text(), it.clean_specs)
+
+
+def test_filtro_incompleto_se_explica(tmp: Path, chico: Path, grande: Path) -> None:
+    """Una condición sin terminar se dice en la lista y abajo, y no figura como listo para convertir."""
+    w = ventana(tmp / "s", _ventas_repetidas(tmp / "VENTAS.qvd"))
+    p = abrir_limpieza(w)
+    nota = lambda: p.columns_box.itemAt(p.columns_box.count() - 1).widget()  # noqa: E731
+    p.table.selectAll()
+    app.processEvents()
+    assert nota().text() == "y 1 más", "5 campos elegidos: se ven 4"
+    w._set_fields_view(gui.FILTER_VIEW)
+    assert "listo para convertir" in w.lbl_stage.text()
+    w.btn_add_condition.click()
+    app.processEvents()
+    ayuda = w.tbl_files.item(0, 1).toolTip()
+    assert "Filtro incompleto" in [t for t, _c in gui.file_marks(w.items[0])] and "Falta completar el filtro. Condición 1" in ayuda, ayuda
+    assert w.lbl_stage.text() == "Falta completar el filtro de VENTAS.qvd.", w.lbl_stage.text()
+    w.filter_panel.editor.txt_value.setText("10")
+    app.processEvents()
+    assert "listo para convertir" in w.lbl_stage.text() and "Falta" not in w.tbl_files.item(0, 1).toolTip(), w.lbl_stage.text()
+
+
+def test_calidad_cuit(tmp: Path, chico: Path, grande: Path) -> None:
+    """El CUIT se comprueba escrito de cualquier forma, y la regla se sugiere si el campo parece tener uno."""
+    import calidad
+
+    def cuit(n: int, forma: str = "{}-{}-{}") -> str:
+        base = f"30{n:08d}"
+        return forma.format(base[:2], base[2:], calidad.cuit_digit(base))
+
+    buenos = [n for n in range(10_000_000, 10_001_200) if calidad.cuit_digit(f"30{n:08d}") is not None]
+    formas = ["{}-{}-{}", "{}-{}/{}", "{}{}/{}", "{}{}{}", " {}.{}.{} ", "CUIT {} {} {}"]
+    textos = [cuit(n, formas[i % 6]) for i, n in enumerate(buenos)]
+    assert all(calidad.cuit_problem(t) == "" for t in textos) and calidad.cuit_digit("3012345678") == 1
+    malos = {
+        "30-12345678-9": "El dígito verificador es 9, y tendría que ser 1", "30-1234567-1": "Tiene 10 dígitos, y tienen que ser 11",
+        "sin dato": "No tiene ningún número", "00000000000": "Ningún CUIT empieza con esos 10 dígitos",
+        "30-12345678-15": "Tiene 12 dígitos, y tienen que ser 11", "7": "Tiene 1 dígito, y tienen que ser 11",
+    }
+    assert {t: calidad.cuit_problem(t) for t in malos} == malos
+    todos = [*textos, *malos, "", None]
+    n = len(todos)
+    numeros = [float(cuit(x, "{}{}{}")) for x in buenos] + [30123456789.0, 301234567.0, -30123456781.0, 0, 7, 30123456781.0, None, None]
+    q = crear_qvd(tmp / "P.qvd", {
+        "CLAVE": ("ASCII", todos), "CUIT": ("ASCII", [t if i else None for i, t in enumerate(todos)]), "NUM": ("FIX", numeros), "DECIMAL": ("REAL", [*numeros[:-1], 30123456781.5]),
+        "TIENE_CUIT": ("ASCII", ["SI" if i % 2 else "NO" for i in range(n)]), "ORDEN": ("FIX", [float(10**10 + i) for i in range(n)]),
+    })
+    regla = lambda campo: calidad.Rule(campo, calidad.CUIT)
+    rep = calidad.check_file(q, [regla("CLAVE"), regla("NUM"), regla("DECIMAL")])
+    assert [r.failed for r in rep.results] == [6, 5, 6] and not any(r.problem for r in rep.results), [(r.failed, r.problem, r.examples) for r in rep.results]
+    assert {v for v, _n in rep.results[0].examples} <= set(malos)
+    for v, texto in malos.items():
+        assert calidad.reason(regla("CLAVE"), v) == texto
+    # Se sugiere por el nombre o por los valores; no en un campo de sí o no ni en un número cualquiera de 11 dígitos.
+    sug = {r.field for r in calidad.suggest_rules(analisis.compute_field_stats(q)) if r.check == calidad.CUIT}
+    assert sug == {"CLAVE", "CUIT", "NUM", "DECIMAL"}, sug
+    assert calidad.from_dict(calidad.to_dict(regla("CUIT"))) == regla("CUIT") and "valor" not in calidad.to_dict(regla("CUIT"))
+    # En la ventana: se elige sin escribir ningún valor, y cada fila dice qué tiene mal.
+    w = ventana(tmp / "s", q)
+    w.tbl_files.selectRow(0)
+    w.items[0].load_kinds()
+    w.items[0].rules = [regla("CLAVE")]
+    w.tabs.setCurrentIndex(gui.EXPLORE)
+    w._set_fields_view(gui.QUALITY_VIEW)
+    panel = w.quality_panel
+    assert not panel.editor.txt_value.isVisibleTo(panel.editor) and "CUIT" in panel.table.item(0, 2).text()
+    w.btn_check.click()
+    esperar(lambda: w._detect_worker is None and panel.rows_view.table.rowCount() == 6)
+    ver = panel.rows_view.table
+    col = [ver.horizontalHeaderItem(c).text() for c in range(ver.columnCount())].index("Motivo")
+    assert ver.item(0, col).text() == "El dígito verificador es 9, y tendría que ser 1", ver.item(0, col).text()
 
 
 def main() -> int:

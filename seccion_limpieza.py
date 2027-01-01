@@ -10,21 +10,23 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Iterable, Optional
 
-from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QTextCharFormat, QTextLayout, QTextOption
+from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPixmap, QTextCharFormat, QTextLayout, QTextOption
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+    QAbstractItemView, QComboBox, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
     QPushButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 import analisis
 import conversor_qvd as cqvd
+import iconos
 import limpieza
 import piezas
 import tema
-from ayudas_qt import ElidedLabel, font, set_hint_color
+from ayudas_qt import ElidedLabel, font, ignore_wheel, set_hint_color
 
 NAME, ORIGINAL, LOOKS, DOES, STATE = range(5)
 COLUMNS = (
@@ -39,7 +41,7 @@ _LONGEST = 4000  # de un texto larguísimo se compara el comienzo
 MOST_ROWS = 400  # valores que se listan antes y después
 
 ALL, CHANGES, REVIEW = "", "cambios", "avisos"  # qué campos se ven
-KINDS = {"texto": "Texto", "numero": "Número", "fecha": "Fecha"}
+KINDS = {"texto": "Texto", "numero": "Número", "fecha": "Fecha", "logico": "Booleano"}
 # Cómo quedó cada valor.
 LOST, FILLED, EMPTIED, CONVERTED, CHANGED, SAME = "Revisar", "Completado", "Queda vacío", "Convertido", "Cambia", "Igual"
 _TONES = {LOST: piezas.CAUTION, FILLED: piezas.INFO, EMPTIED: piezas.NEUTRAL, CONVERTED: piezas.OK, CHANGED: piezas.OK, SAME: piezas.NEUTRAL}
@@ -49,24 +51,50 @@ _RANK = {LOST: 0, CONVERTED: 1, CHANGED: 1, FILLED: 2, EMPTIED: 3, SAME: 4}
 ACTIONS = {
     "mayusculas": ("Pasar a mayúsculas", ""), "minusculas": ("Pasar a minúsculas", ""), "titulo": ("Pasar a Cada Palabra", ""),
     "numero_coma": ("Convertir a número", "Coma decimal · 1.234,56"), "numero_punto": ("Convertir a número", "Punto decimal · 1,234.56"),
+    "numero_mixto": ("Convertir a número", "Coma o punto decimal, según cada valor"),
+    "logico": ("Convertir a verdadero o falso", "Sí/no, S/N, true/false, 1/0"), "texto": ("Convertir a texto", "Coma decimal y día/mes/año"),
+    "solo_cuit": ("Vaciar lo que no es un CUIT", "Mal escrito o con el verificador equivocado"),
+    "solo_email": ("Vaciar los e-mail mal escritos", "Sin @, con espacios o sin terminación"),
     "fecha": ("Convertir a fecha", "Día/mes/año o año-mes-día"),
+    limpieza.PREVIOUS: ("Completar los vacíos", "Con el valor de la fila anterior"),
 }
+# Las acciones por categoría, en el orden en que se ofrecen, con su ícono: un dibujo o, si dice más, un texto corto.
+CATEGORIES: tuple[tuple[str, str, dict[str, str]], ...] = (
+    ("caracteres", "Espacios y caracteres", {
+        "extremos": "accion_extremos", "repetidos": "accion_repetidos", "saltos": "accion_saltos", "invisibles": "accion_invisibles",
+        "html": "accion_html", "digitos": "«123»"}),
+    ("letras", "Mayúsculas y tildes", {"mayusculas": "«AA»", "minusculas": "«aa»", "titulo": "«Aa»", "tildes": "«á»"}),
+    ("reemplazar", "Reemplazar", {"reemplazar": "accion_reemplazar"}),
+    ("tipo", "Convertir el tipo", {"numero_coma": "«1,5»", "numero_punto": "«1.5»", "numero_mixto": "«,.»", "fecha": "calendario",
+                                          "logico": "«S/N»", "texto": "«Abc»", "sin_hora": "accion_sin_hora"}),
+    ("numeros", "Números", {
+        "redondear_0": "«1»", "redondear_2": "«,00»", "atipicos_vacios": "accion_atipicos", "atipicos_limite": "accion_limite"}),
+    ("vacios", "Vacíos", {
+        "vacios": "accion_vaciar", "solo_cuit": "«CUIT»", "solo_email": "«@»", limpieza.PREVIOUS: "accion_anterior", "completar": "accion_completar", "completar_media": "accion_promedio",
+        "completar_mediana": "accion_mediana", "completar_moda": "accion_frecuente"}),
+)
+_ICONS = {op: (category, icon) for category, _title, ops in CATEGORIES for op, icon in ops.items()}
 _BRIEF = {
     "html": "HTML", "invisibles": "invisibles", "saltos": "renglones", "extremos": "espacios", "repetidos": "espacios", "vacios": "vacíos",
-    "mayusculas": "mayúsculas", "minusculas": "minúsculas", "titulo": "Cada Palabra", "tildes": "tildes", "digitos": "solo dígitos",
-    "numero_coma": "a número", "numero_punto": "a número", "fecha": "a fecha", "sin_hora": "sin hora", "atipicos_vacios": "atípicos",
+    "mayusculas": "mayúsculas", "minusculas": "minúsculas", "titulo": "Cada Palabra", "tildes": "tildes", "digitos": "solo dígitos", "solo_cuit": "solo CUIT", "solo_email": "solo e-mail",
+    "numero_coma": "a número", "numero_punto": "a número", "numero_mixto": "a número", "logico": "a verdadero o falso", "texto": "a texto", "fecha": "a fecha", "sin_hora": "sin hora", "atipicos_vacios": "atípicos",
     "atipicos_limite": "atípicos", "redondear_0": "redondeo", "redondear_2": "redondeo", "completar_media": "completar con promedio",
-    "completar_mediana": "completar con mediana", "completar_moda": "completar con el más frecuente", "completar": "completar",
+    "completar_mediana": "completar con mediana", "completar_moda": "completar con el más frecuente", "completar": "completar", limpieza.PREVIOUS: "completar con el anterior", "reemplazar": "reemplazos",
 }
 # Otras palabras con las que se busca cada acción.
 _WORDS = {
     "html": "sacar tags etiquetas", "invisibles": "raros caracteres", "saltos": "renglones enter lineas", "extremos": "trim espacios bordes",
-    "repetidos": "dobles espacios", "vacios": "null nulos na sd sin datos", "digitos": "cuit telefono guiones numeros",
+    "repetidos": "dobles espacios", "vacios": "null nulos na sd sin datos", "digitos": "cuit telefono guiones numeros", "solo_cuit": "cuil invalido verificador documento",
+    "solo_email": "correo mail arroba invalido direccion",
     "numero_coma": "pesos importe moneda dolares decimal", "numero_punto": "pesos importe moneda dolares decimal", "fecha": "dia",
+    "numero_mixto": "pesos importe moneda ambos separadores", "logico": "si no bool tilde", "texto": "string codigo letras",
     "tildes": "acentos", "sin_hora": "fecha", "atipicos_vacios": "outliers extremos raros", "atipicos_limite": "outliers extremos raros",
     "redondear_0": "decimales", "redondear_2": "decimales centavos", "completar_media": "nulos media average imputar",
     "completar_mediana": "nulos imputar", "completar_moda": "nulos moda imputar", "completar": "nulos cero reemplazar imputar",
+    limpieza.PREVIOUS: "nulos arriba arrastrar rellenar ffill repetir", "reemplazar": "tabla cambiar corregir unificar equivalencias homologar normalizar",
 }
+TYPE_OPS = {"texto": "texto", "numero": "numero_coma", "fecha": "fecha", "logico": "logico"}
+PREVIOUS_TEXT = "El de la fila anterior"  # en los ejemplos: la muestra no sabe cuál es
 
 Samples = dict[str, "analisis.Sample"]
 
@@ -102,18 +130,31 @@ def _plain(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFD", text.casefold()) if not unicodedata.combining(c))
 
 
+def alone_text(sample: "analisis.Sample") -> str:
+    """Por qué conviene no exportar una columna."""
+    if sample.alone == "vacía":
+        return "La columna no tiene datos."
+    if sample.alone == "casi":
+        share = cqvd.format_number(min(99.9, int(sample.empty * 1000) / 10), 1)
+        return f"Casi vacía: el {share} % de las filas {'miradas ' if sample.partial else ''}no tiene dato."
+    return "Toda la columna tiene el mismo valor o está vacía."
+
+
 def action_title(op: str) -> tuple[str, str]:
     key = limpieza.base(op)
     title, detail = ACTIONS.get(key, (limpieza.BY_KEY[key].name, ""))
     if op.startswith("completar="):
         title, detail = "Completar los vacíos", f"Con «{op.split('=', 1)[1]}»"
+    elif op.startswith("reemplazar="):
+        text = limpieza.describe((op,))
+        detail = text[:1].upper() + text[1:]
     return title, detail
 
 
 def brief(ops: Iterable[str]) -> str:
     """Las acciones en pocas palabras: «Espacios, vacíos y a número»."""
     words = list(dict.fromkeys(
-        f"completar con {op.split('=', 1)[1]}" if op.startswith("completar=") else _BRIEF[op] for op in ops
+        f"completar con {op.split('=', 1)[1]}" if op.startswith("completar=") else _BRIEF[limpieza.base(op)] for op in ops
     ))
     if words and words[0] == "HTML":
         words[0] = "quitar HTML"
@@ -197,21 +238,24 @@ class ChangeDelegate(QStyledItemDelegate):
 
 
 def shown(value: Any, decimals: int = 0) -> str:
-    """Un valor en un renglón. Los números con decimales llevan todos la misma cantidad."""
+    """Un valor en un renglón. Los números llevan al menos esa cantidad de decimales, hasta 4; si tienen más, se ven todos."""
     if isinstance(value, float) and value == value and abs(value) < 1e15:
-        return cqvd.format_number(value, decimals)
+        text = format(Decimal(repr(value)), f",.{max(min(decimals, 4), _decimals(value))}f")
+        return text.translate(str.maketrans(",.", ".,"))
     return _marked(value)
 
 
 def _decimals(value: Any) -> int:
     if not isinstance(value, float) or value != value or abs(value) >= 1e15:
         return 0
-    part = f"{value:.4f}".rstrip("0").partition(".")[2]
-    return len(part)
+    exact = Decimal(repr(value)).normalize()
+    places = max(0, -exact.as_tuple().exponent)
+    # Con más de 15 es el resto de una cuenta, como 0,30000000000000004: alcanza con las primeras cuatro cifras.
+    return places if places <= 15 else max(4, 3 - exact.adjusted())
 
 
 def is_right(kind: str) -> bool:
-    return limpieza.kind_of(kind) != "texto"
+    return limpieza.kind_of(kind) in ("numero", "fecha")
 
 
 def fill_examples(table: QTableWidget, name: str, source: str, outcome: Outcome, only_lost: bool = False) -> None:
@@ -260,8 +304,84 @@ class NameDelegate(QStyledItemDelegate):
             painter.fillRect(QRectF(option.rect.x(), option.rect.y() + 1, 3, option.rect.height() - 2), QColor(tema.ACTION))
 
 
+def paint_badge(painter: QPainter, area: QRectF, op: str, ratio: float = 1.0) -> None:
+    """El ícono de una acción, sobre el color de su categoría."""
+    category, picture = _ICONS[limpieza.base(op)]
+    back, ink = tema.ACTION_COLORS[category]
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(back))
+    painter.drawRoundedRect(area, 6, 6)
+    if picture.startswith("«"):
+        face = font(QFont.DemiBold)
+        face.setPixelSize(round(area.height() * (0.46 if len(picture) < 5 else 0.38)))
+        painter.setFont(face)
+        painter.setPen(QColor(ink))
+        painter.drawText(area, Qt.AlignCenter, picture[1:-1])
+    else:
+        side = round(area.height() * 0.62)
+        spot = QPointF(area.center().x() - side / 2, area.center().y() - side / 2)
+        painter.drawPixmap(spot, iconos.pixmap(picture, ink, side, ratio))
+    painter.restore()
+
+
+def badge(op: str, size: int, ratio: float) -> QPixmap:
+    out = QPixmap(round(size * ratio), round(size * ratio))
+    out.setDevicePixelRatio(ratio)
+    out.fill(Qt.transparent)
+    painter = QPainter(out)
+    paint_badge(painter, QRectF(0, 0, size, size), op, ratio)
+    painter.end()
+    return out
+
+
+class ActionDelegate(QStyledItemDelegate):
+    """Una acción con su ícono, su nombre y qué hace. Los títulos de las categorías van con el color de sus acciones."""
+
+    BADGE, PAD = 30, 7
+
+    def _detail(self, index) -> str:
+        return index.data(Qt.UserRole + 1) or ""
+
+    def sizeHint(self, option, index) -> QSize:
+        if not index.data(Qt.UserRole):
+            return QSize(100, 30)
+        width = option.widget.viewport().width() - self.BADGE - 3 * self.PAD - 4
+        room = QFontMetrics(font(points=tema.PT_SMALL)).boundingRect(QRect(0, 0, max(80, width), 200), Qt.TextWordWrap, self._detail(index)).height()
+        return QSize(100, max(self.BADGE, QFontMetrics(font(QFont.DemiBold)).height() + room + 1) + 2 * self.PAD)
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        area, op = QRectF(option.rect), index.data(Qt.UserRole)
+        painter.save()
+        if not op:
+            painter.setPen(QColor(tema.ACTION_COLORS.get(index.data(Qt.UserRole + 2), ("", tema.MUTED))[1]))
+            painter.setFont(font(QFont.Bold, tema.PT_SMALL))
+            painter.drawText(area.adjusted(self.PAD, 8, 0, -2), Qt.AlignLeft | Qt.AlignVCenter, index.data(Qt.DisplayRole))
+            painter.restore()
+            return
+        chosen = bool(option.state & QStyle.State_Selected)
+        if chosen or option.state & QStyle.State_MouseOver:
+            painter.fillRect(area, QColor(tema.SELECTED if chosen else tema.HOVER))
+        if chosen:
+            painter.fillRect(QRectF(area.x(), area.y(), 3, area.height()), QColor(tema.ACTION))
+        painter.restore()
+        paint_badge(painter, QRectF(area.x() + self.PAD + 2, area.y() + self.PAD, self.BADGE, self.BADGE), op, painter.device().devicePixelRatioF())
+        painter.save()
+        text = area.adjusted(self.BADGE + 2 * self.PAD + 4, self.PAD - 1, -self.PAD, 0)
+        bold = font(QFont.DemiBold)
+        painter.setFont(bold)
+        painter.setPen(QColor(tema.SELECTED_TEXT if chosen else tema.TEXT))
+        height = QFontMetrics(bold).height()
+        painter.drawText(QRectF(text.x(), text.y(), text.width(), height), Qt.AlignLeft | Qt.AlignVCenter, index.data(Qt.DisplayRole))
+        painter.setFont(font(points=tema.PT_SMALL))
+        painter.setPen(QColor(tema.MUTED))
+        painter.drawText(text.adjusted(0, height, 0, 0), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, self._detail(index))
+        painter.restore()
+
+
 class ActionPicker(QFrame):
-    """Buscador de acciones: primero las sugeridas y después las demás que sirven para el campo."""
+    """Buscador de acciones: primero las sugeridas y después las demás que sirven para el campo, por categoría."""
 
     picked = pyqtSignal(str)
 
@@ -279,6 +399,9 @@ class ActionPicker(QFrame):
         self.list.setAccessibleName("Acciones")
         self.list.setWordWrap(True)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.list.setMouseTracking(True)
+        self.list.setItemDelegate(ActionDelegate(self.list))
         lay.addWidget(self.txt_find)
         lay.addWidget(self.list)
         self.txt_find.textChanged.connect(self._filter)
@@ -290,23 +413,27 @@ class ActionPicker(QFrame):
     def open(self, below: QWidget, suggested: Iterable[str], others: Iterable[str]) -> None:
         self.list.clear()
         self.txt_find.clear()
-        for title, ops in (("Sugeridas", list(suggested)), ("Otras acciones", list(others))):
+        others = set(others)
+        for category, title, ops in (("", "Sugeridas", list(suggested)),
+                                     *((key, title, [op for op in ops if op in others]) for key, title, ops in CATEGORIES)):
             if not ops:
                 continue
             head = QListWidgetItem(title)
             head.setFlags(Qt.NoItemFlags)
-            head.setFont(font(75, tema.PT_SMALL))
+            head.setData(Qt.UserRole + 2, category)
             self.list.addItem(head)
             for op in ops:
-                name, detail = action_title(op) if op != "completar" else (limpieza.BY_KEY[op].name, "")
-                tip = limpieza.BY_KEY[op].tip
-                item = QListWidgetItem(f"{name}\n{detail or tip}")
+                known = limpieza.BY_KEY[op]
+                numeric = op.startswith("numero_")
+                item = QListWidgetItem(known.name)
                 item.setData(Qt.UserRole, op)
-                item.setToolTip(tip)
+                item.setData(Qt.UserRole + 1, known.tip)
+                item.setData(Qt.AccessibleTextRole, f"{known.name}. {known.tip}" + (" Convertir a número." if numeric else ""))
+                item.setToolTip(known.tip)
                 self.list.addItem(item)
+        width = max(350, below.width())
+        self.setFixedSize(width, 440)
         self._filter("")
-        width = max(330, below.width())
-        self.setFixedSize(width, 380)
         spot = below.mapToGlobal(QPoint(below.width() - width, below.height() + 2))
         area = below.screen().availableGeometry() if hasattr(below, "screen") else below.window().windowHandle().screen().availableGeometry()
         self.move(max(area.left(), spot.x()), max(area.top(), min(spot.y(), area.bottom() - self.height())))
@@ -314,12 +441,20 @@ class ActionPicker(QFrame):
         self.txt_find.setFocus()
 
     def _filter(self, text: str) -> None:
-        wanted = _plain(text).split()
+        wanted, category, head, seen = _plain(text).split(), "", None, False
         for i in range(self.list.count()):
             item = self.list.item(i)
             op = item.data(Qt.UserRole)
-            words = _plain(f"{item.text()} {_WORDS.get(op, '')}") if op else ""
-            item.setHidden(bool(wanted) and not all(w in words for w in wanted))
+            if not op:
+                if head is not None:
+                    head.setHidden(not seen)
+                category, head, seen = item.text(), item, False
+                continue
+            words = _plain(f"{item.text()} {item.data(Qt.UserRole + 1)} {category} {_WORDS.get(op, '')}")
+            item.setHidden(not all(w in words for w in wanted))
+            seen = seen or not item.isHidden()
+        if head is not None:
+            head.setHidden(not seen)
         self._move(0)
 
     def _move(self, step: int) -> None:
@@ -353,9 +488,11 @@ class CleanPanel(piezas.DetailPanel):
 
     edited = pyqtSignal(dict)
     original_toggled = pyqtSignal(list, bool)
+    dismissed = pyqtSignal()  # cambió cuántas sugerencias quedan
     values_wanted = pyqtSignal(str, tuple)
     output_requested = pyqtSignal()
     values_changed = pyqtSignal()
+    table_wanted = pyqtSignal(str)  # campo del que se quiere editar la tabla de reemplazos
 
     def __init__(self) -> None:
         self._key: Any = None
@@ -400,7 +537,7 @@ class CleanPanel(piezas.DetailPanel):
         self.picker = ActionPicker(self)
         self.picker.picked.connect(self.add_action)
         self.btn_output.clicked.connect(lambda: self.output_requested.emit())
-        self.side.setMinimumWidth(262)
+        self.side.setMinimumWidth(290)
         self.split.setSizes([700, 324])
         table.itemSelectionChanged.connect(self._show_chosen)
         self.load(None, [], None)
@@ -421,6 +558,10 @@ class CleanPanel(piezas.DetailPanel):
         self.btn_apply.setToolTip("Suma lo sugerido a los campos elegidos. Lo que ya elegiste no cambia.")
         self.btn_apply.clicked.connect(self._apply_suggested)
         side.body.addWidget(self.btn_apply)
+        self.btn_dismiss = QPushButton("Descartar la sugerencia")
+        self.btn_dismiss.setToolTip("Deja de sugerirlo para estos campos. La acción se puede agregar igual, cuando quieras.")
+        self.btn_dismiss.clicked.connect(lambda: self._dismiss_all(self.chosen_rows()))
+        side.body.addWidget(self.btn_dismiss)
         self.steps = QVBoxLayout()
         self.steps.setSpacing(6)
         side.body.addLayout(self.steps)
@@ -430,9 +571,21 @@ class CleanPanel(piezas.DetailPanel):
         self.btn_add.setToolTip("Busca entre las acciones que sirven para este tipo de campo.")
         self.btn_add.clicked.connect(self._open_picker)
         side.body.addWidget(self.btn_add)
+        title = QLabel("Tipo de dato")
+        title.setProperty("class", "FieldTitle")
+        self.cmb_type = QComboBox()
+        self.cmb_type.setAccessibleName("Tipo de dato de la copia limpia")
+        self.cmb_type.setToolTip("Convierte el campo a otro tipo en la copia limpia. Lo que no se puede convertir queda vacío y se avisa.")
+        ignore_wheel(self.cmb_type)
+        self.cmb_type.activated.connect(lambda _i: self._convert(self.cmb_type.currentData()))
+        side.body.addWidget(title)
+        side.body.addWidget(self.cmb_type)
         self.lbl_format = QLabel("Formato del número")
         self.lbl_format.setProperty("class", "FieldTitle")
-        self.format = piezas.Segment((("numero_coma", "1.234,56"), ("numero_punto", "1,234.56")), "Formato del número")
+        self.format = piezas.Segment((("numero_coma", "1.234,56"), ("numero_punto", "1,234.56"), ("numero_mixto", "Ambos")), "Formato del número")
+        for key, tip in (("numero_coma", "La coma separa los decimales."), ("numero_punto", "El punto separa los decimales."),
+                         ("numero_mixto", "Hay valores de las dos maneras: cada uno se lee con su separador.")):
+            self.format.buttons[key].setToolTip(tip)
         self.format.chosen.connect(self.add_action)
         self.lbl_coins = QLabel("Se quitan los símbolos de moneda.")
         self.lbl_coins.setProperty("class", "Muted")
@@ -452,7 +605,7 @@ class CleanPanel(piezas.DetailPanel):
         self.btn_output.setToolTip("Muestra las primeras filas tal como van a quedar.")
         self.btn_reset = QPushButton("Quitar limpieza de este campo")
         self.btn_reset.setToolTip("El campo vuelve a salir como está.")
-        self.btn_reset.clicked.connect(lambda: self.edited.emit({row.name: () for row in self.chosen_rows() if row.ops}))
+        self.btn_reset.clicked.connect(self._reset_chosen)
         side.layout().addWidget(self.btn_output)
         side.layout().addWidget(self.btn_reset)
         return side
@@ -557,6 +710,9 @@ class CleanPanel(piezas.DetailPanel):
                 self.values_wanted.emit(row.name, ops)
             rows = []
             for raw, new in zip(sample.values, limpieza.clean_batch(sample.values, final) if ops else sample.values):
+                if limpieza.PREVIOUS in ops and (new is None or isinstance(new, str) and not new.strip()):
+                    rows.append((raw, PREVIOUS_TEXT, LOST if limpieza.not_converted(raw, None, final) else FILLED))
+                    continue
                 empty = raw is None or isinstance(raw, str) and not raw.strip()
                 if limpieza.not_converted(raw, new, final):
                     state = LOST
@@ -564,7 +720,7 @@ class CleanPanel(piezas.DetailPanel):
                     state = FILLED
                 elif new is None:
                     state = SAME if raw is None else EMPTIED
-                elif isinstance(raw, str) and not isinstance(new, str):
+                elif isinstance(raw, str) != isinstance(new, str) or isinstance(new, bool) and not isinstance(raw, bool):
                     state = CONVERTED
                 else:
                     state = SAME if new == raw else CHANGED
@@ -602,7 +758,7 @@ class CleanPanel(piezas.DetailPanel):
         return tuple(op for op in self.suggestion(row.name).ops if op not in row.ops and limpieza.BY_KEY[op].group not in groups)
 
     def alone(self, row: CleanRow) -> str:
-        """«vacía» o «única» si conviene no exportar la columna: no dice nada de una fila a otra."""
+        """«vacía», «casi» o «única» si conviene no exportar la columna: no dice nada de una fila a otra."""
         return "" if self._ignored(row) or not row.exported or row.ops else self.sample(row.name).alone
 
     def doubt(self, row: CleanRow) -> str:
@@ -642,7 +798,7 @@ class CleanPanel(piezas.DetailPanel):
         if row.ops:
             return "Listo", piezas.OK, "Se genera la columna _LIMPIO."
         if self.pending(row) or self.alone(row):
-            why = "; ".join(self.suggestion(row.name).reasons) or "la columna no tiene datos o tiene uno solo"
+            why = "; ".join(self.suggestion(row.name).reasons) or alone_text(self.sample(row.name)).rstrip(".")
             return "Sugerido", piezas.INFO, f"{why[:1].upper()}{why[1:]}."
         return ("Original", piezas.NEUTRAL, "Sale como está.") if row.exported else ("No sale", piezas.NEUTRAL, "No se exporta.")
 
@@ -652,11 +808,11 @@ class CleanPanel(piezas.DetailPanel):
         if row.ops:
             does = brief(row.ops)
         elif alone:
-            does = "No exportar: sin datos" if alone == "vacía" else "No exportar: un solo valor"
+            does = "Se sugiere: no exportar"
         elif self.doubt(row):
             does = "Elegir el decimal"
         else:
-            does = brief(extra) or ("Sin cambios" if row.exported else "No se exporta")
+            does = f"Se sugiere: {brief(extra).lower()}" if extra else ("Sin cambios" if row.exported else "No se exporta")
         result = self.outcome(row, row.ops or extra)
         rows = [x for x in result.rows if x[2] != LOST] or result.rows
         raw, new, _state = rows[0] if rows else (None, None, SAME)
@@ -666,6 +822,8 @@ class CleanPanel(piezas.DetailPanel):
         else:
             left = left if raw is None else shown(raw, _decimals(raw))
             right = right if new is None else shown(new, result.decimals)
+        if not row.ops:  # una sugerencia todavía no cambia nada
+            new, right = raw, left
         full = limpieza.describe(row.ops or extra)
         for c, (text, note, color) in enumerate((
             (row.name, row.name, tema.TEXT), (left, visible(raw, 400), tema.TEXT), (right, visible(new, 400), tema.TEXT if row.ops else tema.MUTED),
@@ -745,10 +903,10 @@ class CleanPanel(piezas.DetailPanel):
         if len(picked) == 1 and picked[0].blocker:
             hint = f"No se puede limpiar: {picked[0].blocker}."
         elif one and self.alone(one):
-            hint = "La columna no tiene datos." if self.alone(one) == "vacía" else "Toda la columna tiene el mismo valor o está vacía."
+            hint = alone_text(self.sample(one.name))
             hint += " Conviene no exportarla."
         elif one and pending:
-            hint = f"Se sugiere: {limpieza.describe(self.pending(one))}."
+            hint = f"Todavía no se aplica. Se sugiere: {limpieza.describe(self.pending(one))}."
         elif rows and not any(row.ops for row in rows):
             hint = "Sin acciones: sale como está."
         elif rows:
@@ -758,8 +916,11 @@ class CleanPanel(piezas.DetailPanel):
         alone = any(self.alone(row) for row in rows)
         self.btn_apply.setText("No exportar la columna" if one and alone else "Aplicar la sugerencia" if one else "Aplicar las sugerencias")
         self.btn_apply.setVisible(bool(pending) or alone)
+        self.btn_dismiss.setText("Descartar la sugerencia" if one else "Descartar las sugerencias")
+        self.btn_dismiss.setVisible(bool(pending) or alone)
         # El formato se elige si ya se convierte a número o si hay que decidir cómo leerlo.
         styles = {next((op for op in row.ops if op.startswith("numero_")), "") for row in rows}
+        self._show_types(rows)
         numeric = bool(rows) and ("" not in styles or any(self.doubt(row) for row in rows))
         for widget in (self.lbl_format, self.format, self.lbl_coins):
             widget.setVisible(numeric)
@@ -775,6 +936,42 @@ class CleanPanel(piezas.DetailPanel):
         self._show_columns(rows)
         self._only_lost = False
         self._show_examples(rows)
+
+    def _show_types(self, rows: list[CleanRow]) -> None:
+        """A qué tipos se pueden pasar los campos elegidos, y cuál tienen ahora."""
+        own = {limpieza.kind_of(self.sample(row.name).kind) for row in rows}
+        now = {limpieza.kind_of(self._final_kind(row)) for row in rows}
+        fits = {kind: any(self.applicable(row, op) for row in rows) for kind, op in TYPE_OPS.items()}
+        self.cmb_type.clear()
+        for kind, name in KINDS.items():
+            if kind in own or fits[kind]:
+                self.cmb_type.addItem(f"{name} (como está)" if own == {kind} else name, kind)
+        self.cmb_type.setCurrentIndex(self.cmb_type.findData(next(iter(now))) if len(now) == 1 else -1)
+        self.cmb_type.setEnabled(self.cmb_type.count() > 1)
+
+    def _convert(self, kind: str) -> None:
+        """Pasa los campos elegidos a otro tipo, o los deja en el suyo."""
+        changes = {}
+        for row in self.chosen_rows():
+            if kind == limpieza.kind_of(self._final_kind(row)):
+                continue
+            own = limpieza.kind_of(self.sample(row.name).kind)
+            left = tuple(op for op in row.ops if limpieza.BY_KEY[limpieza.base(op)].group != "tipo")
+            if kind != own:
+                ops = self.applicable(row, self._number_style(row) if kind == "numero" else TYPE_OPS[kind])
+            else:  # lo que era para el tipo anterior deja de servir
+                ops = tuple(op for op in left if not limpieza.problem((op,), self.sample(row.name).kind))
+            if ops is not None and ops != row.ops:
+                changes[row.name] = ops
+        if changes:
+            self.edited.emit(changes)
+        else:
+            self._show_types(self.chosen_rows())
+
+    def _number_style(self, row: CleanRow) -> str:
+        """Con qué separador se leen más valores. Si empatan, con coma."""
+        values = [v for v in self.sample(row.name).values if isinstance(v, str)]
+        return max(limpieza.NUMBERS, key=lambda style: sum(limpieza.to_number(v, style) is not None for v in values))
 
     @staticmethod
     def _empty(layout) -> None:
@@ -800,9 +997,11 @@ class CleanPanel(piezas.DetailPanel):
             lay = QHBoxLayout(card)
             lay.setContentsMargins(8, 6, 4, 6)
             lay.setSpacing(8)
-            badge = QLabel(str(n))
-            badge.setObjectName("StepNumber")
-            badge.setAlignment(Qt.AlignCenter)
+            number = QLabel(str(n))
+            number.setObjectName("StepNumber")
+            number.setAlignment(Qt.AlignCenter)
+            picture = QLabel()
+            picture.setPixmap(badge(op, 26, self.devicePixelRatioF()))
             texts = QVBoxLayout()
             texts.setSpacing(1)
             name = QLabel(title)
@@ -821,8 +1020,17 @@ class CleanPanel(piezas.DetailPanel):
             remove.setToolTip(f"Quitar «{title}»")
             remove.setAccessibleName(f"Quitar «{title}»")
             remove.clicked.connect(lambda _on, o=op: self.remove_action(o))
-            lay.addWidget(badge, 0, Qt.AlignTop)
+            lay.addWidget(number, 0, Qt.AlignTop)
+            lay.addWidget(picture, 0, Qt.AlignTop)
             lay.addLayout(texts, 1)
+            if op.startswith("reemplazar=") and len(rows) == 1:
+                edit = QToolButton()
+                edit.setObjectName("StepEdit")
+                edit.setText("Editar")
+                edit.setToolTip("Abre la tabla de reemplazos.")
+                edit.clicked.connect(lambda _on, name=rows[0].name: self.table_wanted.emit(name))
+                lay.addWidget(edit, 0, Qt.AlignTop)
+                card.edit = edit
             lay.addWidget(remove, 0, Qt.AlignTop)
             card.remove = remove
             self.steps.addWidget(card)
@@ -843,8 +1051,9 @@ class CleanPanel(piezas.DetailPanel):
             lay.addWidget(pill)
             piezas.set_type(pill, kind)  # ya adentro: mostrar una etiqueta suelta abre una ventana
             self.columns_box.addWidget(line)
-        if not columns and rows:
-            note = QLabel("No sale ninguna columna.")
+        more = sum(len(self.columns(row)) for row in rows[4:])
+        if more or not columns and rows:
+            note = QLabel(f"y {more} más" if columns else f"{more} columnas" if more else "No sale ninguna columna.")
             note.setProperty("class", "Muted")
             self.columns_box.addWidget(note)
 
@@ -865,6 +1074,13 @@ class CleanPanel(piezas.DetailPanel):
         text = f"«{value}» no se puede convertir: {fate} en {row.title}{limpieza.SUFFIX}." if result.lost == 1 else (
             f"{cqvd.format_number(result.lost)} valores no se pueden convertir, como «{value}»: "
             f"{'se van a completar' if filled else 'quedarán vacíos'} en {row.title}{limpieza.SUFFIX}.")
+        style = next((op for op in row.ops if op in limpieza.NUMBERS), "")
+        if style and style != "numero_mixto":
+            other = self.outcome(row, tuple("numero_mixto" if op == style else op for op in row.ops)).lost
+            if other < result.lost:
+                return f"{text} Tienen el otro separador decimal: con el formato «Ambos» se convierten{'' if not other else ' casi todos'}."
+        elif style:
+            text += " Se puede leer de dos maneras o no es un número." if result.lost == 1 else " Se pueden leer de dos maneras o no son números."
         return text + (" El original se conserva." if row.exported else " El original no se exporta.")
 
     def _show_examples(self, rows: list[CleanRow]) -> None:
@@ -894,7 +1110,7 @@ class CleanPanel(piezas.DetailPanel):
             total = max(one.distinct, seen)
             view.lbl_count.setText(
                 "Calculando sobre todas las filas…" if result.waiting
-                else f"Muestra: {number(seen)} de {number(total)} valores distintos" if total > seen else f"{number(total)} valores distintos")
+                else f"Muestra: {number(seen)} de {number(total)} valores distintos" if total > seen else f"{number(total)} valor{'' if total == 1 else 'es'} distinto{'' if total == 1 else 's'}")
         else:
             merged = sorted((x for _row, result in parts for x in result.rows), key=lambda x: _RANK[x[2]])
             result = Outcome(tuple(merged), "string", lost, sum(r.filled for _x, r in parts), sum(r.changed for _x, r in parts),
@@ -930,10 +1146,18 @@ class CleanPanel(piezas.DetailPanel):
             out = tuple(o for o in out if o != bad)
         return None if wrong else out
 
-    def choices(self, rows: list[CleanRow], ops: Optional[tuple[str, ...]] = None) -> list[str]:
-        """Las acciones que se pueden agregar a esos campos y todavía no tienen."""
-        found = []
+    def choices(self, rows: list[CleanRow], ops: Optional[tuple[str, ...]] = None, tables: bool = True) -> list[str]:
+        """Las acciones que se pueden agregar a esos campos y todavía no tienen. `tables`: si se ofrece reemplazar valores."""
+        found: list[str] = []
+        if not rows:
+            return found
         for known in limpieza.OPERATIONS:
+            if known.key == "reemplazar":  # la tabla es de un campo, y se edita desde su tarjeta si ya la tiene
+                row, now = rows[0], rows[0].ops if ops is None else ops
+                if tables and len(rows) == 1 and self.applicable(row, limpieza.replacing({"a": "b"}), now) and not any(
+                        limpieza.base(op) == "reemplazar" for op in now):
+                    found.append(known.key)
+                continue
             op = known.key if known.key != "completar" else "completar=0"
             fits = [self.applicable(row, op if limpieza.kind_of(self._final_kind(row, ops)) != "fecha" or op == known.key
                                     else "completar=01/01/2000", ops) for row in rows]
@@ -953,7 +1177,7 @@ class CleanPanel(piezas.DetailPanel):
     def ask_value(self, rows: list[CleanRow], ops: Optional[tuple[str, ...]] = None) -> str:
         """Pregunta con qué completar los vacíos. '' si se canceló."""
         kind = limpieza.kind_of(self._final_kind(rows[0], ops))
-        text = {"texto": "Sin dato", "numero": "0", "fecha": ""}[kind]
+        text = {"texto": "Sin dato", "numero": "0", "fecha": "", "logico": "no"}[kind]
         while True:
             text, ok = QInputDialog.getText(
                 self, "Completar los vacíos", "Con qué valor" + (" (día/mes/año):" if kind == "fecha" else ":"), QLineEdit.Normal, text)
@@ -970,6 +1194,10 @@ class CleanPanel(piezas.DetailPanel):
         rows = self.chosen_rows()
         if op == "completar" and rows:
             op = self.ask_value(rows)
+        if op == "reemplazar":
+            if len(rows) == 1:
+                self.table_wanted.emit(rows[0].name)
+            return
         if op and rows:
             self.edited.emit({row.name: ops for row in rows if (ops := self.applicable(row, op)) is not None})
 
@@ -983,7 +1211,20 @@ class CleanPanel(piezas.DetailPanel):
                 if limpieza.problem(left, kind):
                     left = tuple(o for o in left if "texto" in limpieza.BY_KEY[limpieza.base(o)].kinds)
                 changes[row.name] = left
+        self._dismiss_all(row for row in self.chosen_rows() if row.name in changes)
         self.edited.emit(changes)
+
+    def _reset_chosen(self) -> None:
+        rows = [row for row in self.chosen_rows() if row.ops]
+        self._dismiss_all(rows)
+        self.edited.emit({row.name: () for row in rows})
+
+    def _dismiss_all(self, rows: Iterable[CleanRow]) -> None:
+        """Lo que se quita a mano no se vuelve a sugerir."""
+        for row in list(rows):
+            self.dismiss(row.name)
+        self._show_chosen()
+        self.dismissed.emit()
 
     def _apply_suggested(self) -> None:
         rows = self.chosen_rows()

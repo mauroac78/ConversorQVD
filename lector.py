@@ -1244,6 +1244,7 @@ class QvdReader:
                 raise KeyError(f"El archivo no tiene estos campos: {', '.join(sorted(unknown))}.")
             chosen = [fh for fh in chosen if fh.name in wanted]
         self.columns: list[PreparedColumn] = []
+        self.position = 0
         with path.open("rb") as fp:
             # Mapeamos el archivo en modo solo lectura para recorrer GBs con memoria acotada.
             self.mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
@@ -1308,11 +1309,12 @@ class QvdReader:
         try:
             for start in range(0, total, size):
                 view = records[start : min(start + size, total)] if rows is None else records[rows[start : start + size]]
-                yield from self._read(view, schema, derive)
+                yield from self._read(view, schema, derive, start)
         finally:
             del view, records
 
-    def _read(self, view: np.ndarray, schema: pa.Schema, derive: Optional[Derive]) -> Iterator[pa.RecordBatch]:
+    def _read(self, view: np.ndarray, schema: pa.Schema, derive: Optional[Derive], start: int = 0) -> Iterator[pa.RecordBatch]:
+        self.position = start  # primera fila del lote, entre las pedidas, para quien arma las columnas
         try:
             arrays: list[pa.Array] = []
             for col in self.columns:
@@ -1332,5 +1334,5 @@ class QvdReader:
             yield batch
             return
         half = len(view) // 2
-        yield from self._read(view[:half], schema, derive)
-        yield from self._read(view[half:], schema, derive)
+        yield from self._read(view[:half], schema, derive, start)
+        yield from self._read(view[half:], schema, derive, start + half)

@@ -17,7 +17,7 @@ from ayudas_qt import ignore_wheel, set_hint_color
 from fechas import DateLineEdit
 from panel_consulta import fill_fields
 
-NO_VALUE = ("empty", "not_empty", "unique")
+NO_VALUE = (*filtros.NO_VALUE, "unique")
 _HINTS = {filtros.FECHA: "dd/mm/aaaa", filtros.NUMERO: "número", filtros.TEXTO: "texto a buscar"}
 
 

@@ -38,6 +38,11 @@ TYPE_COLORS = {
     "fecha_hora": ("#E7F1FF", "#235FA2"), "hora": ("#E7F1FF", "#235FA2"), "logico": (POSITIVE, POSITIVE_TEXT),
 }
 NEUTRAL = ("#EFF3F5", "#52636B")
+# Acciones de Limpieza, por categoría: fondo y trazo del ícono
+ACTION_COLORS = {
+    "caracteres": ("#E1F5FB", "#096185"), "letras": ("#F1EDFF", "#63489D"), "reemplazar": (CAUTION_SOFT, CAUTION),
+    "tipo": (POSITIVE, POSITIVE_TEXT), "numeros": ("#E7F1FF", "#235FA2"), "vacios": ("#FCEAF3", "#97205F"),
+}
 
 # Consultas y gráficos
 SQL, SQL_TEXT, SQL_KEYWORD, SQL_LITERAL = "#F7FAF9", "#18372D", "#1953A0", "#904521"
@@ -53,7 +58,7 @@ RADIUS, RADIUS_PANEL = "6px", "10px"
 def stylesheet(arrow: str, check: str) -> str:
     """Hoja de estilos de la aplicación. `arrow` y `check` son las rutas de la flecha y la tilde."""
     values = {**globals(), "FLECHA": arrow, "TILDE": check}
-    for kind in ("texto", "numero", "fecha"):
+    for kind in ("texto", "numero", "fecha", "logico"):
         values[f"TYPE_{kind.upper()}_SOFT"], values[f"TYPE_{kind.upper()}"] = TYPE_COLORS[kind]
     return re.sub(r"@([A-Z_]+)@", lambda m: str(values[m[1]]), _QSS)
 
@@ -682,6 +687,19 @@ QToolButton#StepRemove {
     border-radius: @RADIUS@;
     padding: 1px 5px;
 }
+QToolButton#StepEdit {
+    background-color: transparent;
+    color: @ACTION@;
+    border: 1px solid transparent;
+    border-radius: @RADIUS@;
+    padding: 1px 5px;
+}
+QToolButton#StepEdit:hover {
+    background-color: @SELECTED@;
+}
+QToolButton#StepEdit:focus {
+    border-color: @FOCUS@;
+}
 QToolButton#StepRemove:hover {
     background-color: @CRITICAL_SOFT@;
     color: @CRITICAL@;
@@ -725,6 +743,10 @@ QLabel#TypePill[clase="texto"] {
 QLabel#TypePill[clase="numero"] {
     background-color: @TYPE_NUMERO_SOFT@;
     color: @TYPE_NUMERO@;
+}
+QLabel#TypePill[clase="logico"] {
+    background-color: @TYPE_LOGICO_SOFT@;
+    color: @TYPE_LOGICO@;
 }
 QLabel#TypePill[clase="fecha"] {
     background-color: @TYPE_FECHA_SOFT@;

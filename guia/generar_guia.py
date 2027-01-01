@@ -282,8 +282,8 @@ CUERPO = f"""
       "<b>Todos, con cambios o con avisos:</b> qué campos se ven. Los que tienen avisos son los que hay que mirar.",
       "<b>Más:</b> buscar etiquetas HTML, en este archivo o en todos los incluidos, y quitar todas las limpiezas.",
       "<b>Revisar sugerencias</b> abre la ventana que se explica más abajo.",
-      "<b>Revisión:</b> si el campo está listo, si hay algo sugerido o si algún valor no se puede convertir. Las acciones en gris son "
-      "sugerencias: no se aplican solas.",
+      "<b>Revisión:</b> si el campo está listo, si hay algo sugerido o si algún valor no se puede convertir. Donde dice «Se "
+      "sugiere», todavía no se aplicó nada. Podés aplicarlo o <b>Descartar la sugerencia</b>; lo que quitás no se vuelve a sugerir.",
       "<b>Antes y después:</b> los valores de una muestra. Lo que <b>no se puede convertir</b> va primero.",
       "<b>Acciones aplicadas</b>, en el orden en que se hacen. Con la <b>✕</b> se quitan.",
       "<b>Agregar acción…</b> abre un buscador con las que sirven para ese campo. Entiende otras palabras, como <i>pesos</i> o "
@@ -292,7 +292,7 @@ CUERPO = f"""
       "<b>Ver salida preparada</b> muestra las primeras filas tal como van a quedar.",
   )}
   <h3>Qué se puede hacer con cada campo</h3>
-  {img("03d_acciones", "El buscador de acciones de un campo de texto. Las sugeridas van primero.", "330px")}
+  {img("03d_acciones", "El buscador de acciones de un campo de texto: las sugeridas primero, y después por categoría, cada una con su color.", "350px")}
   <p><b>Agregar acción…</b> muestra solo las que sirven para el tipo del campo. Se pueden combinar, y se hacen siempre en el mismo
   orden: primero se limpia el texto, después se convierte y al final se completan los vacíos.</p>
   <table class="etiquetas">
@@ -301,8 +301,10 @@ CUERPO = f"""
     <tr><td><b>Textos: «sin dato»</b></td><td>Deja vacío lo que dice N/A, S/D, NULL o un guion solo.</td></tr>
     <tr><td><b>Textos: solo los dígitos</b></td><td><code>30-12345678-9</code> pasa a ser <code>30123456789</code>. Sirve para cruzar
     archivos que escriben igual número de distinta forma. Sigue siendo un texto, así que no pierde los ceros de adelante.</td></tr>
-    <tr><td><b>Textos: convertir</b></td><td>A número o a fecha. Después de convertir, el campo admite también las acciones de su
+    <tr><td><b>Cambiar el tipo de dato</b></td><td>A número, a fecha, a verdadero o falso (<code>Sí</code>/<code>No</code>, <code>S</code>/<code>N</code>,
+    <code>1</code>/<code>0</code>) o a texto. También se elige en <b>Tipo de dato</b>, en el panel de la derecha. Después de convertir, el campo admite también las acciones de su
     nuevo tipo: por ejemplo, pasar a número y completar con el promedio.</td></tr>
+    <tr><td><b>Textos: reemplazar valores</b></td><td>Cambia unos valores por otros, con una tabla. Está explicado más abajo.</td></tr>
     <tr><td><b>Números: redondear</b></td><td>A entero o a 2 decimales. El medio va hacia arriba: 2,345 pasa a ser 2,35.</td></tr>
     <tr><td><b>Números: atípicos</b></td><td>Los valores que se alejan mucho del resto. <b>Vaciar</b> los quita; <b>llevar al límite</b> los
     cambia por el valor más alto o más bajo esperable. Si la mitad de las filas vale lo mismo, no cambia nada.</td></tr>
@@ -321,12 +323,48 @@ CUERPO = f"""
     <tr><td><b>Mediana</b></td><td>El valor del medio, si se ordenan todos. Conviene cuando hay importes muy distintos entre sí.</td></tr>
     <tr><td><b>Más frecuente</b></td><td>El que más se repite, también llamado moda. Sirve además para textos y fechas. Si hay empate, usa el
     menor.</td></tr>
+    <tr><td><b>Valor anterior</b></td><td>El de la fila de arriba que tenga dato. Sirve si el dato está escrito una sola vez, en la primera fila de
+    cada grupo. Se usa el orden del archivo.</td></tr>
     <tr><td><b>Valor fijo</b></td><td>El que escribas: 0, <i>Sin dato</i> o una fecha.</td></tr>
   </table>
   <div class="nota">El promedio, la mediana, el más frecuente y los atípicos se calculan con <b>todas las filas del archivo</b>, aunque
   tengas un filtro. El valor usado queda anotado en el <b>Registro</b>.</div>
   <div class="nota aviso">Completar <b>agrega un dato que no estaba</b>, y cambia las sumas y los promedios que hagas después. Usalo solo si
   corresponde para lo que estás analizando.</div>
+  <h3>Reemplazar valores</h3>
+  <p>Cuando lo mismo está escrito de varias formas, como <code>CORDOBA</code> y <code>Córdoba</code>, o hay códigos que querés ver con su
+  nombre. Elegí el campo y, en <b>Agregar acción…</b>, <b>Reemplazar valores</b>.</p>
+  {img("03e_reemplazar", "Provincias inventadas, escritas de varias formas.")}
+  {leyenda(
+      "<b>Dice:</b> cada valor del campo, de más a menos frecuente, después de las otras limpiezas.",
+      "<b>Debe decir:</b> el valor correcto. Lo que dejes en blanco no cambia; para dejarlo sin dato, escribí <i>(vacío)</i>.",
+      "<b>Parecido a:</b> otro valor que se distingue solo por mayúsculas, tildes, espacios o signos. Es una sugerencia.",
+      "<b>Aceptar los parecidos</b> los copia a <b>Debe decir</b>. Revisalos: a veces son cosas distintas.",
+      "<b>Los demás valores:</b> quedan como están, quedan vacíos o se cambian todos por uno, como <i>Otros</i>.",
+      "<b>Cargar tabla…</b> usa un CSV de dos columnas, y <b>Guardar tabla…</b> lo crea, para repetir lo mismo en otro archivo.",
+      "<b>Aplicar</b> agrega la acción al campo. Para cambiarla después, <b>Editar</b> en su tarjeta.",
+  )}
+  <h3>Quitar o marcar filas repetidas o con valores atípicos</h3>
+  {img("03f_filas", "80 filas repiten el número de venta. De cada par queda la primera.")}
+  {leyenda(
+      "<b>Filas:</b> acá se trabaja con filas enteras. <b>Valores</b> vuelve a las limpiezas de cada campo.",
+      "<b>Son repetidas si coinciden en</b> toda la fila o en algunos campos, como un número de venta.",
+      "<b>Dejar todas</b>, <b>Marcar</b> o <b>Dejar una:</b> la primera, la última o la de mayor valor en un campo, por ejemplo la fecha más reciente.",
+      "<b>Valores atípicos:</b> en qué campos numéricos buscarlos. Después elegís si esas filas se dejan, se marcan o se quitan.",
+      "<b>Buscar</b> recorre todo el archivo y no quita nada.",
+      "<b>Tarjetas:</b> cuántas filas hay, cuántas tienen atípicos, cuántas sobran y cuántas quedan.",
+      "<b>Qué se encontró</b>, y si esas filas se dejan, se marcan o se quitan.",
+      "<b>Filas</b> de lo elegido arriba, con cuál queda. Si tienen otro dato distinto, mirá bien cuál conviene.",
+      "<b>Guardar las quitadas aparte…</b> las deja en otro archivo, para revisarlas.",
+  )}
+  <p><b>Marcar</b> no quita ninguna fila. Agrega al final de la salida una columna con verdadero o falso: <code>REPETIDA</code> es
+  verdadera en las filas que sobran y falsa en la que quedaría, y <code>ATIPICO</code> es verdadera en las que tienen un valor atípico. Podés
+  cambiar entre dejar, marcar y quitar sin volver a buscar.</p>
+  <div class="nota">Solo se buscan atípicos en <b>campos numéricos</b>. Si un importe está guardado como texto, convertilo primero a número en
+  <b>Valores</b>.</div>
+  <div class="nota">Primero se aplica el filtro, después se quitan los atípicos y al final las repetidas. Las filas sin ningún dato en los campos
+  elegidos no se toman como repetidas. Se comparan los valores <b>ya limpios</b>: si le quitaste los espacios a un campo, <i>Ana</i> y <i>Ana&nbsp;</i> son la misma. Para comparar los originales, destildá <b>Usar los valores limpios</b>.</div>
+  <div class="nota aviso">Un valor atípico <b>no siempre es un error</b>: puede ser una venta enorme, pero real. Mirá las filas antes de quitarlas.</div>
   <h3>Revisar las sugerencias</h3>
   <p>Muestra, campo por campo, lo que la aplicación propone según una muestra, y cómo quedaría.</p>
   {img("03b_revision", "0.125 se puede leer como 125 o como 0,125: lo elegís vos.")}
@@ -356,6 +394,8 @@ CUERPO = f"""
   <table class="etiquetas">
     <tr><td><b>Con coma decimal</b></td><td><code>$ 1.234,56</code> pasa a ser 1234,56. Es lo habitual en Argentina.</td></tr>
     <tr><td><b>Con punto decimal</b></td><td><code>USD 1,234.56</code> pasa a ser 1234,56.</td></tr>
+    <tr><td><b>Ambos</b></td><td>Para un campo con las dos formas mezcladas, como <code>19133,45</code> y <code>79405.46</code>: cada valor se
+    lee con su separador. Lo que se puede leer de dos maneras, como <code>1.234</code>, queda vacío y se avisa.</td></tr>
     <tr><td><b>Se quita solo</b></td><td>$, AR$, U$S, US$, USD, ARS, €, EUR, £, R$, % y los separadores de miles. <code>15 %</code> pasa
     a ser 15.</td></tr>
     <tr><td><b>Negativos</b></td><td><code>-5</code>, <code>5-</code> y <code>(5)</code> son menos cinco.</td></tr>
@@ -607,13 +647,12 @@ CUERPO = f"""
       "texto, <b>123</b> es número, el calendario es fecha y el reloj, fecha y hora. Con un clic en el encabezado, "
       "las filas que se ven se ordenan de mayor a menor; con otro, al revés, y con el tercero vuelven a su orden. Para "
       "ordenar el resultado completo, usá <code>ORDER BY</code> en la consulta.",
-      "<b>Convertir resultado</b> lleva a <b>Convertir</b>, para guardar el resultado completo con el formato, el nombre y la "
+      "<b>Guardar resultado…</b> lleva a <b>Convertir</b>, para guardar el resultado completo con el formato, el nombre y la "
       "carpeta que elijas.",
-      "<b>Exportar</b> también guarda el resultado completo, en Parquet, CSV o una base DuckDB. También puede guardar todos los "
-      "archivos de la lista en una sola base DuckDB.",
+      "La flecha <b>oculta la lista de tablas</b>, para ver mejor la consulta. Con otro clic vuelve.",
   )}
-  <h3>Convertir el resultado de una consulta</h3>
-  <p>Primero ejecutala y después apretá <b>Convertir resultado</b>. Se guardan todas las filas, no solo las primeras 1.000.
+  <h3>Guardar el resultado de una consulta</h3>
+  <p>Primero ejecutala y después apretá <b>Guardar resultado…</b> Se guardan todas las filas, no solo las primeras 1.000.
   También podés tildar <b>Consulta</b> en <b>Convertir</b>, sola o junto con los archivos.
   Si cambiás la consulta, un filtro o la lista de archivos, hay que <b>ejecutarla de nuevo</b>: la aplicación te lo avisa.</p>
   <div class="nota">Si la consulta usa valores al azar, la hora actual o <code>LIMIT</code>, se guarda el mismo resultado que
@@ -658,7 +697,7 @@ CUERPO = f"""
 <section id="calidad">
   <h2>Controlar la calidad de los datos <span class="opcional">opcional</span></h2>
   <p>En <b>Explorar → Calidad</b> se escribe qué tiene que cumplir cada campo, y la aplicación cuenta las filas que no lo
-  cumplen. No cambia los datos ni la conversión.</p>
+  cumplen. Después podés marcarlas o quitarlas de la salida. El QVD no cambia.</p>
   {img("23_calidad", "Reglas comprobadas sobre un archivo de productos.")}
   {leyenda(
       "<b>Calidad</b> abre las reglas del archivo seleccionado.",
@@ -669,6 +708,7 @@ CUERPO = f"""
       "<b>Comprobar</b> revisa todas las filas del archivo, aunque haya un filtro.",
       "<b>Reglas:</b> estado, filas que no cumplen y porcentaje. La elegida se edita al costado.",
       "<b>Si no se cumple:</b> elegí si es un error o un aviso.",
+      "<b>Filas que no cumplen, en la salida:</b> <b>Dejar</b>, <b>Marcar</b> o <b>Quitar</b>. Está explicado más abajo.",
       "<b>Filas que no cumplen</b> la regla elegida, con el motivo. El botón abre hasta 1.000.",
       "<b>Guardar informe…</b> guarda todo en una página HTML. Tildá <b>Incluir valores de ejemplo</b> solo si podés mostrar datos.",
   )}
@@ -679,6 +719,36 @@ CUERPO = f"""
     <tr><td><b>Aviso</b></td><td>Conviene revisarlo, pero puede ser correcto. Por ejemplo, un importe negativo, que puede ser
     una devolución.</td></tr>
   </table>
+  <h3>Marcar o quitar las filas con error</h3>
+  <table class="etiquetas">
+    <tr><td><b>Dejar</b></td><td>Salen igual que las demás. Es lo que pasa si no elegís nada.</td></tr>
+    <tr><td><b>Marcar</b></td><td>Salen todas, y se agrega una columna de verdadero o falso con el nombre del campo, como
+    <code>CUIT_ERROR</code>: es verdadera en las que no cumplen. Si un campo tiene varias reglas que marcan, comparten la columna.</td></tr>
+    <tr><td><b>Quitar</b></td><td>No van a la salida. En <b>Limpieza → Filas</b>, <b>Guardar las quitadas aparte…</b> las deja en otro archivo.</td></tr>
+  </table>
+  <p>Son las mismas filas que cuenta <b>Comprobar</b>: se miran los valores originales, antes de las limpiezas.</p>
+  <h3>Comprobar un CUIT o CUIL</h3>
+  <p>La regla <b>es un CUIT o CUIL válido</b> mira que tenga 11 dígitos y que el último, el verificador, corresponda a los demás. Se
+  tienen en cuenta solo los números: da igual si está escrito con guiones, con una barra, con puntos o todo junto. Cada fila que no cumple
+  dice por qué.</p>
+  <table class="etiquetas">
+    <tr><td><b>30-12345678-9</b></td><td>El dígito verificador es 9, y tendría que ser 1.</td></tr>
+    <tr><td><b>30-1234567/1</b></td><td>Tiene 10 dígitos, y tienen que ser 11.</td></tr>
+  </table>
+  <p>Hay otras dos formas de usarlo, en <b>Preparar salida</b>. En <b>Filtrar</b>, las condiciones <b>es un CUIT o CUIL válido</b> y <b>no es
+  un CUIT o CUIL válido</b> eligen qué filas salen. En <b>Limpieza</b>, la acción <b>Vaciar lo que no es un CUIT</b> deja la fila y borra solo ese
+  dato en la copia limpia.</p>
+  <div class="nota">Que el número esté bien formado no significa que esa persona o empresa exista. <b>Sugerir…</b> propone la regla si el campo
+  parece tener CUIT, por su nombre o por sus valores.</div>
+  <h3>Comprobar un e-mail</h3>
+  <p>La regla <b>es un e-mail bien escrito</b> mira que tenga la forma <code>nombre@dominio.com</code>. Cada fila que no cumple dice por
+  qué. También está en <b>Filtrar</b> y, en <b>Limpieza</b>, como <b>Vaciar los e-mail mal escritos</b>.</p>
+  <table class="etiquetas">
+    <tr><td><b>ana.ejemplo.com</b></td><td>No tiene @.</td></tr>
+    <tr><td><b>ana@ejemplo</b></td><td>Después de la @ falta la terminación, como .com.</td></tr>
+    <tr><td><b>ana@ejemplo.com; luis@ejemplo.com</b></td><td>Tiene más de una @: hay dos direcciones en el mismo campo.</td></tr>
+  </table>
+  <div class="nota">No dice si la casilla existe: para saberlo habría que mandar un correo.</div>
   <h3>Lo que conviene saber</h3>
   <ul>
     <li>Las filas <b>vacías</b> solo cuentan en la regla <b>no está vacío</b>. Un texto con solo espacios se considera
@@ -866,6 +936,17 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.8.0</span><time>1 de enero de 2027</time></header>
+      <ul>
+        <li><b>Quitar filas</b> repetidas o con valores atípicos, viéndolas antes de decidir.</li>
+        <li><b>Reemplazar valores</b> con una tabla que se puede guardar y volver a usar.</li>
+        <li><b>Completar los vacíos</b> con el valor de la fila anterior.</li>
+        <li><b>Acciones de Limpieza por categoría</b>, con un color y un ícono para cada una.</li>
+        <li><b><a href="#calidad">CUIT y CUIL</a>:</b> Calidad comprueba si están bien escritos.</li>
+        <li><b>Columnas casi vacías:</b> propone no exportarlas.</li>
+        <li><b>Consultar:</b> un solo botón para guardar el resultado, y la lista de tablas se puede ocultar.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.7.0</span><time>1 de enero de 2027</time></header>
       <ul>
         <li><b><a href="#comparar">Comparar dos versiones</a> de un archivo:</b> filas nuevas, eliminadas y cambiadas, con cada valor
@@ -1229,13 +1310,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet, CSV o DuckDB, paso a paso.</p>
-  <span class="version">Versión 1.7.0</span>
+  <span class="version">Versión 1.8.0</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.7.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.8.0 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

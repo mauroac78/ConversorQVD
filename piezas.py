@@ -5,15 +5,15 @@ from __future__ import annotations
 from typing import Optional
 
 from PyQt5.QtCore import QItemSelectionModel, QRectF, QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PyQt5.QtWidgets import (
     QAbstractItemView, QDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStyle,
-    QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QToolButton, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QVBoxLayout, QWidget,
 )
 
 import iconos
 import tema
-from ayudas_qt import ElidedLabel, font, resize_to_screen
+from ayudas_qt import EdgeToggle, ElidedLabel, font, resize_to_screen
 from panel_consulta import DataTable
 
 OK, ERROR, CAUTION, NEUTRAL, INFO = "ok", "error", "aviso", "neutro", "dato"
@@ -223,7 +223,7 @@ class Segment(QWidget):
         button.setMinimumWidth(QFontMetrics(font(QFont.DemiBold)).horizontalAdvance(text) + 26)
 
 
-_TYPE_NAMES = {"texto": "Texto", "numero": "Número", "fecha": "Fecha"}
+_TYPE_NAMES = {"texto": "Texto", "numero": "Número", "fecha": "Fecha", "logico": "Booleano"}
 
 
 def type_pill() -> QLabel:
@@ -275,25 +275,6 @@ class SideCard(QFrame):
         self.body.addWidget(line)
         self.body.addSpacing(4)
         self.body.addLayout(card_title(title, icon, self.devicePixelRatioF())[0])
-
-
-class EdgeToggle(QToolButton):
-    """Flecha chica, al borde de un panel, para ocultarlo o volver a mostrarlo."""
-
-    WIDTH = 14
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setObjectName("SideToggle")
-        self.setFixedSize(self.WIDTH, 44)
-        self.setIconSize(QSize(14, 14))
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setCursor(Qt.PointingHandCursor)
-
-    def describe(self, to_left: bool, name: str, tip: str) -> None:
-        self.setIcon(QIcon(iconos.pixmap("plegar" if to_left else "desplegar", tema.MUTED, 14, self.devicePixelRatioF())))
-        self.setAccessibleName(name)
-        self.setToolTip(tip)
 
 
 class SidePane(QWidget):

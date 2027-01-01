@@ -182,6 +182,7 @@ def _rename(tour: "Tour") -> Iterator[Condition]:
 def _clean(tour: "Tour") -> Iterator[Condition]:
     yield from _view("Limpieza")(tour)
     w = tour.window
+    w._set_rows_mode(False)
     if "NOTA" not in w._current_item().clean_cols:
         w._change_clean({"NOTA": ("html", "extremos")})
     table = w.clean_panel.table
@@ -202,6 +203,18 @@ def _clean_field(name: str, op: str = "") -> Callable[["Tour"], Iterator[Conditi
         panel.table.scrollToItem(panel.table.item(panel.row_of(name), 0))
 
     return prepare
+
+
+def _drop_rows(tour: "Tour") -> Iterator[Condition]:
+    """Limpieza → Filas, con una búsqueda hecha. No se quita ninguna."""
+    yield from _clean(tour)
+    w = tour.window
+    w._set_rows_mode(True)
+    if w._current_item().found is None:
+        w.rows_panel._change(keys=("FECHA", "COD_SUCURSAL", "PRODUCTO"), outliers=("IMPORTE",))
+        w._run_count(True)
+        yield lambda: not w._is_busy()
+    yield lambda: w._rows_worker is None
 
 
 def _clean_row(w: Any, name: str) -> Cells:
@@ -314,7 +327,7 @@ STEPS = (
          lambda w: (w.stats_pane.button,), _stats),
     Step("Explorar", TIP, "Calidad",
          "Escribís qué tiene que cumplir cada campo y <b>Comprobar</b> cuenta las filas que fallan. Acá encontró 3 importes "
-         "negativos: abajo se ven cuáles son.",
+         "negativos: abajo se ven cuáles son.<br>También comprueba si un <b>CUIT</b> está bien escrito, con su dígito verificador.",
          lambda w: (w.quality_panel.table, w.quality_panel.rows_view), _quality),
     Step("Explorar", TIP, "Comparar dos versiones",
          "¿Qué cambió desde el mes pasado? Elegís los dos archivos y la <b>clave</b>, que identifica a cada fila. <b>Comparar</b> "
@@ -331,13 +344,13 @@ STEPS = (
          lambda w: (Cells(w.tbl_fields, 2, 6, _row(w, "FECHA")),), _rename, lambda w: (w.btn_rename, Cells(w.tbl_fields, 6, 6, _row(w, "FECHA")))),
     Step("Preparar salida", TIP, "Limpieza: todos los campos, de un vistazo",
          "Cada renglón muestra un valor y cómo queda. <b>Revisión</b> dice qué falta:<br>• <b>Listo:</b> tiene acciones y no hay "
-         "problemas.<br>• <b>Sugerido</b>, en gris: una propuesta. No se aplica sola.<br>• <b>Elegir</b> o <b>1 aviso:</b> hay algo "
+         "problemas.<br>• <b>Sugerido</b>, en gris: una propuesta. No se aplica sola y se puede descartar.<br>• <b>Elegir</b> o <b>1 aviso:</b> hay algo "
          "para mirar. <b>Con avisos</b>, arriba, muestra solo esos.",
          lambda w: (w.clean_panel.table,), _clean, lambda w: (w.clean_panel.scope,)),
     Step("Preparar salida", TIP, "Limpieza: elegí qué hacer",
          "1. Elegí el campo en la tabla. Acá, <b>NOTA</b>.<br>2. <b>Agregar acción…</b> abre un buscador con lo que sirve para ese "
-         "campo: en un texto, quitar HTML o espacios y convertir en número o fecha; en un número, redondear o completar los "
-         "vacíos.<br>3. Las acciones quedan numeradas, en el orden en que se hacen. Con la <b>✕</b> se quitan.",
+         "campo, por categoría y con un color para cada una. Por ejemplo, <b>Reemplazar valores</b> cambia CORDOBA por Córdoba "
+         "con una tabla.<br>3. Las acciones quedan numeradas, en el orden en que se hacen. Con la <b>✕</b> se quitan.",
          lambda w: (w.clean_panel.side,), _clean),
     Step("Preparar salida", TIP, "Limpieza: qué se genera",
          "Se agrega una columna con el mismo nombre terminado en <b>_LIMPIO</b>. Si limpiás <b>NOTA</b>, se crea "
@@ -353,6 +366,11 @@ STEPS = (
          "<b>MONEDA</b> vale siempre ARS. Si una columna está vacía o tiene un solo valor, se propone <b>no exportarla</b>. El botón "
          "<b>No exportar la columna</b> la saca de la salida. El QVD no cambia.",
          lambda w: (_clean_row(w, "MONEDA"),), _clean_field("MONEDA")),
+    Step("Preparar salida", WARN, "Filas repetidas y valores atípicos",
+         "En <b>Filas</b> se buscan las que repiten los mismos datos y las que tienen un valor muy alejado del resto. Elegís en qué "
+         "campos mirar y apretás <b>Buscar</b>: abajo se ven las filas.<br><b>Buscar no quita nada.</b> <b>Dejar una</b> y <b>Quitar</b> las "
+         "sacan de la salida. <b>Marcar</b> las deja y agrega una columna que dice cuáles son.",
+         lambda w: (w.rows_panel.table, w.rows_panel.side), _drop_rows, lambda w: (w.clean_mode, w.rows_panel.btn_search)),
     Step("Preparar salida", TIP, "Revisar sugerencias",
          "Abre una ventana para decidir campo por campo, viendo cómo quedaría:<br>• <b>Aceptar y seguir</b> guarda la decisión y pasa "
          "al siguiente.<br>• <b>Posponer</b> deja el campo como estaba.<br>• <b>Aceptar los … sin avisos</b> resuelve juntos los que no "
@@ -384,9 +402,9 @@ STEPS = (
          "salen todas.",
          lambda w: (w.query_panel.lbl_status, w.query_panel.results), _query),
     Step("Consultar", TIP, "Guardar la consulta o su resultado",
-         "• <b>Archivo:</b> guarda el texto de la consulta en un <b>.sql</b>, o abre uno guardado.<br>• <b>Exportar:</b> guarda el "
-         "<b>resultado</b> completo en Parquet, CSV o DuckDB.<br>• <b>Convertir resultado</b>, más abajo, lo suma a la conversión.",
-         lambda w: (w.query_panel.btn_file, w.query_panel.btn_export), _query,
+         "• <b>Archivo:</b> guarda el <b>texto</b> de la consulta en un .sql, o abre uno guardado.<br>• <b>Guardar resultado…</b> "
+         "lleva a <b>Convertir</b>, para guardar todas las filas en Parquet, CSV o DuckDB.",
+         lambda w: (w.query_panel.btn_file,), _query,
          lambda w: (w.query_panel.btn_convert,)),
     Step("Convertir", TIP, "5. Elegí qué convertir",
          "Podés tildar una, dos o las tres tarjetas. Las de archivos usan los marcados en la lista: <b>procesados</b>, con lo "

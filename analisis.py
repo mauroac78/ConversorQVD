@@ -13,6 +13,7 @@ import datetime
 import gc
 import html
 import io
+import math
 import mmap
 import os
 import re
@@ -20,6 +21,7 @@ import shutil
 import threading
 import xml.etree.ElementTree as ET
 import zlib
+from decimal import Decimal
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
@@ -104,6 +106,7 @@ class FieldStats:
     top_value: Any = None           # None si ningún valor se repite
     top_count: int = 0
     top: list[tuple[Any, int]] = field(default_factory=list)  # más frecuentes; vacío si ningún valor se repite
+    sample: list[Any] = field(default_factory=list)  # algunos valores, repartidos por el campo
     bars: list[Bar] = field(default_factory=list)  # solo números y fechas
     length_bars: list[Bar] = field(default_factory=list)  # filas por largo del texto
     box: Optional[Box] = None  # solo números continuos
@@ -534,7 +537,11 @@ def compute_field_stats(
                     if ops and not limpieza.problem(ops, col.arrow_type) and (
                         limpieza.result_type(ops, col.arrow_type) != "string" or fh.length <= _CLEAN_MAX_BYTES
                     ):
-                        cleaned = _clean_stats(st, col, cnt, ops, cancelled)
+                        nulls_now = st.nulls
+                        ops_done = _resolved(col, cnt, ops)
+                        if limpieza.PREVIOUS in ops:
+                            cnt, nulls_now = _carried_counts(mm, hdr, col, ops_done, cancelled)
+                        cleaned = _clean_stats(st, col, cnt, ops, ops_done, nulls_now, cancelled) if cnt is not None else None
                         if cleaned is not None:
                             out.append(cleaned)
                 finally:
@@ -547,13 +554,15 @@ def compute_field_stats(
 
 
 def _clean_stats(
-    st: FieldStats, col: cqvd.PreparedColumn, cnt: np.ndarray, ops: tuple[str, ...], cancelled: Callable[[], bool]
+    st: FieldStats, col: cqvd.PreparedColumn, cnt: np.ndarray, user_ops: tuple[str, ...], ops: tuple[str, ...], nulls: int,
+    cancelled: Callable[[], bool],
 ) -> Optional[FieldStats]:
-    """Estadísticas de la columna limpia: valores distintos del original pueden pasar a ser el mismo."""
+    """Estadísticas de la columna limpia: valores distintos del original pueden pasar a ser el mismo.
+
+    `ops`: las limpiezas ya calculadas; `user_ops`, las que eligió la persona.
+    """
     found: dict[Any, int] = {}
-    nulls, user_ops = st.nulls, ops
     used = np.flatnonzero(cnt)
-    ops = _resolved(col, cnt, ops)
     fill = limpieza.fill_value(ops)
     if fill is not None and nulls:
         found[fill], nulls = nulls, 0
@@ -573,7 +582,9 @@ def _clean_stats(
     pairs = list(found.items())
     counts = np.array([c for _, c in pairs], dtype=np.int64)
     kind = limpieza.result_type(ops, col.arrow_type)
-    if kind == "string":
+    if kind == "bool":
+        pairs = [(format_value(v), n) for v, n in pairs]
+    if kind in ("string", "bool"):
         out.kind = "texto"
         blank = _blank_texts(pa.array([v for v, _ in pairs], pa.string()))
         _length_stats(out, [(np.array([len(v) for v, _ in pairs]), counts, blank)])
@@ -587,6 +598,24 @@ def _clean_stats(
         out.top = [(pairs[i][0], int(counts[i])) for i in top_indices(counts, TOP_VALUES)]
         out.top_value, out.top_count = out.top[0]
     return out
+
+
+def _carried_counts(
+    mm: mmap.mmap, hdr: cqvd.QvdHeader, col: cqvd.PreparedColumn, ops: tuple[str, ...], cancelled: Callable[[], bool]
+) -> tuple[Optional[np.ndarray], int]:
+    """En cuántas filas queda cada símbolo cuando las vacías toman el valor anterior, y cuántas siguen vacías."""
+    import filas
+
+    def check() -> None:
+        if cancelled():
+            raise InterruptedError
+
+    try:
+        filled = filas.carry_forward(mm, hdr, col, ops, None, check)
+    except InterruptedError:
+        return None, 0
+    counts = np.zeros(max(col.header.no_of_symbols, 0), dtype=np.int64)
+    return counts, _count_values(filled, col.header, counts)
 
 
 def _resolved(col: cqvd.PreparedColumn, cnt: np.ndarray, ops: tuple[str, ...]) -> tuple[str, ...]:
@@ -684,6 +713,8 @@ def _fill_stats(
     else:
         st.kind = "texto"
         _length_stats(st, _text_lengths(col, cnt, cancelled, tick))
+    present = np.flatnonzero(used)
+    st.sample = [v for v in read_values(col, present[:: max(1, present.size // 20)][:20]) if v is not None]
     top = int(cnt.argmax())
     if cnt[top] > 1:
         st.top_count = int(cnt[top])
@@ -821,6 +852,7 @@ class Preview:
     types: list[str] = field(default_factory=list)  # nombres de Arrow
     numbers: dict[str, tuple[list[Any], str]] = field(default_factory=dict)  # número de los campos con número y texto
     skipped: list[str] = field(default_factory=list)  # campos que no se leyeron porque tardarían mucho
+    carried: dict[str, list[Any]] = field(default_factory=dict)  # con los vacíos ya completados con el valor anterior
 
 
 def _prefix_header(mm: mmap.mmap, hdr: cqvd.QvdHeader, fh: cqvd.QvdFieldHeader, needed: int) -> cqvd.QvdFieldHeader:
@@ -881,12 +913,14 @@ def preview_rows(
     row_numbers: Optional[np.ndarray] = None,
     numbers: Iterable[str] = (),
     quick: Optional[Iterable[str]] = None,
+    carry: Optional[limpieza.Specs] = None,
 ) -> Optional[Preview]:
     """Lee las primeras `limit` filas de todos los campos. Devuelve None si se canceló.
 
     Con `row_numbers` (las filas que cumplen un filtro) lee las primeras de esas. `numbers`: campos con número y
     texto de los que también se lee el número. `quick`: los únicos campos que se leen aunque tarden; de los demás se
-    saltean los textos de varios MB que habría que recorrer casi enteros, y quedan en `skipped`.
+    saltean los textos de varios MB que habría que recorrer casi enteros, y quedan en `skipped`. `carry`: limpiezas ya
+    calculadas de los campos que se completan con el valor anterior, que puede estar en una fila que no se ve.
     """
     hdr = cqvd.parse_qvd_header(Path(qvd_path))
     wanted = None if quick is None else set(quick)
@@ -918,10 +952,31 @@ def preview_rows(
                 if fh.name in numbers:
                     values = _materialize_rows(mm, hdr, fh, ix, number=True)
                     prev.numbers[fh.name] = values.to_pylist(), str(values.type)
+                if carry and fh.name in carry:
+                    prev.carried[fh.name] = _carried_values(mm, hdr, fh, carry[fh.name], rows, row_numbers, cancel_event)
             prev.names = [name for name in prev.names if name not in prev.skipped]
             return prev
         finally:
             _close_map(mm)
+
+
+def _carried_values(mm, hdr, fh, ops, rows: int, row_numbers: Optional[np.ndarray], cancel_event) -> list[Any]:
+    """Lo que hay que limpiar en cada una de las primeras filas cuando las vacías toman el valor anterior."""
+    import filas
+
+    def check() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise cqvd.ConversionCancelledError("Cancelado.")
+
+    col = cqvd.prepare_symbol_column(mm, hdr, fh)
+    try:
+        wanted = np.arange(rows, dtype=np.int64) if row_numbers is None else np.asarray(row_numbers[:rows])
+        if limpieza.problem(ops, col.arrow_type):
+            return []
+        symbols = filas.carry_forward(mm, hdr, col, ops, wanted, check)
+        return cqvd.materialize_column_chunk(col, symbols.astype(np.int64)).to_pylist()
+    finally:
+        cqvd.release_prepared_columns([col])
 
 
 def output_columns(
@@ -939,7 +994,7 @@ def output_columns(
         if name not in excluded and mode != "numero":
             out.append((new, values, kind))
         if name in clean and not limpieza.problem(clean[name], kind):
-            out.append((f"{new}_LIMPIO", limpieza.clean_batch(values, clean[name]), limpieza.result_type(clean[name], kind)))
+            out.append((f"{new}_LIMPIO", limpieza.clean_batch(prev.carried.get(name, values), clean[name]), limpieza.result_type(clean[name], kind)))
         if mode != "texto":
             out.append((new if mode == "numero" else f"{new}{cqvd.NUMBER_SUFFIX}", *prev.numbers[name]))
     return out
@@ -996,13 +1051,16 @@ class Sample:
     values: list[Any]  # si puede haber filas vacías, el primero es None
     kind: str = "string"  # tipo de Arrow
     html: bool = False
-    alone: str = ""  # «vacía» si la columna no tiene datos, «única» si tiene un solo valor
+    alone: str = ""  # «vacía» si la columna no tiene datos, «casi» si casi no tiene, «única» si tiene un solo valor
+    empty: float = 0.0  # qué parte de las filas miradas no tiene dato
+    partial: bool = False  # si se miró una parte de las filas
 
 
 def sample_values(qvd_path: Path, limit: int = 400, cancel_event: Optional[threading.Event] = None) -> Optional[dict[str, Sample]]:
     """Hasta `limit` valores distintos de cada campo. None si se canceló.
 
-    No recorre las filas: si puede haber vacíos, y si la columna tiene un solo valor, sale de la cabecera.
+    Si puede haber vacíos, y si la columna tiene un solo valor, sale de la cabecera. Cuántas filas están vacías se mira en
+    tramos repartidos por el archivo.
     """
     texts = sample_texts(qvd_path, limit, cancel_event)
     if texts is None:
@@ -1033,9 +1091,72 @@ def sample_values(qvd_path: Path, limit: int = 400, cancel_event: Optional[threa
                     out[fh.name] = Sample([*gaps, *(v for v in dict.fromkeys(found.to_pylist()) if v is not None)], str(found.type))
                 if fh.no_of_symbols == 1 and not out[fh.name].alone and hdr.no_of_records > 1:
                     out[fh.name].alone = "única"
+            _mark_sparse(mm, hdr, out, limit)
             return out
         finally:
             _close_map(mm)
+
+
+def value_counts(
+    qvd_path: Path, name: str, ops: tuple[str, ...] = (), limit: int = 5000, cancel_event: Optional[threading.Event] = None
+) -> Optional[tuple[list[tuple[str, int]], int]]:
+    """Los valores de un campo de texto, ya limpios con `ops`, del más al menos frecuente, y cuántos hay. None si se canceló."""
+    hdr = cqvd.parse_qvd_header(Path(qvd_path))
+    fh = next(f for f in hdr.fields if f.name == name)
+    found: dict[str, int] = {}
+    with Path(qvd_path).open("rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            counts = np.zeros(max(fh.no_of_symbols, 0), dtype=np.int64)
+            for rec in _index_blocks(mm, hdr):
+                if cancel_event is not None and cancel_event.is_set():
+                    del rec
+                    return None
+                _count_values(cqvd.unpack_field_indices(rec, fh), fh, counts)
+                del rec
+            col = cqvd.prepare_symbol_column(mm, hdr, fh)
+            try:
+                used = np.flatnonzero(counts)
+                for start in range(0, used.size, 50_000):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return None
+                    part = used[start : start + 50_000]
+                    values = cqvd.materialize_column_chunk(col, part).to_pylist()
+                    for value, times in zip(limpieza.clean_batch(values, ops) if ops else values, counts[part].tolist()):
+                        if value is not None and str(value).strip():
+                            found[value] = found.get(value, 0) + times
+            finally:
+                cqvd.release_prepared_columns([col])
+                del col
+        finally:
+            _close_map(mm)
+    return sorted(found.items(), key=lambda p: (-p[1], p[0]))[:limit], len(found)
+
+
+_SPARSE, _SPARSE_ROWS, _SPARSE_SPOTS = 0.99, 200_000, 100
+
+
+def _mark_sparse(mm: mmap.mmap, hdr: cqvd.QvdHeader, samples: dict[str, Sample], limit: int) -> None:
+    """Anota en qué campos casi todas las filas están sin dato."""
+    total, each = hdr.no_of_records, max(1, _SPARSE_ROWS // _SPARSE_SPOTS)
+    fields = [fh for fh in hdr.fields if fh.no_of_symbols > 0 and not samples[fh.name].alone]
+    if total < 50 or not fields:
+        return
+    partial = total > _SPARSE_ROWS
+    starts = [(total - each) * s // (_SPARSE_SPOTS - 1) for s in range(_SPARSE_SPOTS)] if partial else [0]
+    rec = np.concatenate([_records(mm, hdr, start, min(each, total) if partial else total) for start in starts])
+    for fh in fields:
+        ix = cqvd.unpack_field_indices(rec, fh)
+        empty = ix < 0
+        values = samples[fh.name].values
+        if fh.no_of_symbols <= limit and limpieza.kind_of(samples[fh.name].kind) == "texto" and any(v is not None and not v.strip() for v in values):
+            texts = _materialize_rows(mm, hdr, fh, np.arange(fh.no_of_symbols, dtype=np.int64)).to_pylist()
+            blank = np.array([v is None or not v.strip() for v in texts] + [True])
+            empty = blank[np.where(empty, -1, ix)]
+        sample = samples[fh.name]
+        sample.empty, sample.partial = float(np.count_nonzero(empty)) / len(rec), partial
+        if sample.empty >= _SPARSE:
+            sample.alone = "casi"
 
 
 def sample_texts(
@@ -1084,6 +1205,7 @@ def _sample_table(
     export_cols: Optional[Iterable[str]] = None,
     row_numbers: Optional[np.ndarray] = None,
     dual_modes: Optional[dict[str, str]] = None,
+    marks: int = 0,
 ) -> Optional[pa.Table]:
     n = hdr.no_of_records if row_numbers is None else len(row_numbers)
     clean = limpieza.specs(clean_cols)
@@ -1125,6 +1247,9 @@ def _sample_table(
         if fh.name in clean:
             names.append(f"{fh.name}_LIMPIO")
             arrays.append(pa.array(limpieza.clean_batch(arr.to_pylist(), clean[fh.name]), cqvd.clean_arrow_type(clean[fh.name], arr.type)))
+    for i in range(marks):  # las columnas que dicen qué filas son repetidas o tienen atípicos
+        names.append(f"__marca_{i}")
+        arrays.append(pa.array(np.zeros(len(rec), dtype=bool)))
     return pa.table(arrays, names=names)
 
 
@@ -1140,6 +1265,7 @@ def estimate_output_size(
     export_cols: Optional[Iterable[str]] = None,
     row_numbers: Optional[np.ndarray] = None,
     dual_modes: Optional[dict[str, str]] = None,
+    marks: int = 0,
 ) -> Optional[int]:
     """Estima los bytes de la salida escribiendo en memoria una muestra de filas con el formato elegido.
 
@@ -1159,7 +1285,7 @@ def estimate_output_size(
     with Path(qvd_path).open("rb") as fp:
         mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            table = _sample_table(mm, hdr, clean_cols, cancelled, export_cols, row_numbers, dual_modes)
+            table = _sample_table(mm, hdr, clean_cols, cancelled, export_cols, row_numbers, dual_modes, marks)
         finally:
             _close_map(mm)
     if table is None or cancelled():
@@ -1204,7 +1330,7 @@ def free_space(folder: Path) -> Optional[tuple[str, int]]:
 # 4. Presentación y exportación
 # ============================================================================
 
-KIND_LABELS = {"numero": "Número", "fecha": "Fecha", "texto": "Texto", "vacio": "Sin datos"}
+KIND_LABELS = {"numero": "Número", "logico": "Booleano", "fecha": "Fecha", "texto": "Texto", "vacio": "Sin datos"}
 
 
 def format_value(v: Any, thousands: bool = True) -> str:
@@ -1212,7 +1338,7 @@ def format_value(v: Any, thousands: bool = True) -> str:
     if v is None:
         return ""
     if isinstance(v, bool):
-        return str(v)
+        return "Verdadero" if v else "Falso"
     if isinstance(v, datetime.datetime):
         return v.strftime("%d/%m/%Y %H:%M:%S") if v.time() != datetime.time() else v.strftime("%d/%m/%Y")
     if isinstance(v, datetime.date):
@@ -1224,11 +1350,11 @@ def format_value(v: Any, thousands: bool = True) -> str:
             return str(v)
         if v == int(v) and abs(v) < 1e15:
             return cqvd.format_number(v) if thousands else str(int(v))
-        if abs(v) >= 1e15 or abs(v) < 1e-4:
+        if abs(v) >= 1e15 or abs(v) < 1e-15:
             return f"{v:.6g}".replace(".", ",")
-        if thousands:
-            return cqvd.format_number(v, 4).rstrip("0").rstrip(",")
-        return repr(v).replace(".", ",")
+        if thousands:  # un número chico no puede verse como cero: se ven al menos cuatro cifras
+            return cqvd.format_number(v, max(4, 3 - math.floor(math.log10(abs(v))))).rstrip("0").rstrip(",")
+        return format(Decimal(repr(v)), "f").replace(".", ",")
     return str(v)
 
 

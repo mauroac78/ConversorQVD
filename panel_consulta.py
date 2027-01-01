@@ -57,7 +57,7 @@ import conversor_qvd as cqvd
 import escritores
 import iconos
 import tema
-from ayudas_qt import ignore_wheel, set_hint_color, show_in_folder
+from ayudas_qt import EdgeToggle, ignore_wheel, set_hint_color
 
 SAVE_FILTERS = {
     "Parquet (*.parquet)": ".parquet",
@@ -510,8 +510,6 @@ class QueryPanel(QWidget):
     """La ventana principal ejecuta la consulta: este panel arma el texto, pide y muestra."""
 
     run_requested = pyqtSignal(str)
-    export_requested = pyqtSignal(str, object)  # consulta y archivo de destino
-    database_requested = pyqtSignal(object)
 
     def __init__(self, results: DataTable) -> None:
         super().__init__()
@@ -568,6 +566,7 @@ class QueryPanel(QWidget):
         self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tree.itemDoubleClicked.connect(self._insert_name)
         lay.addWidget(self.tree, 1)
+        self.tables_card, self._tables_hidden = left, False
         split.addWidget(left)
 
         right, lay = self._card()
@@ -603,17 +602,12 @@ class QueryPanel(QWidget):
         self.btn_file = self._menu_button("Archivo", "Abre o guarda el texto de la consulta.")
         self.btn_file.menu().addAction("Abrir consulta…", self._open_sql)
         self.btn_file.menu().addAction("Guardar consulta…", self._save_sql)
-        self.btn_export = self._menu_button("Exportar", "Guarda el resultado completo, no solo las filas que se ven.")
-        self.act_export = self.btn_export.menu().addAction("Resultado de la consulta…", self._pick_export)
-        self.act_database = self.btn_export.menu().addAction(
-            "Todos los archivos de la lista a una base DuckDB…", self._pick_database
-        )
         self.btn_run = QPushButton("Ejecutar")
         iconos.set_icon(self.btn_run, "ejecutar", tema.ACTION_TEXT)
         self.btn_run.setObjectName("PrimaryBtn")
         self.btn_run.setToolTip("Ejecuta la consulta y muestra las primeras filas (Ctrl+Enter)")
         self.btn_run.clicked.connect(lambda: self.run_requested.emit(self.editor.toPlainText()))
-        for b in (self.btn_examples, self.btn_file, self.btn_export, self.btn_run):
+        for b in (self.btn_examples, self.btn_file, self.btn_run):
             bar.addWidget(b)
         lay.addLayout(bar)
 
@@ -654,14 +648,11 @@ class QueryPanel(QWidget):
         self.lbl_status.setTextFormat(Qt.PlainText)
         self.lbl_status.setWordWrap(True)
         self.lbl_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.btn_open = QPushButton("Abrir carpeta")
-        self.btn_open.clicked.connect(self._open_folder)
-        self.btn_convert = QPushButton("Convertir resultado")
+        self.btn_convert = QPushButton("Guardar resultado…")
         self.btn_convert.setObjectName("AccentBtn")
         self.btn_convert.setToolTip("Va a Convertir, para elegir el formato y la carpeta y guardar el resultado completo.")
         row.addWidget(self.lbl_status, 1)
         row.addWidget(self.btn_convert, 0, Qt.AlignTop)
-        row.addWidget(self.btn_open, 0, Qt.AlignTop)
         blay.addLayout(row)
         self.results = results
         self.results.setAccessibleName("Resultado de la consulta")
@@ -671,7 +662,17 @@ class QueryPanel(QWidget):
         inner.setStretchFactor(1, 3)
         inner.setSizes([190, 330])
         lay.addWidget(inner, 1)
-        split.addWidget(right)
+        box = QWidget()
+        box.setObjectName("InlineOpts")
+        b_lay = QHBoxLayout(box)
+        b_lay.setContentsMargins(0, 0, 0, 0)
+        b_lay.setSpacing(2)
+        self.btn_tables = EdgeToggle()
+        self.btn_tables.clicked.connect(self._toggle_tables)
+        b_lay.addWidget(self.btn_tables, 0, Qt.AlignVCenter)
+        b_lay.addWidget(right, 1)
+        split.addWidget(box)
+        self.set_tables_hidden(False)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         split.setSizes([290, 950])
@@ -837,18 +838,14 @@ class QueryPanel(QWidget):
         self.editor.setReadOnly(self._busy)
         self.btn_examples.setEnabled(ready)
         self.btn_file.setEnabled(not self._busy)
-        self.btn_export.setEnabled(ready)
-        self.act_export.setEnabled(written)
         self.btn_run.setEnabled(ready and written)
         self.btn_fix.setEnabled(not self._busy)
         self.tree.setEnabled(not self._busy)
         self.cmb_rows.setEnabled(not self._busy)
         self.btn_convert.setEnabled(not self._busy)
 
-    def show_message(self, text: str, state: str = "", path: Optional[Path] = None) -> None:
+    def show_message(self, text: str, state: str = "") -> None:
         self._message = (text or "El resultado se ve acá.", state)
-        self._result_path = path
-        self.btn_open.setVisible(path is not None)
         self._show_status()
 
     def set_result(self, ready: bool, stale: str = "") -> None:
@@ -984,17 +981,16 @@ class QueryPanel(QWidget):
             return None
         return path
 
-    def _pick_export(self) -> None:
-        path = self._ask_path("Exportar el resultado", "consulta.parquet", SAVE_FILTERS)
-        if path is not None:
-            self.export_requested.emit(self.editor.toPlainText(), path)
+    def _toggle_tables(self) -> None:
+        self.set_tables_hidden(not self._tables_hidden)
 
-    def _pick_database(self) -> None:
-        path = self._ask_path("Exportar a una base DuckDB", "datos.duckdb", {"Base DuckDB (*.duckdb)": ".duckdb"})
-        if path is not None:
-            self.database_requested.emit(path)
+    def set_tables_hidden(self, hidden: bool) -> None:
+        """Oculta la lista de tablas para darle su lugar a la consulta."""
+        self._tables_hidden = hidden
+        if hidden and self.tables_card.isAncestorOf(self.window().focusWidget() or self):
+            self.btn_tables.setFocus()
+        self.tables_card.setVisible(not hidden)
+        what = "la lista de tablas"
+        self.btn_tables.describe(not hidden, f"{'Mostrar' if hidden else 'Ocultar'} {what}",
+                                 f"Vuelve a mostrar {what}" if hidden else f"Oculta {what}, para ganar lugar")
 
-    def _open_folder(self) -> None:
-        if self._result_path is not None:
-            if not show_in_folder(self._result_path):
-                self.show_message(f"No se encontró la carpeta {self._result_path.parent}.", "error")
