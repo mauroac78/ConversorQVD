@@ -470,13 +470,13 @@ w.close()
 # 12 · Pregunta de actualización (con una versión ficticia)
 w = t.ventana(W / "out12")
 info = gui.actualizacion.ReleaseInfo(
-    version="1.8.0", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
+    version="1.8.1", notes="- **Novedad 1** de ejemplo.\n- **Novedad 2** de ejemplo.", page_url="", asset_name="",
     asset_url="", size=95_000_000, sha256="",
 )
 
 
 w.resize(1260, 840)
-w.update_notice.show_version("1.8.0")
+w.update_notice.show_version("1.8.1")
 guardar(w, "21_aviso", [w.update_notice], recorte=QRect(0, 0, 1260, 100))
 
 

@@ -1,5 +1,11 @@
 # Cambios de ConversorQVD
 
+## 1.8.1 (01/01/2027)
+
+- **Cuánto tardó cada acción:** al terminar, la barra de abajo dice el tiempo total de las estadísticas, la calidad, el filtro, las filas repetidas, la comparación, la detección de HTML y las consultas. Antes lo decía solo al convertir.
+- **Filas repetidas, sin ningún campo que decida:** si elegís **La de mayor valor en…** y ningún campo es numérico ni fecha, se explica el motivo y qué hacer. Antes pedía elegir un campo de una lista vacía.
+- **Filas repetidas que siempre empatan:** se avisa si el campo que decide cuál queda también tiene que coincidir. En ese caso queda siempre la primera del archivo.
+
 ## 1.8.0 (01/01/2027)
 
 - **Quitar filas repetidas:** en **Limpieza → Filas**, **Buscar** encuentra las que se repiten en toda la fila o en los campos que elijas, y las muestra. Nada se quita hasta que lo decidas. Puede quedar la primera, la última o la de mayor valor en un campo, por ejemplo la fecha más reciente. Se comparan los valores ya limpios: si se quitan los espacios, `Ana` y `Ana ` son la misma.

@@ -5,6 +5,7 @@ cuadro de diálogo detenga las capturas.
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 import time
@@ -12,6 +13,9 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# Letra al 100 %: con la escala de pantalla ampliada, los textos no entran en el tamaño fijo de las capturas.
+os.environ.setdefault("QT_FONT_DPI", "96")
 
 from PyQt5.QtWidgets import QApplication, QMessageBox  # noqa: E402
 

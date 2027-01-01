@@ -349,7 +349,7 @@ CUERPO = f"""
   {leyenda(
       "<b>Filas:</b> acá se trabaja con filas enteras. <b>Valores</b> vuelve a las limpiezas de cada campo.",
       "<b>Son repetidas si coinciden en</b> toda la fila o en algunos campos, como un número de venta.",
-      "<b>Dejar todas</b>, <b>Marcar</b> o <b>Dejar una:</b> la primera, la última o la de mayor valor en un campo, por ejemplo la fecha más reciente.",
+      "<b>Dejar todas</b>, <b>Marcar</b> o <b>Dejar una:</b> la primera, la última o la de mayor valor en un campo, por ejemplo la fecha más reciente. Ese campo no tiene que estar entre los que coinciden: si está, las repetidas empatan y queda la primera.",
       "<b>Valores atípicos:</b> en qué campos numéricos buscarlos. Después elegís si esas filas se dejan, se marcan o se quitan.",
       "<b>Buscar</b> recorre todo el archivo y no quita nada.",
       "<b>Tarjetas:</b> cuántas filas hay, cuántas tienen atípicos, cuántas sobran y cuántas quedan.",
@@ -936,6 +936,12 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.8.1</span><time>1 de enero de 2027</time></header>
+      <ul>
+        <li><b>Cuánto tardó cada acción:</b> la barra de abajo lo dice al terminar.</li>
+        <li><b>Filas repetidas:</b> avisa si el campo elegido no puede decidir cuál queda, y qué hacer.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.8.0</span><time>1 de enero de 2027</time></header>
       <ul>
         <li><b>Quitar filas</b> repetidas o con valores atípicos, viéndolas antes de decidir.</li>
@@ -1310,13 +1316,13 @@ html = f"""<!DOCTYPE html>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
   <p>Cómo convertir archivos de QlikView a Parquet, CSV o DuckDB, paso a paso.</p>
-  <span class="version">Versión 1.8.0</span>
+  <span class="version">Versión 1.8.1</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.8.0 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD 1.8.1 · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>
