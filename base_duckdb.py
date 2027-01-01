@@ -117,12 +117,12 @@ def build(
                 raise _Discard
             if all(r["status"] == "NO_ROWS" for r in results):
                 raise _Discard
+        size = path.stat().st_size
     except _Discard:
         pass
     except (duckdb.Error, OSError, consultas.QueryError, MemoryError) as exc:
         problem = _explain(exc)
     else:
-        size = path.stat().st_size
         for res in results:
             if res["status"] == "OK":
                 res.update(output_path=str(path), database_size_bytes=size)

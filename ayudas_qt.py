@@ -5,16 +5,54 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
-from typing import Iterable
+from contextlib import contextmanager
+from typing import Iterable, Iterator
 
-from PyQt5.QtCore import QEvent, QObject, QSize, Qt, QUrl
+from PyQt5.QtCore import QCoreApplication, QEvent, QObject, QSize, Qt, QTranslator, QUrl
 from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QPalette
-from PyQt5.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QPushButton, QScrollArea, QSizePolicy, QStyle, QToolButton, QWidget
+from PyQt5.QtWidgets import QApplication, QComboBox, QFrame, QHeaderView, QLabel, QPushButton, QScrollArea, QSizePolicy, QStyle, QTableWidget, QToolButton, QWidget
 
 import iconos
 import tema
 
 HINT_COLOR = QColor(tema.MUTED)  # 5,9 a 1 sobre blanco
+
+
+# Textos propios de Qt que se ven en la aplicación. Qt los trae en inglés.
+_SPANISH = {
+    "ok": "Aceptar", "cancel": "Cancelar", "yes": "Sí", "no": "No", "close": "Cerrar", "save": "Guardar", "discard": "Descartar",
+    "open": "Abrir", "apply": "Aplicar", "reset": "Restablecer", "retry": "Reintentar", "ignore": "Ignorar", "abort": "Anular",
+    "show details...": "Ver detalles…", "hide details...": "Ocultar detalles…", "undo": "Deshacer", "redo": "Rehacer", "cut": "Cortar",
+    "copy": "Copiar", "paste": "Pegar", "delete": "Eliminar", "select all": "Seleccionar todo", "copy link location": "Copiar enlace",
+}
+
+
+class _Spanish(QTranslator):
+    def isEmpty(self) -> bool:
+        return False
+
+    def translate(self, _context, source, _disambiguation=None, _n=-1) -> str:
+        return _SPANISH.get((source or "").replace("&", "").strip().lower(), "")  # '' deja el texto original
+
+
+def use_spanish(app: QCoreApplication) -> None:
+    """Pone en castellano los botones y menús propios de Qt (Yes, Cancel, Copy…)."""
+    if app.findChild(_Spanish) is None:
+        app.installTranslator(_Spanish(app))
+
+
+@contextmanager
+def filling(table: QTableWidget) -> Iterator[None]:
+    """Para llenar una tabla: las columnas que se ajustan al texto se miden una sola vez, al final, y no con cada celda."""
+    header = table.horizontalHeader()
+    fitted = [c for c in range(header.count()) if header.sectionResizeMode(c) == QHeaderView.ResizeToContents]
+    for c in fitted:
+        header.setSectionResizeMode(c, QHeaderView.Fixed)
+    try:
+        yield
+    finally:
+        for c in fitted:
+            header.setSectionResizeMode(c, QHeaderView.ResizeToContents)
 
 
 class _HintColor(QObject):

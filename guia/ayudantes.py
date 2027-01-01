@@ -19,11 +19,13 @@ os.environ.setdefault("QT_FONT_DPI", "96")
 
 from PyQt5.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
+import ayudas_qt  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
 import conversor_qvd_gui as gui  # noqa: E402
 import ejemplo  # noqa: E402
 
 app = QApplication.instance() or QApplication(["guia"])
+ayudas_qt.use_spanish(app)
 mensajes: list[tuple[str, str]] = []
 
 

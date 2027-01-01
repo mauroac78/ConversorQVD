@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections import Counter
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1269,6 +1270,9 @@ class BatchWorker(QThread):
                 results.append(self._convert(idx, self.options))
                 results[-1].update(self._tag(idx))
                 self.file_finished.emit(idx, results[-1])
+        except Exception as exc:  # fuera de un archivo: el lote termina igual, para que la ventana no quede ocupada
+            self.log_line.emit("[ERROR] El proceso se interrumpió.\nDetalle técnico:\n" + traceback.format_exc().rstrip())
+            results = self._interrupted(results, exc)
         finally:
             stream.flush()
             sys.stdout = orig_out
@@ -1276,6 +1280,19 @@ class BatchWorker(QThread):
 
         elapsed = time.perf_counter() - t0
         self.batch_finished.emit(results, elapsed)
+
+    def _interrupted(self, results: list[dict[str, Any]], exc: Exception) -> list[dict[str, Any]]:
+        """Un resultado por tarea: los que ya había y, en las demás, el error que frenó el lote."""
+        failed = {
+            "status": "ERROR", "error": f"{type(exc).__name__}: {exc}", "elapsed_seconds": 0.0, "output_path": "",
+            "user_message": f"El proceso se interrumpió por un error inesperado. {cqvd.describe_error(exc)}",
+        }
+        done = {r["task"]: r for r in results if "task" in r}
+        return [
+            done.get(i) or {**failed, "qvd_path": str(t["path"]), "task": i, "label": t.get("label", ""), "filters": t.get("filters", {}),
+                            "sql": t.get("sql", "")}
+            for i, t in enumerate(self.tasks)
+        ]
 
     def _build_database(self) -> list[dict[str, Any]]:
         """Todos los archivos a una sola base. Cada uno pasa antes por un Parquet temporal."""
@@ -3049,7 +3066,8 @@ class MainWindow(QMainWindow):
         result: list = []
         loop = QEventLoop()
         done_signal.connect(lambda *args: (result.append(args), loop.quit()))
-        dlg.canceled.connect(loop.quit)
+        stopped: list = []  # se pidió cancelar: vale aunque el resultado llegue en el mismo instante
+        dlg.canceled.connect(lambda: (stopped.append(True), loop.quit()))
         if hasattr(worker, "progress"):
             def on_progress(done: int, total: int) -> None:
                 if total > 0:
@@ -3062,7 +3080,7 @@ class MainWindow(QMainWindow):
         worker.start()
         dlg.show()
         loop.exec_()
-        cancelled = not result
+        cancelled = bool(stopped) or not result
         dlg.close()
         if cancelled and not hasattr(worker, "cancel_event"):
             # La consulta no se puede interrumpir: se deja terminar sola, sin trabar la ventana.
@@ -3093,7 +3111,10 @@ class MainWindow(QMainWindow):
                 "se actualiza (con la guía de uso incluida) y vuelve a abrirse."
             )
         else:
-            question = "Esta copia no se puede actualizar sola. ¿Querés abrir la página de descarga?"
+            question = (
+                "Esta copia no se puede actualizar sola. ¿Querés abrir la página de descarga?" if info.asset_url else
+                "GitHub no acepta más consultas por ahora: se puede actualizar sola más tarde, o bajarla desde la página de descarga."
+            )
         box.setInformativeText((detail + "\n\n" if detail else "") + question)
         btn_install = box.addButton("Actualizar ahora", QMessageBox.AcceptRole) if can_install else None
         btn_page = box.addButton("Ver en GitHub" if can_install else "Abrir página de descarga", QMessageBox.HelpRole)
@@ -3126,7 +3147,7 @@ class MainWindow(QMainWindow):
                 owner, "Actualizar", f"Tenés la última versión ({cqvd.__version__})."
             )
             return
-        can_install = self._can_self_update()
+        can_install = self._can_self_update() and bool(info.asset_url)
         if can_install:
             try:
                 actualizacion.check_writable(self._app_dir())
@@ -3502,6 +3523,7 @@ class MainWindow(QMainWindow):
     def _refresh_files_table(self, select_last: bool = False) -> None:
         cur_row = self.tbl_files.currentRow()
         self._syncing_tables = True
+        names = Counter(it.path.name.lower() for it in self.items)
         try:
             self.tbl_files.setRowCount(len(self.items))
             for r, it in enumerate(self.items):
@@ -3509,7 +3531,7 @@ class MainWindow(QMainWindow):
                 chk_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 chk_item.setCheckState(Qt.Checked if it.included else Qt.Unchecked)
 
-                is_repeated = sum(o.path.name.lower() == it.path.name.lower() for o in self.items) > 1
+                is_repeated = names[it.path.name.lower()] > 1
                 name_item = QTableWidgetItem(
                     f"{it.path.name}  ({it.path.parent.name})" if is_repeated else it.path.name
                 )
@@ -5214,7 +5236,7 @@ class MainWindow(QMainWindow):
         if "html" in chosen.lower() and out.suffix.lower() not in (".html", ".htm"):
             out = out.with_suffix(".html") if out.suffix.lower() == ".csv" else out.with_name(out.name + ".html")
             if out.exists() and QMessageBox.question(
-                self, "Reemplazar archivo", f"Ya existe {out.name}. ¿Querés reemplazarlo?"
+                self, "Reemplazar archivo", f"Ya existe {out.name}. ¿Querés reemplazarlo?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             ) != QMessageBox.Yes:
                 return
         try:
@@ -6708,8 +6730,11 @@ class MainWindow(QMainWindow):
         self.lbl_metrics.setText("  ·  ".join(parts))
 
     def _on_worker_file_finished(self, idx: int, res: dict[str, Any]) -> None:
-        self.results.append(res)
         self._finish_file_task(res)
+        self._add_result(res)
+
+    def _add_result(self, res: dict[str, Any]) -> None:
+        self.results.append(res)
         name = _result_name(res)
         status = res.get("status", "OK")
         tag = STATUS_TEXT.get(status, STATUS_TEXT["ERROR"])[0]
@@ -6723,8 +6748,35 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.stop()
         self.progress_bar.setRange(0, 1000)
         self.last_batch_elapsed = elapsed
+        try:
+            self._settle_results(results, elapsed)
+        finally:
+            self._release_worker()  # aunque algo falle al mostrarlos, la ventana no queda ocupada
+        if self._closing:
+            self.close()
+            return
+        self._update_action_buttons()
+        self._schedule_delim_scan()
+        self._schedule_estimate()
+
+        if self.results:
+            self._fill_batch_table()
+            self._on_result_selected(self.cmb_result_file.currentIndex())
+            it = self._current_item()
+            if it is None or not any(Path(r["qvd_path"]) == it.path for r in self.results):
+                # El archivo elegido no participó: la lista pasa al del resultado que se muestra.
+                self._select_item_of_result(self.cmb_result_file.currentIndex())
+            self.tabs.setCurrentIndex(RESULTS)
+        self._reset_status()
+
+    def _settle_results(self, results: list[dict[str, Any]], elapsed: float) -> None:
+        """Completa los resultados con lo que no llegó a empezar y arma el resumen del proceso."""
         if self._worker is not None and self._worker.options["database"] is not None:
             self._settle_database(results)
+        shown = {r.get("task") for r in self.results}
+        for res in results:
+            if res.get("task") not in shown:
+                self._on_worker_file_finished(res.get("task", 0), res)
         cancelled = any(r.get("status") == "CANCELLED" for r in results)
         has_err = any(r.get("status") not in ("OK", "SKIPPED", "CANCELLED", "NO_ROWS", base_duckdb.NOT_SAVED) for r in results)
 
@@ -6742,23 +6794,6 @@ class MainWindow(QMainWindow):
             "metrics": self._took(elapsed),
             "state": "error" if has_err else "",
         }
-        self._release_worker()
-        if self._closing:
-            self.close()
-            return
-        self._update_action_buttons()
-        self._schedule_delim_scan()
-        self._schedule_estimate()
-
-        if self.results:
-            self._fill_batch_table()
-            self._on_result_selected(self.cmb_result_file.currentIndex())
-            it = self._current_item()
-            if it is None or not any(Path(r["qvd_path"]) == it.path for r in self.results):
-                # El archivo elegido no participó: la lista pasa al del resultado que se muestra.
-                self._select_item_of_result(self.cmb_result_file.currentIndex())
-            self.tabs.setCurrentIndex(RESULTS)
-        self._reset_status()
 
     @staticmethod
     def _describe_outputs(results: list[dict[str, Any]]) -> str:
@@ -6804,6 +6839,21 @@ class MainWindow(QMainWindow):
         self.res_subtabs.setCurrentIndex(0 if several else 1)
         self.tbl_batch.blockSignals(True)
         self.tbl_batch.setRowCount(len(self.results))
+        with ayudas_qt.filling(self.tbl_batch):
+            self._fill_batch_rows()
+        with_filter = any(r.get("kind") == "query" or _result_filters(r) for r in self.results)
+        head = self.tbl_batch.horizontalHeader()
+        self.tbl_batch.setColumnHidden(7, not with_filter)
+        # El filtro puede ser largo: ocupa lo que queda libre, y el nombre se lee entero.
+        head.setSectionResizeMode(0, QHeaderView.Interactive if with_filter else QHeaderView.Stretch)
+        if with_filter:
+            head.setSectionResizeMode(7, QHeaderView.Stretch)
+            self.tbl_batch.resizeColumnToContents(0)
+            self.tbl_batch.setColumnWidth(0, min(self.tbl_batch.columnWidth(0), 280))
+        self.tbl_batch.selectRow(max(0, self.cmb_result_file.currentIndex()))
+        self.tbl_batch.blockSignals(False)
+
+    def _fill_batch_rows(self) -> None:
         for r, res in enumerate(self.results):
             status = res.get("status", "OK")
             label = STATUS_TEXT.get(status, STATUS_TEXT["ERROR"])[0]
@@ -6840,17 +6890,6 @@ class MainWindow(QMainWindow):
                 elif c == 1 and label == "Convertido con avisos":
                     cell.setForeground(QColor(tema.CAUTION))
                 self.tbl_batch.setItem(r, c, cell)
-        with_filter = any(r.get("kind") == "query" or _result_filters(r) for r in self.results)
-        head = self.tbl_batch.horizontalHeader()
-        self.tbl_batch.setColumnHidden(7, not with_filter)
-        # El filtro puede ser largo: ocupa lo que queda libre, y el nombre se lee entero.
-        head.setSectionResizeMode(0, QHeaderView.Interactive if with_filter else QHeaderView.Stretch)
-        if with_filter:
-            head.setSectionResizeMode(7, QHeaderView.Stretch)
-            self.tbl_batch.resizeColumnToContents(0)
-            self.tbl_batch.setColumnWidth(0, min(self.tbl_batch.columnWidth(0), 280))
-        self.tbl_batch.selectRow(max(0, self.cmb_result_file.currentIndex()))
-        self.tbl_batch.blockSignals(False)
 
     def _on_batch_row_selected(self) -> None:
         row = self.tbl_batch.currentRow()
@@ -7715,6 +7754,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication([sys.argv[0]] + remaining)
     app.setApplicationName("ConversorQVD")
+    ayudas_qt.use_spanish(app)
     _install_excepthook()
 
     if ns.smoke_test is not None:

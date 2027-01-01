@@ -977,7 +977,9 @@ class QueryPanel(QWidget):
             pass
         # Sin una extensión conocida se agrega la del tipo elegido; ese otro nombre todavía no se confirmó.
         path = path.with_name(path.name + filters.get(chosen, next(iter(filters.values()))))
-        if path.exists() and QMessageBox.question(self, title, f"{path.name} ya existe. ¿Querés reemplazarlo?") != QMessageBox.Yes:
+        if path.exists() and QMessageBox.question(
+            self, title, f"{path.name} ya existe. ¿Querés reemplazarlo?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        ) != QMessageBox.Yes:
             return None
         return path
 

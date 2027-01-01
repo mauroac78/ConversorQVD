@@ -41,6 +41,7 @@ import conversor_qvd_gui as gui  # noqa: E402
 os.environ["PYTHONIOENCODING"] = "utf-8"  # los programas que lanzan las pruebas escriben en UTF-8
 
 app = QApplication.instance() or QApplication(["test"])
+gui.ayudas_qt.use_spanish(app)
 # Sin pantalla, Qt usa una letra de reemplazo mucho más ancha y las medidas no son las de la ventana real.
 for _letra in ("segoeui.ttf", "segoeuib.ttf", "seguisb.ttf"):
     QFontDatabase.addApplicationFont(str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / _letra))
@@ -7849,6 +7850,180 @@ def test_calidad_cuit(tmp: Path, chico: Path, grande: Path) -> None:
     ver = panel.rows_view.table
     col = [ver.horizontalHeaderItem(c).text() for c in range(ver.columnCount())].index("Motivo")
     assert ver.item(0, col).text() == "El dígito verificador es 9, y tendría que ser 1", ver.item(0, col).text()
+
+
+def test_actualizacion_no_toca_lo_ajeno(tmp: Path, chico: Path, grande: Path) -> None:
+    """Una carpeta de la persona al lado del programa sobrevive, y lo que quedó de otro intento no se instala."""
+    act = gui.actualizacion
+    app_dir, ajena = tmp / "ConversorQVD", tmp / "ConversorQVD.respaldo"
+    for carpeta, nombre in ((app_dir, "ConversorQVD.exe"), (ajena, "presupuesto.xlsx")):
+        carpeta.mkdir()
+        (carpeta / nombre).write_text("viejo")
+    nueva = act.prepare_update(zip_portable(tmp, "9.0.0"), tmp / "trabajo")
+    (nueva / "_internal" / "resto.dll").write_text("de otro intento")
+    nueva = act.prepare_update(zip_portable(tmp, "9.0.0"), tmp / "trabajo")
+    assert not (nueva / "_internal" / "resto.dll").exists()
+    act.launch_updater(app_dir, nueva, "9.0.0", 0x7FFFFFFC, tmp / "trabajo", relaunch=False).wait(60)
+    r = json.loads(act.RESULT_FILE.read_text(encoding="utf-8-sig"))
+    assert r["status"] == "ok" and (app_dir / "ConversorQVD.exe").read_text() == "exe 9.0.0", r
+    assert (ajena / "presupuesto.xlsx").read_text() == "viejo"
+    assert not [p for p in tmp.iterdir() if ".copia_" in p.name]
+    act.check_writable(app_dir)
+    assert not [p for p in (*tmp.iterdir(), *app_dir.iterdir()) if "prueba_escritura" in p.name]
+
+
+def test_actualizacion_sin_la_api(tmp: Path, chico: Path, grande: Path) -> None:
+    """Con la ficha publicada no se usa la API; sin ficha y con el límite agotado, ofrece la página."""
+    import http.server
+    import threading
+
+    act, pedidos = gui.actualizacion, []
+    zp = zip_portable(tmp, "9.0.0")
+    ficha = act.make_sheet("9.0.0", zp, "- **Algo** nuevo")
+    assert ficha["sha256"] == act.release_from_json({
+        "tag_name": "v9.0.0", "assets": [{"name": zp.name, "browser_download_url": "x", "digest": "sha256:" + ficha["sha256"]}]}).sha256
+    hay_ficha = [True]
+
+    class Servidor(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a) -> None:
+            pass
+
+        def do_HEAD(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", "https://github.com/x/releases/tag/v9.0.0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            pedidos.append(self.path)
+            if self.path == "/api":
+                self.send_error(403)
+            elif not hay_ficha[0]:
+                self.send_error(404)
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(ficha).encode())
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Servidor)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url, antes = f"http://127.0.0.1:{srv.server_port}", (act.RELEASES_PAGE, act.RELEASES_API, act.DOWNLOADS)
+    try:
+        act.RELEASES_PAGE, act.RELEASES_API, act.DOWNLOADS = f"{url}/latest", f"{url}/api", f"{url}/d"
+        info = act.fetch_latest()
+        assert info.sha256 == ficha["sha256"] and info.size == zp.stat().st_size and info.asset_url == f"{url}/d/v9.0.0/{zp.name}", info
+        assert "/api" not in pedidos and "Algo" in info.notes, pedidos
+        hay_ficha[0] = False
+        info = act.fetch_latest()
+        assert info.version == "9.0.0" and not info.asset_url and "/api" in pedidos, info
+        w = ventana(tmp)
+        w._can_self_update = lambda: True
+        ofrecido = []
+        w._ask_update = lambda _o, i, puede: (ofrecido.append((i.version, puede)), "later")[1]
+        w.check_for_updates()
+        assert ofrecido == [("9.0.0", False)], ofrecido
+        act.RELEASES_PAGE = f"{url}/latest?x"
+        for mala in ({**ficha, "version": "8.0.0"}, {**ficha, "archivo": "otro.zip"}, {**ficha, "sha256": "x"}, {**ficha, "bytes": 0}, []):
+            try:
+                act.release_from_sheet("9.0.0", mala)
+            except act.UpdateError:
+                continue
+            raise AssertionError(mala)
+    finally:
+        act.RELEASES_PAGE, act.RELEASES_API, act.DOWNLOADS = antes
+        srv.shutdown()
+
+
+def test_cancelar_gana_al_terminar(tmp: Path, chico: Path, grande: Path) -> None:
+    from PyQt5.QtCore import QThread, QTimer, pyqtSignal
+
+    class Obrero(QThread):
+        listo = pyqtSignal(str)
+
+        def run(self) -> None:
+            pass
+
+    w, obrero = ventana(tmp), Obrero()
+
+    def las_dos() -> None:
+        next(d for d in app.topLevelWidgets() if isinstance(d, gui.QProgressDialog) and d.isVisible()).canceled.emit()
+        obrero.listo.emit("carpeta")
+
+    obrero.cancel_event = gui.threading.Event()
+    QTimer.singleShot(200, las_dos)
+    assert w._run_with_progress(w, obrero, "x", obrero.listo) is None and obrero.cancel_event.is_set()
+
+
+def test_error_inesperado_no_deja_ocupada(tmp: Path, chico: Path, grande: Path) -> None:
+    """Un error fuera de la conversión de un archivo termina el lote, se cuenta en Resultados y se puede seguir."""
+    import shutil
+
+    otro = tmp / "otro.qvd"
+    shutil.copy(chico, otro)
+    original = gui.BatchWorker._tag
+    for formato in ("parquet", "duckdb"):
+        w = ventana(tmp / formato, chico, otro)
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData(formato))
+
+        def roto(self, idx: int):
+            if idx == 1:
+                raise RuntimeError("inventado")
+            return original(self, idx)
+
+        gui.BatchWorker._tag = roto
+        try:
+            convertir(w)
+        finally:
+            gui.BatchWorker._tag = original
+        assert not w._is_busy() and len(w.results) == 2 and w.results[1]["status"] == "ERROR", (formato, w.results)
+        assert w.lbl_header_badge.text() == "Con errores", formato
+        convertir(w)
+        assert [r["status"] for r in w.results] == ["OK", "OK"], (formato, w.results)
+        assert w.close()
+
+
+def test_cancelados_en_resultados(tmp: Path, chico: Path, grande: Path) -> None:
+    import shutil
+
+    otros = [Path(shutil.copy(grande, tmp / f"{n}.qvd")) for n in "abc"]
+    for formato in ("parquet", "duckdb"):
+        w = ventana(tmp / formato, *otros)
+        w.cmb_format.setCurrentIndex(w.cmb_format.findData(formato))
+        w.start_batch(inspect_only=False)
+        esperar(lambda: w._batch_task is not None)
+        w._cancel_batch()
+        esperar(lambda: w._worker is None)
+        assert [r["status"] for r in w.results] == ["CANCELLED"] * 3 and w.tbl_batch.rowCount() == 3, (formato, w.results)
+        assert w.cmb_result_file.count() == 3 and w.lbl_header_badge.text() == "Cancelado"
+
+
+def test_botones_en_castellano(tmp: Path, chico: Path, grande: Path) -> None:
+    caja = QMessageBox(QMessageBox.Question, "x", "y", QMessageBox.Yes | QMessageBox.No | QMessageBox.Ok | QMessageBox.Cancel)
+    caja.setDetailedText("z")
+    textos = {b.text() for b in caja.buttons()}
+    assert textos == {"Sí", "No", "Aceptar", "Cancelar", "Ver detalles…"}, textos
+    from PyQt5.QtWidgets import QDialogButtonBox, QInputDialog
+
+    pedir = QInputDialog()
+    pedir.setLabelText("x")
+    pedir.show()
+    assert {b.text() for b in pedir.findChild(QDialogButtonBox).buttons()} == {"Aceptar", "Cancelar"}
+    pedir.close()
+
+
+def test_agregar_muchos_archivos(tmp: Path, chico: Path, grande: Path) -> None:
+    """El tiempo de la tabla no crece con el cuadrado de la cantidad de archivos."""
+    base = crear_qvd(tmp / "base.qvd", {"N": ("FIX", [1, 2])}).read_bytes()
+    carpeta = tmp / "muchos"
+    carpeta.mkdir()
+    for i in range(300):
+        (carpeta / f"archivo_{i}.qvd").write_bytes(base)
+    w = ventana(tmp / "s")
+    t0 = time.perf_counter()
+    w._add_input_paths([str(carpeta)])
+    tardo = time.perf_counter() - t0
+    assert len(w.items) == 300 and w.files_page.table.rowCount() == 300 and tardo < 3, tardo
+    ancho = w.files_page.table.columnWidth(0)
+    assert ancho >= w.files_page.table.sizeHintForColumn(0), "las columnas se siguen ajustando al texto"
 
 
 def main() -> int:

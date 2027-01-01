@@ -15,7 +15,7 @@ import conversor_qvd as cqvd
 import filtros
 import iconos
 import tema
-from ayudas_qt import font
+from ayudas_qt import filling, font
 
 FILE_ROLE = Qt.UserRole + 20  # (nombre, filas y tamaño, marcas)
 
@@ -248,6 +248,12 @@ class FilesPage(QFrame):
         self.btn_exclude_all.setEnabled(bool(included))
         self.table.blockSignals(True)
         self.table.setRowCount(len(items))
+        with filling(self.table):
+            self._fill(items)
+        self.table.blockSignals(False)
+        self.select(current)
+
+    def _fill(self, items: list) -> None:
         for r, it in enumerate(items):
             try:
                 columns = cqvd.format_number(it.output_width)
@@ -267,8 +273,6 @@ class FilesPage(QFrame):
                 elif c == 1:
                     cell.setForeground(QColor(tema.POSITIVE_TEXT if it.included else tema.MUTED))
                 self.table.setItem(r, c, cell)
-        self.table.blockSignals(False)
-        self.select(current)
 
     def set_list_visible(self, visible: bool) -> None:
         """Dice cómo agregar archivos según esté a la vista o no la lista lateral, que tiene los botones."""
