@@ -1301,6 +1301,16 @@ def estimate_output_size(
             for c in range(meta.num_columns)
         )
         return int(body * total / table.num_rows) + (buf.tell() - body)
+    if output_format == "xlsx":
+        import excel
+
+        try:
+            data = b"".join(bytes(excel.render(b, 2, {})) for b in table.to_batches())
+        except excel.ExcelError:
+            return None
+        return int(len(zlib.compress(data, 6)) * total / table.num_rows)
+    if output_format != "csv":
+        raise ValueError(f"Formato de salida no soportado: {output_format}")
     opts = pacsv.WriteOptions(
         include_header=False, delimiter=cqvd.normalize_csv_delimiter(csv_sep), quoting_style=csv_quoting
     )

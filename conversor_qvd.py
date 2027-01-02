@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ConversorQVD: conversor streaming de archivos QlikView (.qvd) a Apache Parquet o CSV.
+"""ConversorQVD: conversor streaming de archivos QlikView (.qvd) a Apache Parquet, CSV o Excel.
 
 Estructura binaria de un archivo QVD (sin compresión):
     [Cabecera XML UTF-8] + [byte NUL \x00] + [Tablas de símbolos] + [Tabla de registros]
@@ -21,7 +21,7 @@ Estructura binaria de un archivo QVD (sin compresión):
 
 Características principales:
 - Acepta una carpeta, un archivo .qvd, múltiples archivos .qvd o modo interactivo.
-- Exporta a Apache Parquet (.parquet) o CSV (.csv / .zip / .csv.gz / .csv.zst) en streaming
+- Exporta a Apache Parquet (.parquet), CSV (.csv / .zip / .csv.gz / .csv.zst) o Excel (.xlsx) en streaming
   con memoria acotada, protegiendo textos con saltos de línea mediante comillas RFC-4180.
 - Determina tipos mirando símbolos binarios reales + XML (evita pérdida silenciosa cuando
   el XML dice FIX pero la columna contiene texto).
@@ -65,6 +65,7 @@ import pyarrow.parquet as pq
 
 import constancia
 import escritores
+import excel
 import limpieza
 from escritores import (  # noqa: F401 - también se usan desde afuera como conversor_qvd.X
     UTF8_BOM, VALID_CSV_QUOTING, ParallelZipStream, normalize_csv_delimiter, open_writer,
@@ -76,7 +77,8 @@ from lector import (  # noqa: F401 - también se usan desde afuera como converso
     parse_qvd_header, prepare_symbol_column, release_prepared_columns, unpack_field_indices,
 )
 
-VALID_FORMATS = ("parquet", "csv")
+VALID_FORMATS = ("parquet", "csv", "xlsx")
+FORMAT_NAMES = {"parquet": "Parquet", "csv": "CSV", "xlsx": "Excel", "duckdb": "DuckDB"}
 DATABASE = "duckdb"  # una sola base con una tabla por archivo: la arma `base_duckdb.py`
 VALID_COMPRESSIONS = ("zstd", "snappy", "gzip", "none")
 VALID_CSV_COMPRESSIONS = ("none", "zip", "gzip", "zstd")
@@ -725,7 +727,7 @@ def resolve_output_path(
     csv_compression: str = "none",
     output_stem: Optional[str] = None,
 ) -> Path:
-    """Determina la ruta final de salida según formato (Parquet o CSV) y compresión."""
+    """Determina la ruta final de salida según el formato y la compresión."""
     stem = output_stem or qvd_path.stem
     fmt = output_format.lower()
     if fmt == "parquet":
@@ -741,6 +743,8 @@ def resolve_output_path(
         if comp == "zstd":
             return out_base / f"{stem}.csv.zst"
         raise ValueError(f"Compresión CSV no soportada: {csv_compression}")
+    if fmt == "xlsx":
+        return out_base / f"{stem}.xlsx"
     raise ValueError(f"Formato de salida no soportado: {output_format}")
 
 
@@ -779,6 +783,8 @@ def read_output_batches(
         with pq.ParquetFile(path) as pf:
             yield from pf.iter_batches(batch_size=65_536)
         return
+    if output_format != "csv":
+        raise ValueError(f"Formato de salida no soportado: {output_format}")
     comp = csv_compression.lower()
     zf = zipfile.ZipFile(path) if comp == "zip" else None
     raw = None
@@ -1292,6 +1298,57 @@ def verify_csv_vs_qvd(
         "checked_rows": checked,
         "mismatches": mismatches,
         "details": details,
+    }
+
+
+def verify_excel_vs_qvd(
+    header: QvdHeader,
+    mm: mmap.mmap,
+    cols: list[PreparedColumn],
+    path: Path,
+    max_samples: int = 1000,
+    clean_html_cols: Optional[list[str] | limpieza.Specs] = None,
+    hidden: frozenset[str] = frozenset(),
+    rows: Optional[np.ndarray] = None,
+    check: Optional[Callable[[], None]] = None,
+    carried: Optional[dict[str, np.ndarray]] = None,
+    marks: Optional[dict[str, np.ndarray]] = None,
+) -> dict[str, Any]:
+    """Verifica los títulos, la cantidad de filas y una muestra de valores del libro de Excel contra los bytes del QVD."""
+    marks = marks or {}
+    clean_set = limpieza.specs(clean_html_cols)
+    names = [*_output_names(cols, clean_set, hidden), *marks]
+    n_records = header.no_of_records if rows is None else len(rows)
+    sample = _sample_indices(n_records, max_samples)
+    count, found = excel.read_rows(path, [0, *(i + 1 for i in sample)], check)
+    count -= 1  # los títulos
+    titles = [cell and cell[1] for cell in excel.parse_row(found[0], len(names))] if 0 in found else []
+    if titles != names:
+        raise AssertionError(f"Columnas distintas en {path.name}: Excel={titles}, Esperadas={names}")
+    if count != n_records:
+        raise AssertionError(f"Cantidad de filas distinta en {path.name}: Excel={count}, QVD={n_records}")
+    mismatches = 0
+    details: list[str] = []
+    for idx in sample:
+        cells = iter(excel.parse_row(found[idx + 1], len(names)))
+        start = header.record_offset + (idx if rows is None else int(rows[idx])) * header.record_byte_size
+        raw = mm[start : start + header.record_byte_size]
+        expected: list[tuple[str, Any]] = []
+        for col in cols:
+            name, value = col.header.name, _decode_single_symbol_at_row(col, raw)
+            if name not in hidden:
+                expected.append((name, value))
+            if name in clean_set:
+                expected.append((f"{name}_LIMPIO", limpieza.limpiar(_carried_value(col, idx, carried, value), clean_set[name])))
+        expected += [(name, bool(mark[idx])) for name, mark in marks.items()]
+        for (name, value), cell in zip(expected, cells):
+            if not excel.cell_matches(value, cell):
+                mismatches += 1
+                if len(details) < 10:
+                    details.append(f"Fila {idx}, col '{name}': QVD={value!r} vs Excel={cell and cell[1]!r}")
+    return {
+        "status": "OK" if mismatches == 0 else "FAIL", "parquet_rows": n_records, "output_rows": count,
+        "checked_rows": len(sample), "mismatches": mismatches, "details": details,
     }
 
 
@@ -1896,8 +1953,9 @@ def build_profiles_from_symbols_and_nulls(
     clean_html_cols: Optional[list[str] | limpieza.Specs] = None,
     hidden: frozenset[str] = frozenset(),
     total_rows: Optional[int] = None,
+    text_label: str = "string (CSV UTF-8)",
 ) -> list[ColumnProfile]:
-    """Construye la tabla de perfiles para salidas CSV usando símbolos + nulos exactos del lote."""
+    """Construye la tabla de perfiles para salidas CSV y Excel usando símbolos + nulos exactos del lote."""
     base_profiles = inspect_only_qvd(header, cols)
     clean_set = limpieza.specs(clean_html_cols)
     out_profiles: list[ColumnProfile] = []
@@ -1906,7 +1964,7 @@ def build_profiles_from_symbols_and_nulls(
         if total_rows is not None:
             p.total_rows = total_rows
         if p.parquet_type == "string":
-            p.recommendation = "string (CSV UTF-8)"
+            p.recommendation = text_label
         if p.name not in hidden:
             out_profiles.append(p)
         if p.name in clean_set:
@@ -1919,7 +1977,7 @@ def build_profiles_from_symbols_and_nulls(
                     parquet_type=kind,
                     total_rows=header.no_of_records if total_rows is None else total_rows,
                     null_count=int(null_counts.get(clean_name, 0)),
-                    recommendation="string (CSV UTF-8)" if kind == "string" else kind,
+                    recommendation=text_label if kind == "string" else kind,
                     notes=f"columna generada: {limpieza.describe(clean_set[p.name])}",
                 )
             )
@@ -2206,7 +2264,7 @@ def process_qvd_file(
     csv_extras: Iterable[str] = (),
     include_values: bool = False,
 ) -> dict[str, Any]:
-    """Orquesta el flujo completo de un archivo QVD: cabecera, conversión (Parquet o CSV), verificación e informe.
+    """Orquesta el flujo completo de un archivo QVD: cabecera, conversión (Parquet, CSV o Excel), verificación e informe.
 
     `workers` limita cuántos núcleos usar (None: todos los de la PC; 1: un solo núcleo).
     `export_cols` son los campos a escribir (None: todos) y `row_filter`, un `filtros.RowFilter`. Un campo que no se
@@ -2284,6 +2342,11 @@ def process_qvd_file(
             **({"extras": list(extras)} if extras else {}),
         }
 
+    def _check_size(rows: int, columns: int) -> None:
+        problem = excel.size_problem(rows, columns) if fmt == "xlsx" and not inspect_only else ""
+        if problem:
+            raise SelectionError(problem)
+
     renames, dual_modes = dict(renames or {}), {k: v for k, v in (dual_modes or {}).items() if v != "texto"}
     if not set(dual_modes.values()) <= set(DUAL_MODES):
         raise SelectionError(f"Un campo con texto y número se puede exportar como {', '.join(DUAL_MODES)}.")
@@ -2295,7 +2358,7 @@ def process_qvd_file(
 
     request: dict[str, Any] = {
         "formato": fmt,
-        "opciones": [compression] if fmt == "parquet" else [normalize_csv_delimiter(csv_sep), csv_compression, csv_quoting, *extras],
+        "opciones": [compression] if fmt == "parquet" else [] if fmt == "xlsx" else [normalize_csv_delimiter(csv_sep), csv_compression, csv_quoting, *extras],
         "exportar": sorted(export_cols) if export_cols is not None else None,
         "limpiar_html": sorted(c for c, ops in clean_ops.items() if ops == limpieza.HTML),
         "detectar_html": clean_html_auto,
@@ -2366,6 +2429,13 @@ def process_qvd_file(
             for text in header.notices:
                 print(f"[AVISO] {text}")
         report["no_of_records"] = header.no_of_records
+        if row_filter is None:  # con filtro, recién se sabe después de buscar las filas
+            _check_size(header.no_of_records, 1)
+        if fmt == "xlsx" and not inspect_only:
+            try:  # Excel bloquea los libros abiertos: mejor saberlo ahora que después de escribir todo
+                escritores.check_replaceable(output_path)
+            except PermissionError:
+                raise SelectionError(f"{output_path.name} está abierto en Excel o es de solo lectura. Cerralo y volvé a convertir.") from None
 
         fields = header.fields
         filter_only: set[str] = set()
@@ -2543,6 +2613,7 @@ def process_qvd_file(
                     schema = pa.schema([*schema_fields, *(pa.field(name, pa.bool_()) for name in marks)])
                     report["mark_columns"] = {name: int(np.count_nonzero(mark)) for name, mark in marks.items()}
                     print("Columnas agregadas: " + ", ".join(f"{name} (verdadero en {format_number(n)} filas)" for name, n in report["mark_columns"].items()))
+                _check_size(out_rows, len(schema))
                 chunk_rows = choose_chunk_rows(cols, target_chunk_mb, clean_html_set=clean_set)
                 clean_msg = (
                     f" | +limpieza: {', '.join(f'{c}_LIMPIO' for c in active_clean_cols)}"
@@ -2552,6 +2623,8 @@ def process_qvd_file(
                 if fmt == "parquet":
                     fmt_desc = f"compresión={compression}"
                     stage_verb = "Escribiendo Parquet"
+                elif fmt == "xlsx":
+                    fmt_desc, stage_verb = "Excel", "Escribiendo Excel"
                 else:
                     delim_disp = "TAB" if normalize_csv_delimiter(csv_sep) == "\t" else normalize_csv_delimiter(csv_sep)
                     fmt_desc = f"CSV sep={delim_disp!r}, comp={csv_compression}"
@@ -2560,7 +2633,7 @@ def process_qvd_file(
                     f"Símbolos listos en {format_number(prep_secs, 2)}s | Escribiendo {output_path.name} "
                     f"({fmt_desc}, lote={format_number(chunk_rows)} filas{clean_msg})..."
                 )
-                uses_zip = fmt == "csv" and csv_compression.lower() in ("zip", "gzip")
+                uses_zip = fmt == "xlsx" or (fmt == "csv" and csv_compression.lower() in ("zip", "gzip"))
                 with_html = any("html" in ops for ops in clean_set.values())
                 if with_html and plan.clean_processes:
                     cleaner = HtmlCleanPool(plan.clean_processes)
@@ -2600,7 +2673,7 @@ def process_qvd_file(
                         _check_cancel()
                         for batch in batches:
                             writer.write_batch(batch)
-                            if fmt == "csv":
+                            if fmt != "parquet":
                                 for name, arr in zip(schema.names, batch.columns):
                                     null_counts[name] = null_counts.get(name, 0) + arr.null_count
                             done += batch.num_rows
@@ -2620,10 +2693,12 @@ def process_qvd_file(
                                 clean_seconds=timings.get("clean", 0.0),
                             )
                             _check_cancel()
-                except BaseException:
+                    writer.close()
+                except BaseException as exc:
                     getattr(writer, "abort", writer.close)()
+                    if isinstance(exc, excel.ExcelError):
+                        raise SelectionError(str(exc)) from None
                     raise
-                writer.close()
                 clean_caches.clear()
                 if cleaner is not None:
                     cleaner.close()
@@ -2652,6 +2727,11 @@ def process_qvd_file(
                     report["bad_dates"] = {name: n for name, n in bad_dates.items() if n}
                     print(f"[AVISO] {describe_bad_dates(report['bad_dates'])}")
 
+                if fmt == "xlsx" and writer.changes:
+                    report["excel_changes"] = writer.changes
+                    for text in excel.describe_changes(writer.changes):
+                        print(f"[AVISO] {text}")
+
                 if not skip_verify:
                     _check_cancel()
                     _emit("verifying", 0.86, f"Verificando integridad QVD vs {fmt.upper()}...")
@@ -2668,6 +2748,11 @@ def process_qvd_file(
                             rows=rows,
                             carried=carried,
                             marks=marks,
+                        )
+                    elif fmt == "xlsx":
+                        verification = verify_excel_vs_qvd(
+                            header, mm, cols, tmp_output_path, max_samples=verify_samples, clean_html_cols=clean_set,
+                            hidden=hidden, rows=rows, check=_check_cancel, carried=carried, marks=marks,
                         )
                     else:
                         verification = verify_csv_vs_qvd(
@@ -2703,13 +2788,14 @@ def process_qvd_file(
 
                         derive = _output_columns(
                             clean_set, hidden, {name: {} for name in active_clean_cols}, cleaner, reader=reader, carried=carried)
-                        with (
-                            closing(_with_marks(reader.batches(rows, chunk_rows, plain_schema, derive), schema, marks)) as expected,
-                            closing(read_output_batches(
-                                tmp_output_path, escritores.csv_schema(schema, extras), fmt, csv_sep, csv_compression, inner_csv_name
-                            )) as actual,
-                        ):
-                            full = compare_all_rows((escritores.csv_batch(b, extras) for b in expected), actual, "Parquet" if fmt == "parquet" else "CSV", _on_rows)
+                        with closing(_with_marks(reader.batches(rows, chunk_rows, plain_schema, derive), schema, marks)) as expected:
+                            if fmt == "xlsx":
+                                full = excel.compare_rows(tmp_output_path, expected, schema.names, _on_rows)
+                            else:
+                                with closing(read_output_batches(
+                                    tmp_output_path, escritores.csv_schema(schema, extras), fmt, csv_sep, csv_compression, inner_csv_name
+                                )) as actual:
+                                    full = compare_all_rows((escritores.csv_batch(b, extras) for b in expected), actual, FORMAT_NAMES[fmt], _on_rows)
                         verification = merge_verifications(verification, full)
                     verification["level"] = verification_level(verification)
                     ver_secs = time.perf_counter() - t_ver
@@ -2725,12 +2811,13 @@ def process_qvd_file(
                         report["status"] = "VERIFY_FAIL"
                     _emit("verifying", 0.93, f"Verificación: {verification['status']}")
 
-                if not skip_profile and fmt == "csv":
+                if not skip_profile and fmt != "parquet":
                     _check_cancel()
                     _emit("profiling", 0.94, "Generando resumen de campos y nulos...")
                     t_prof = time.perf_counter()
                     profiles = build_profiles_from_symbols_and_nulls(
-                        header, cols, null_counts, clean_html_cols=clean_set, hidden=hidden, total_rows=out_rows
+                        header, cols, null_counts, clean_html_cols=clean_set, hidden=hidden, total_rows=out_rows,
+                        text_label="string (Excel)" if fmt == "xlsx" else "string (CSV UTF-8)",
                     ) + _mark_profiles(marks, mark_notes)
                     prof_secs = time.perf_counter() - t_prof
                     print(f"\nResumen de campos y nulos ({format_number(prof_secs, 2)}s):")
@@ -3055,7 +3142,7 @@ _RECIPE_OWNED = (
 def build_arg_parser() -> argparse.ArgumentParser:
     """Construye el parser de argumentos CLI de ConversorQVD."""
     parser = argparse.ArgumentParser(
-        description="ConversorQVD: convierte archivos QlikView (.qvd) a Apache Parquet o CSV en streaming, verifica integridad y perfila tipos."
+        description="ConversorQVD: convierte archivos QlikView (.qvd) a Apache Parquet, CSV o Excel en streaming, verifica integridad y perfila tipos."
     )
     parser.add_argument("--version", action="version", version=f"ConversorQVD {__version__}")
     parser.add_argument(
@@ -3075,7 +3162,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=(*VALID_FORMATS, DATABASE),
         default="parquet",
         help=(
-            "Formato de salida: parquet, csv o duckdb, que guarda todos los archivos en una sola base, con una tabla por "
+            "Formato de salida: parquet, csv, xlsx (un libro de Excel por archivo, de hasta 1.048.575 filas) o duckdb, que guarda todos los archivos en una sola base, con una tabla por "
             "cada uno. Con duckdb, -o es el archivo .duckdb (default: parquet)."
         ),
     )
@@ -3240,7 +3327,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="CONSULTA",
         help=(
             "Consulta SQL, o archivo .sql, sobre los QVD indicados: cada uno es una tabla con su nombre. Sin -o muestra las "
-            "primeras filas. Con -o guarda el resultado en un archivo .parquet, .csv, .zip, .csv.gz, .csv.zst o .duckdb. "
+            "primeras filas. Con -o guarda el resultado en un archivo .parquet, .csv, .zip, .csv.gz, .csv.zst, .xlsx o .duckdb. "
             "Con --filter usa solo las filas que cumplen; con --recipe, los archivos y los filtros de la receta."
         ),
     )
@@ -3490,8 +3577,10 @@ def _run_cli(args: argparse.Namespace) -> int:
             if raw_out:
                 output_dir = Path(raw_out)
         raw_fmt = input(
-            "Formato de salida [Enter = parquet, o escribí 'csv']: "
+            "Formato de salida [Enter = parquet, o escribí 'csv' o 'xlsx']: "
         ).strip().lower()
+        if raw_fmt in ("xlsx", "excel"):
+            output_format = "xlsx"
         if raw_fmt == "csv":
             output_format = "csv"
             raw_sep = input("  Separador CSV [Enter = ; , o ej. ',' / '|' / TAB]: ").strip()

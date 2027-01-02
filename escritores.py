@@ -1,4 +1,4 @@
-"""Escritores de salida: Parquet y CSV (sin comprimir o en ZIP, GZIP o ZSTD), a partir de lotes de Arrow."""
+"""Escritores de salida: Parquet y CSV (sin comprimir o en ZIP, GZIP o ZSTD), a partir de lotes de Arrow. El de Excel está en `excel.py`."""
 
 from __future__ import annotations
 
@@ -43,6 +43,12 @@ def replace_file(source: Path, target: Path, wait: float = 3.0) -> None:
             if time.monotonic() >= limit:
                 raise
             time.sleep(0.1)
+
+
+def check_replaceable(target: Path) -> None:
+    """Falla ya, y no después de escribir todo, si el archivo está abierto en un programa que lo bloquea, como Excel."""
+    if target.exists():
+        target.open("r+b").close()
 
 
 class ProtectedFileError(OSError):
@@ -186,14 +192,15 @@ def _deflate_block(data: bytes, previous: bytes, level: int, use_fast: bool) -> 
 
 
 class ParallelZipStream:
-    """Escribe un ZIP (ZIP64) con un único archivo, comprimiendo bloques de 1 MiB en varios hilos.
+    """Escribe un ZIP con un archivo, o varios con `next_file`, comprimiendo bloques de 1 MiB en varios hilos.
 
     Es la técnica de pigz: cada bloque se comprime por separado y se concatenan en orden. El resultado es
     un deflate estándar que abren Windows, Excel, 7-Zip y Python. Con 1 hilo funciona igual, sin paralelismo.
-    Se usa como archivo de salida: write(), flush() y close().
+    Se usa como archivo de salida: write(), flush() y close(). Con `zip64=False` cada archivo tiene que ocupar menos de
+    4 GB: así lo espera Excel en sus libros.
     """
 
-    def __init__(self, path: Path, inner_name: str, threads: int = 1, level: int = 6) -> None:
+    def __init__(self, path: Path, inner_name: str, threads: int = 1, level: int = 6, zip64: bool = True) -> None:
         self._name = inner_name.encode("utf-8")
         self._level = level
         self._fast = _zlib_fast is not None
@@ -206,6 +213,9 @@ class ParallelZipStream:
         self._crc = 0
         self._usize = 0
         self._csize = 0
+        self._start = 0
+        self._zip64 = zip64
+        self._central: list[bytes] = []
         self._closed = False
         lt = time.localtime()
         self._dos_date = ((max(lt.tm_year, 1980) - 1980) << 9) | (lt.tm_mon << 5) | lt.tm_mday
@@ -218,16 +228,23 @@ class ParallelZipStream:
             raise
 
     def _begin(self) -> None:
-        # Encabezado local con tamaños en ZIP64; CRC y tamaños reales se completan al cerrar.
-        extra = struct.pack("<HHQQ", 1, 16, 0, 0)
+        # Encabezado local; CRC y tamaños reales se completan al terminar el archivo.
+        extra = struct.pack("<HHQQ", 1, 16, 0, 0) if self._zip64 else b""
+        size = 0xFFFFFFFF if self._zip64 else 0
+        self._start = self._fp.tell()
         self._fp.write(
             struct.pack(
-                "<IHHHHHIIIHH", 0x04034B50, 45, 0x800, 8, self._dos_time, self._dos_date,
-                0, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra),
+                "<IHHHHHIIIHH", 0x04034B50, 45 if self._zip64 else 20, 0x800, 8, self._dos_time, self._dos_date,
+                0, size, size, len(self._name), len(extra),
             )
             + self._name
             + extra
         )
+
+    @property
+    def size(self) -> int:
+        """Bytes sin comprimir que ya se escribieron del archivo actual."""
+        return self._usize
 
     @property
     def closed(self) -> bool:
@@ -280,26 +297,52 @@ class ParallelZipStream:
         if self._closed:
             return
         try:
-            if self._buf:
-                self._submit(bytes(self._buf))
-                self._buf = bytearray()
-            self._drain(0)
-            # Bloque final vacío con la marca de último bloque del flujo deflate.
-            self._fp.write(b"\x03\x00")
-            self._csize += 2
+            self._finish()
             self._end()
         finally:
             self.abort()
 
-    def _end(self) -> None:
+    def _finish(self) -> None:
+        """Termina de comprimir el archivo actual."""
+        if self._buf:
+            self._submit(bytes(self._buf))
+            self._buf = bytearray()
+        self._drain(0)
+        # Bloque final vacío con la marca de último bloque del flujo deflate.
+        self._fp.write(b"\x03\x00")
+        self._csize += 2
+
+    def next_file(self, name: str) -> None:
+        """Termina el archivo actual y empieza otro dentro del mismo ZIP."""
+        self._finish()
+        self._end_file()
+        self._name, self._previous = name.encode("utf-8"), b""
+        self._crc = self._usize = self._csize = 0
+        self._begin()
+
+    def _end_file(self) -> None:
         data_end = self._fp.tell()
-        self._fp.seek(14)
+        if not self._zip64:
+            if max(self._usize, self._csize, data_end) >= 0xFFFFFFFF:
+                raise ValueError("El archivo supera los 4 GB.")
+            self._fp.seek(self._start + 14)
+            self._fp.write(struct.pack("<III", self._crc, self._csize, self._usize))
+            self._fp.seek(data_end)
+            self._central.append(
+                struct.pack(
+                    "<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0x800, 8, self._dos_time, self._dos_date,
+                    self._crc, self._csize, self._usize, len(self._name), 0, 0, 0, 0, 0, self._start,
+                )
+                + self._name
+            )
+            return
+        self._fp.seek(self._start + 14)
         self._fp.write(struct.pack("<I", self._crc))
-        self._fp.seek(30 + len(self._name) + 4)
+        self._fp.seek(self._start + 30 + len(self._name) + 4)
         self._fp.write(struct.pack("<QQ", self._usize, self._csize))
         self._fp.seek(data_end)
-        extra = struct.pack("<HHQQQ", 1, 24, self._usize, self._csize, 0)
-        central = (
+        extra = struct.pack("<HHQQQ", 1, 24, self._usize, self._csize, self._start)
+        self._central.append(
             struct.pack(
                 "<IHHHHHHIIIHHHHHII", 0x02014B50, 45, 45, 0x800, 8, self._dos_time, self._dos_date,
                 self._crc, 0xFFFFFFFF, 0xFFFFFFFF, len(self._name), len(extra), 0, 0, 0, 0, 0xFFFFFFFF,
@@ -307,11 +350,18 @@ class ParallelZipStream:
             + self._name
             + extra
         )
+
+    def _end(self) -> None:
+        self._end_file()
+        data_end, central, files = self._fp.tell(), b"".join(self._central), len(self._central)
         self._fp.write(central)
+        if not self._zip64:
+            self._fp.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, files, files, len(central), data_end, 0))
+            return
         central_end = self._fp.tell()
-        self._fp.write(struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 1, 1, len(central), data_end))
+        self._fp.write(struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, files, files, len(central), data_end))
         self._fp.write(struct.pack("<IIQI", 0x07064B50, 0, central_end, 1))
-        self._fp.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(central), 0xFFFFFFFF, 0))
+        self._fp.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, files, files, len(central), 0xFFFFFFFF, 0))
 
 
 class ParallelGzipStream(ParallelZipStream):
@@ -413,6 +463,12 @@ def open_writer(
     protect_qvd(path)
     if output_format == "parquet":
         return pq.ParquetWriter(path, schema, compression=None if compression == "none" else compression)
+    if output_format == "xlsx":
+        import excel
+
+        return excel.ExcelWriter(path, schema, threads=zip_threads)
+    if output_format != "csv":
+        raise ValueError(f"Formato de salida no soportado: {output_format}")
     return _CsvWriterBundle(
         tmp_path=path,
         inner_csv_name=inner_csv_name,
