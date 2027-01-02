@@ -47,6 +47,10 @@ BASE_INFO = (
     "Una sola base, con una tabla por cada elemento elegido. Si uno falla, no se guarda: la base anterior queda como estaba. "
     "Mientras se arma, hace falta lugar para los datos dos veces."
 )
+EXCEL_INFO = (
+    "Un libro por cada elemento, de hasta 1.048.575 filas. Los números de más de 15 cifras, como algunos códigos, van como texto: "
+    "Excel les cambiaría las últimas."
+)
 NO_FILES = "Todavía no hay archivos incluidos. Marcá al menos uno en la lista de la izquierda."
 
 
@@ -240,6 +244,7 @@ class ConvertPage(ColumnsPage):
         self.cmb_format.setMinimumContentsLength(22)
         self.cmb_format.addItem("Parquet (.parquet)", "parquet")
         self.cmb_format.addItem("CSV (.csv / comprimido)", "csv")
+        self.cmb_format.addItem("Excel (.xlsx)", "xlsx")
         self.cmb_format.addItem("Base DuckDB (.duckdb)", "duckdb")
         choices = QWidget()  # decide qué opciones se ven, así que va antes que ellas
         choices.setObjectName("InlineOpts")
@@ -372,6 +377,10 @@ class ConvertPage(ColumnsPage):
         out_row.addWidget(lbl_out, 1)
         out_row.addWidget(self.btn_out_dir)
         out_row.addWidget(self.btn_out_clear)
+        self.lbl_excel_info = QLabel(EXCEL_INFO)
+        self.lbl_excel_info.setProperty("class", "Muted")
+        self.lbl_excel_info.setWordWrap(True)
+        o_lay.addWidget(self.lbl_excel_info)
         o_lay.addLayout(out_row)
         o_lay.addWidget(self.txt_out_dir)
 
@@ -502,7 +511,7 @@ class ConvertPage(ColumnsPage):
         self.lbl_query_info.setText(QUERY_INFO)
         for widget, visible in (
             (self.w_name, base or query), (self.w_parquet_opts, fmt == "parquet"), (self.w_csv_opts, fmt == "csv"),
-            (self.w_csv_opts2, fmt == "csv"), (self.lbl_query_info, query), (self.lbl_base_info, base),
+            (self.w_csv_opts2, fmt == "csv"), (self.lbl_query_info, query), (self.lbl_base_info, base), (self.lbl_excel_info, fmt == "xlsx"),
             (self.chk_verify, files), (self.chk_verify_full, files), (self.chk_profile, files),
             (self.w_existing, files and not base), (self.chk_save_report, files and not base),
             (self.chk_receipt, files and not base), (self.chk_values, files and not base and any(

@@ -38,6 +38,7 @@ _EPOCH = dt.datetime(1899, 12, 30)
 _UNIX_DAYS = 25_569  # días entre ese origen y 1970
 _FIRST_DAY, _LAST_DAY = 61, 2_958_465  # 01/03/1900 (antes, Excel cuenta un día que no existió) y 31/12/9999
 _DAY_US = 86_400_000_000
+_CLOSE = dt.timedelta(microseconds=100)  # lo que puede correrse un momento al guardarlo como número de días
 _MAX_XML = 2**32 - 2**20  # más que esto necesita ZIP64, y Excel ofrece reparar esos archivos
 _GENERAL, _TITLE, _INTEGER, _DATE, _DATETIME, _TIME = range(6)  # posición de cada estilo en _STYLES
 
@@ -520,9 +521,9 @@ def cell_matches(value: Any, cell: Optional[Cell]) -> bool:
             whole = not isinstance(value, dt.datetime)
             moment = dt.datetime(value.year, value.month, value.day) if whole else value
             if moment < dt.datetime(1900, 3, 1):
-                return kind == "s" and abs(dt.datetime.fromisoformat(text) - moment) <= dt.timedelta(milliseconds=1)
+                return kind == "s" and abs(dt.datetime.fromisoformat(text) - moment) <= _CLOSE
             shown = _EPOCH + dt.timedelta(days=float(text))
-            return kind == "n" and style == (_DATE if whole else _DATETIME) and abs(shown - moment) <= dt.timedelta(milliseconds=1)
+            return kind == "n" and style == (_DATE if whole else _DATETIME) and abs(shown - moment) <= _CLOSE
     except (ValueError, OverflowError):
         return False
     return kind == "s" and text == str(value)

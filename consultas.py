@@ -37,6 +37,7 @@ import pyarrow.parquet as pq
 import conversor_qvd as cqvd
 import corrector
 import escritores
+import excel
 import filtros
 import lector
 
@@ -845,16 +846,34 @@ class _DuckWriter:
 
 
 def output_kind(path: Path) -> tuple[str, str]:
-    """('parquet' | 'csv' | 'duckdb', compresión del CSV) según la extensión."""
+    """('parquet' | 'csv' | 'xlsx' | 'duckdb', compresión del CSV) según la extensión."""
     name = path.name.lower()
     if name.endswith(".parquet"):
         return "parquet", "none"
     if name.endswith(".duckdb"):
         return "duckdb", "none"
+    if name.endswith(".xlsx"):
+        return "xlsx", "none"
     for suffix in sorted(CSV_SUFFIXES, key=len, reverse=True):
         if name.endswith(suffix):
             return "csv", CSV_SUFFIXES[suffix]
-    raise QueryError("El archivo tiene que terminar en .parquet, .csv, .zip, .csv.gz, .csv.zst o .duckdb.")
+    raise QueryError("El archivo tiene que terminar en .parquet, .csv, .zip, .csv.gz, .csv.zst, .xlsx o .duckdb.")
+
+
+def write_batches(writer: Any, batches: Iterable[pa.RecordBatch]) -> int:
+    """Escribe y cierra. Devuelve cuántas filas fueron. Lo que Excel no admite es un `QueryError`."""
+    rows = 0
+    try:
+        for batch in batches:
+            writer.write_batch(batch)
+            rows += batch.num_rows
+        writer.close()
+    except BaseException as exc:
+        getattr(writer, "abort", writer.close)()
+        if isinstance(exc, excel.ExcelError):
+            raise QueryError(str(exc)) from None
+        raise
+    return rows
 
 
 @contextmanager
@@ -863,6 +882,11 @@ def _replacing(path: Path, tables: list[Table]) -> Iterator[Path]:
     if any(path.resolve() == t.path.resolve() for t in tables):
         raise QueryError("La salida no puede reemplazar a uno de los QVD.")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".xlsx":
+        try:
+            escritores.check_replaceable(path)
+        except PermissionError:
+            raise QueryError(f"No se puede reemplazar {path.name}: está abierto en Excel o es de solo lectura.") from None
     if path.suffix.lower() == ".duckdb" and path.exists():
         # Se sabe ahora y no después de escribir todo. Un .wal ajeno se aplicaría sobre la base nueva y la dañaría.
         if path.with_name(path.name + ".wal").exists():
@@ -893,8 +917,8 @@ def export(
     with _replacing(path, tables) as partial:
         with kept.running() if kept is not None else _running(tables, sql, cancel, progress, path.parent) as run:
             nested = [f.name for f in run.schema if pa.types.is_nested(f.type)]
-            if kind == "csv" and nested:
-                raise QueryError(f"Un CSV no admite listas: convertí a texto {', '.join(nested)} o guardá en Parquet.")
+            if kind in ("csv", "xlsx") and nested:
+                raise QueryError(f"Un {cqvd.FORMAT_NAMES[kind]} no admite listas: convertí a texto {', '.join(nested)} o guardá en Parquet.")
             columns, notices, filtered = len(run.schema), run.notices, run.filtered
             nulls = [0] * columns
             schema = run.schema
@@ -922,13 +946,9 @@ def export(
                     partial, run.schema, kind, compression, inner, csv_sep, csv_compression, csv_quoting,
                     zip_threads=cqvd.plan_parallelism().zip_threads, csv_extras=csv_extras,
                 )
-                rows = 0
-                try:
-                    for batch in counted():
-                        writer.write_batch(batch)
-                        rows += batch.num_rows
-                finally:
-                    writer.close()
+                rows = write_batches(writer, counted())
+                if kind == "xlsx":
+                    notices = [*notices, *excel.describe_changes(writer.changes)]
                 if kind == "parquet" and pq.read_metadata(partial).num_rows != rows:
                     raise QueryError("El Parquet no tiene la cantidad de filas esperada: no se guardó.")
     fields = [(f.name, str(f.type), n) for f, n in zip(schema, nulls)]

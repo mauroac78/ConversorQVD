@@ -403,7 +403,7 @@ STEPS = (
          lambda w: (w.query_panel.lbl_status, w.query_panel.results), _query),
     Step("Consultar", TIP, "Guardar la consulta o su resultado",
          "• <b>Archivo:</b> guarda el <b>texto</b> de la consulta en un .sql, o abre uno guardado.<br>• <b>Elegir formato y guardar…</b> "
-         "lleva a <b>Convertir</b>, para guardar todas las filas en Parquet, CSV o DuckDB.",
+         "lleva a <b>Convertir</b>, para guardar todas las filas en Parquet, CSV, Excel o DuckDB.",
          lambda w: (w.query_panel.btn_file,), _query,
          lambda w: (w.query_panel.btn_convert,)),
     Step("Convertir", TIP, "5. Elegí qué convertir",
@@ -411,7 +411,7 @@ STEPS = (
          "preparado; <b>originales</b>, sin ningún cambio. En el ejemplo van los archivos procesados y la consulta.",
          lambda w: tuple(w.convert_page.cards.values()), _convert),
     Step("Convertir", TIP, "Formato y destino",
-         "<b>Parquet</b> ocupa poco y conserva los tipos; <b>CSV</b> se abre en cualquier programa; <b>DuckDB</b> junta todo en "
+         "<b>Parquet</b> ocupa poco y conserva los tipos; <b>CSV</b> se abre en cualquier programa; <b>Excel</b> da un libro con números y fechas; <b>DuckDB</b> junta todo en "
          "una sola base. Más abajo se elige la carpeta.",
          lambda w: (w.cmb_format,), _convert),
     Step("Convertir", DANGER, "Si el archivo ya existe",

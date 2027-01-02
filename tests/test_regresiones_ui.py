@@ -8316,6 +8316,297 @@ def test_vacio_no_es_nulo_en_la_muestra(tmp: Path, chico: Path, grande: Path) ->
     assert cqvd._quoted_cells('"a;""b";;"";x\r\n', ";") == [True, False, True, False]
 
 
+def leer_xlsx(ruta: Path) -> list[list]:
+    """Las filas de la hoja, leídas con el XML completo y sin usar `excel.py`: (tipo, contenido, estilo) o None."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    with zipfile.ZipFile(ruta) as z:
+        assert z.testzip() is None
+        for nombre in z.namelist():
+            ET.fromstring(z.read(nombre))
+        assert all(i.extract_version == 20 for i in z.infolist()), "Excel ofrece reparar los libros en ZIP64"
+        hoja = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    filas = []
+    for i, fila in enumerate(hoja.iter(f"{ns}row"), 1):
+        assert fila.get("r") == str(i), (i, fila.attrib)
+        celdas = {}
+        for c in fila:
+            letra = c.get("r").rstrip("0123456789")
+            assert c.get("r") == f"{letra}{i}", c.attrib
+            texto = c.findtext(f"{ns}is/{ns}t") if c.get("t") == "inlineStr" else c.findtext(f"{ns}v")
+            celdas[letra] = (c.get("t", "n"), texto, int(c.get("s", 0)))
+        filas.append(celdas)
+    return filas
+
+
+def test_excel_valores(tmp: Path, chico: Path, grande: Path) -> None:
+    """Cada tipo llega como corresponde, y lo que Excel no admite queda como texto o vacío y se avisa."""
+    import datetime as dt
+    from decimal import Decimal
+
+    import excel
+
+    pa = cqvd.pa
+    t = pa.table({
+        "E": pa.array([1, None, -999_999_999_999_999, 10**15, 20_123_456_789]),
+        "F": [1.5, float("nan"), -0.1, 1e300, None],
+        "T": ["=1+1", "", "ñ😀 <b>&amp;</b>\r\nx\ty", "_x0041_ \x01", None],
+        "C": ["007", "  a  ", "'x", "1/2", "TRUE"],
+        "D": pa.array([dt.date(2024, 2, 29), dt.date(1900, 2, 28), dt.date(1900, 3, 1), None, dt.date(9999, 12, 31)]),
+        "H": pa.array([dt.datetime(2024, 1, 1, 18), dt.datetime(2024, 1, 1, 23, 59, 59, 999000), dt.datetime(1850, 1, 1, 1), None,
+                       dt.datetime(2000, 1, 1, 0, 0, 1)], pa.timestamp("us")),
+        "B": [True, False, None, True, False],
+        "HORA": pa.array([dt.time(12, 30), None, dt.time(0, 0), dt.time(6, 0), None], pa.time64("us")),
+        "DEC": pa.array([Decimal("12.50"), None, Decimal("-0.01"), Decimal("123456789012345.67"), Decimal("1.00")], pa.decimal128(20, 2)),
+        "a & <b>": ["a\nb", "c", "d", "e", "f"],
+        "N": pa.nulls(5),
+    })
+    w = cqvd.open_writer(tmp / "v.xlsx", t.schema, "xlsx", zip_threads=4)
+    for lote in t.to_batches(max_chunksize=2):
+        w.write_batch(lote)
+    w.close()
+    assert w.changes == {"numeros_largos": {"E": 1, "DEC": 1}, "fechas_antiguas": {"D": 1, "H": 1}, "no_numericos": {"F": 1}}, w.changes
+    titulos, *f = leer_xlsx(tmp / "v.xlsx")
+    assert [v[1] for v in titulos.values()] == t.schema.names and {v[2] for v in titulos.values()} == {1}, titulos
+    columna = lambda letra: [x.get(letra) and x[letra][:2] for x in f]  # noqa: E731
+    assert columna("A") == [("n", "1"), None, ("n", "-999999999999999"), ("inlineStr", "1000000000000000"), ("n", "20123456789")]
+    assert columna("B") == [("n", "1.5"), None, ("n", "-0.1"), ("n", "1e+300"), None], columna("B")
+    assert columna("C") == [("inlineStr", x) for x in ("=1+1", "", "ñ😀 <b>&amp;</b>\r\nx\ty", "_x005F_x0041_ _x0001_")] + [None], columna("C")
+    assert [x[1] for x in columna("D")] == ["007", "  a  ", "'x", "1/2", "TRUE"]
+    assert columna("E") == [("n", "45351"), ("inlineStr", "1900-02-28"), ("n", "61"), None, ("n", "2958465")], columna("E")
+    horas = columna("F")
+    assert horas[0] == ("n", "45292.75") and horas[2] == ("inlineStr", "1850-01-01 01:00:00") and horas[3] is None, horas
+    assert columna("G") == [("b", "1"), ("b", "0"), None, ("b", "1"), ("b", "0")]
+    assert [x and float(x[1]) for x in columna("H")] == [12.5 / 24, None, 0.0, 0.25, None]
+    assert columna("I")[3] == ("inlineStr", "123456789012345.67") and float(columna("I")[0][1]) == 12.5
+    assert all("K" not in x for x in f)
+    # El control de la muestra distingue lo que se parece.
+    _n, filas = excel.read_rows(tmp / "v.xlsx", list(range(6)))
+    celda = lambda i, c: excel.parse_row(filas[i], 11)[c]  # noqa: E731
+    for i, c, bien, mal in ((1, 0, 1, 2), (1, 0, 1, "1"), (4, 0, 10**15, 10**15 + 1), (2, 2, "", None), (2, 0, None, ""), (1, 3, "007", 7),
+                            (1, 4, dt.date(2024, 2, 29), dt.date(2024, 3, 1)), (1, 4, dt.date(2024, 2, 29), dt.datetime(2024, 2, 29)),
+                            (2, 5, dt.datetime(2024, 1, 1, 23, 59, 59, 999000), dt.datetime(2024, 1, 2)), (1, 6, True, 1),
+                            (4, 2, "_x0041_ \x01", "A \x01"), (1, 1, 1.5, 1.6)):
+        assert excel.cell_matches(bien, celda(i, c)) and not excel.cell_matches(mal, celda(i, c)), (i, c, bien, mal, celda(i, c))
+    assert [excel.column_letters(i) for i in (0, 25, 26, 701, 702, 16_383)] == ["A", "Z", "AA", "ZZ", "AAA", "XFD"]
+
+
+def test_excel_desde_el_qvd(tmp: Path, chico: Path, grande: Path) -> None:
+    """Conversión completa: filtro, limpieza, marcas, constancia, tamaño estimado y los dos niveles de verificación."""
+    import analisis
+    import filtros
+
+    n = 30_000
+    q = crear_qvd(tmp / "g.qvd", {"ID": ("FIX", list(range(n))), "T": ("TXT", [f"<b>x{i % 50}</b>" for i in range(n)]),
+                                  "D": ("DATE", [45_000 + i % 90 for i in range(n)]), "H": ("TIMESTAMP", [45_000.123456 + i % 7 for i in range(n)])})
+    for origen in (q, raro(tmp), chico):
+        for completa in (False, True):
+            r = procesar(origen, tmp / "o", "xlsx", verify_full=completa)
+            total = cqvd.parse_qvd_header(origen).no_of_records
+            assert r["status"] == "OK" and r["verification"]["checked_rows"] == (total if completa or total <= 2000 else 1000), r["verification"]
+            assert len(leer_xlsx(tmp / "o" / f"{origen.stem}.xlsx")) == total + 1
+    assert procesar(raro(tmp), tmp / "o", "xlsx")["excel_changes"] == {"no_numericos": {"F": 1}, "fechas_antiguas": {"H": 1}}
+    regla = filtros.RowFilter((filtros.Condition("ID", "ge", "29990"),))
+    r = procesar(q, tmp / "f", "xlsx", row_filter=regla, clean_html_cols=["T"], export_cols=["ID"], verify_full=True, only_changed=True)
+    filas = leer_xlsx(Path(r["output_path"]))
+    assert r["status"] == "OK" and len(filas) == 11, r
+    assert [c[1] for c in filas[0].values()] == ["ID", "T_LIMPIO"] and filas[1]["A"][1] == "29990" and filas[1]["B"][1] == "x40", filas[:2]
+    assert {p["name"]: p["parquet_type"] for p in r["profiles"]} and r["receipt_path"].endswith("xlsx.constancia.json")
+    assert procesar(q, tmp / "f", "xlsx", row_filter=regla, clean_html_cols=["T"], export_cols=["ID"], verify_full=True, only_changed=True)["status"] == "SKIPPED"
+    real, estimado = (tmp / "o" / "g.xlsx").stat().st_size, analisis.estimate_output_size(q, "xlsx")
+    assert 0.5 < estimado / real < 2, (estimado, real)
+    try:
+        analisis.estimate_output_size(q, "ods")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("un formato desconocido no se trata como CSV")
+
+
+def test_excel_detecta_diferencias(tmp: Path, chico: Path, grande: Path) -> None:
+    """Un valor cambiado en el libro hace fallar la verificación, con la fila y el campo; una fila de menos, también."""
+    import excel
+
+    n, fila = 30_000, 12_345
+    q = crear_qvd(tmp / "g.qvd", {"ID": ("FIX", list(range(n))), "T": ("TXT", ["a<b", "c&d"] * (n // 2))})
+    original, dibujar = excel.ExcelWriter._render, excel.render
+
+    def con_error(pieza, primera):
+        datos, cambios = original(pieza, primera)
+        return memoryview(bytes(datos).replace(f"<v>{fila}</v>".encode(), b"<v>7</v>")), cambios
+
+    def con_menos(pieza, primera):
+        datos, cambios = original(pieza, primera)
+        return memoryview(bytes(datos).replace(bytes(dibujar(pieza.slice(3, 1), primera + 3, {})), b"")), cambios
+
+    try:
+        excel.ExcelWriter._render = staticmethod(con_error)
+        assert procesar(q, tmp / "a", "xlsx")["status"] == "OK", "esa fila no está en la muestra"
+        r = procesar(q, tmp / "a", "xlsx", verify_full=True)
+        assert r["status"] == "VERIFY_FAIL" and r["verification"]["mismatches"] == 1 and r["verification"]["checked_rows"] == n, r["verification"]
+        assert r["verification"]["details"] == [f"Fila {fila}, col 'ID': QVD='{fila}' vs Excel='7'"], r["verification"]
+        assert cqvd.DIFF_SUFFIX in r["output_path"]
+        excel.ExcelWriter._render = staticmethod(con_menos)
+        try:
+            procesar(q, tmp / "b", "xlsx")
+        except AssertionError as exc:
+            assert "Cantidad de filas" in str(exc), exc
+        else:
+            raise RuntimeError("tenía que fallar")
+    finally:
+        excel.ExcelWriter._render = staticmethod(original)
+    assert not list((tmp / "b").iterdir()), "no queda nada a medias"
+
+
+def test_excel_limites(tmp: Path, chico: Path, grande: Path) -> None:
+    """Lo que no entra se rechaza antes de escribir y no toca el libro anterior."""
+    import excel
+    import filtros
+
+    assert excel.size_problem(1_048_575, 16_384) == "" and "1.048.576" in excel.size_problem(1_048_576, 1)
+    q = crear_qvd(tmp / "l.qvd", {"ID": ("FIX", [1, 2, 3, 4]), "T": ("TXT", ["a", "b", "😀" * 16_383, "😀" * 16_384])})
+    salida = tmp / "o" / "l.xlsx"
+    salida.parent.mkdir()
+    salida.write_bytes(b"anterior")
+
+    def falla(texto: str, **extra) -> None:
+        try:
+            procesar(q, tmp / "o", "xlsx", output_stem="l", **extra)
+        except cqvd.SelectionError as exc:
+            assert texto in cqvd.describe_error(exc), exc
+        else:
+            raise AssertionError(f"tenía que fallar: {texto}")
+        assert salida.read_bytes() == b"anterior" and [p.name for p in salida.parent.iterdir()] == ["l.xlsx"]
+
+    falla("T hay un texto de 32.768 (fila 4 de la salida)")
+    tres = filtros.RowFilter((filtros.Condition("ID", "lt", "4"),))
+    with salida.open("r+b"):
+        pass
+    maximo, escribir = excel.MAX_ROWS, cqvd.open_writer
+    try:
+        excel.MAX_ROWS = 2
+        cqvd.open_writer = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no tenía que empezar a escribir"))
+        falla("admite 2 filas y hay 4")
+        falla("admite 2 filas y hay 3", row_filter=tres)
+        excel.MAX_ROWS, cqvd.open_writer = 3, escribir
+        assert procesar(q, tmp / "o", "xlsx", output_stem="l", row_filter=tres, verify_full=True)["status"] == "OK"
+        # Una consulta se sabe cuántas filas da recién al ejecutarla.
+        import consultas
+        try:
+            consultas.export(consultas.make_tables([q]), "SELECT ID FROM l UNION ALL SELECT ID FROM l", tmp / "c.xlsx")
+        except consultas.QueryError as exc:
+            assert "admite 3 filas" in str(exc), exc
+        else:
+            raise AssertionError("no entra")
+        assert not list(tmp.glob("c.xlsx*"))
+    finally:
+        excel.MAX_ROWS, cqvd.open_writer = maximo, escribir
+    if os.name == "nt":  # Excel bloquea el libro que tiene abierto
+        import ctypes
+
+        abrir = ctypes.windll.kernel32.CreateFileW
+        abrir.restype = ctypes.c_void_p
+        manija = ctypes.c_void_p(abrir(str(salida), 0x80000000, 1, None, 3, 0, None))
+        try:
+            procesar(q, tmp / "o", "xlsx", output_stem="l", row_filter=tres)
+        except cqvd.SelectionError as exc:
+            assert "está abierto en Excel" in str(exc), exc
+        else:
+            raise AssertionError("estaba abierto")
+        finally:
+            ctypes.windll.kernel32.CloseHandle(manija)
+    evento = __import__("threading").Event()
+    avisar = lambda p: p["stage"] == "writing" and evento.set()  # noqa: E731
+    r = procesar(chico, tmp / "x", "xlsx", cancel_event=evento, progress_callback=avisar)
+    assert r["status"] == "CANCELLED" and not list((tmp / "x").iterdir()), r
+
+
+def test_excel_en_pantalla(tmp: Path, chico: Path, grande: Path) -> None:
+    """Procesados, originales y consulta; el plan dice qué no entra; receta, consola, diferencias y filas quitadas."""
+    import comparador
+    import consultas
+    import excel
+
+    w = ventana(tmp / "out", chico)
+    w.cmb_format.setCurrentIndex(w.cmb_format.findData("xlsx"))
+    w.tabs.setCurrentIndex(gui.CONVERT)
+    assert w.btn_convert.text() == "Convertir a Excel" and w.convert_page.lbl_excel_info.isVisible()
+    assert not w.convert_page.w_csv_opts.isVisible() and not w.convert_page.w_parquet_opts.isVisible()
+    assert "1 archivo de Excel" in w.lbl_stage.text(), w.lbl_stage.text()
+    tabla = w._original_tables()[0].name
+    w.query_panel.set_sql(f"SELECT COUNT(*) AS N, DATE '1850-01-01' AS D FROM {tabla}")
+    w._run_query(w.query_panel.editor.toPlainText())
+    esperar(lambda: w._query_run is not None and not w._is_busy())
+    w.convert_page.set_selected("files", "query")
+    w.chk_receipt.setChecked(True)
+    convertir(w)
+    assert [r["status"] for r in w.results] == ["OK", "OK"], w.results
+    filas = leer_xlsx(tmp / "out" / "consulta.xlsx")
+    assert filas[1]["A"][1] == str(FILAS) and filas[1]["B"][1] == "1850-01-01", filas
+    assert any("marzo de 1900" in x for x in w.results[1]["query_notices"]), w.results[1]
+    assert "libro de Excel" in w.txt_log.toPlainText()
+    # Receta y consola.
+    receta = w._build_recipe("r")
+    assert receta.output_format == "xlsx"
+    import recetas
+    recetas.save(receta, tmp / "r.receta.json")
+    codigo, texto = cli("--recipe", tmp / "r.receta.json", "-o", tmp / "cli", "--verify-full")
+    assert codigo == 0 and "[XLSX]" in texto and len(leer_xlsx(tmp / "cli" / f"{chico.stem}.xlsx")) == FILAS + 1, texto
+    codigo, texto = cli(chico, "--query", f"SELECT 1 AS A FROM {tabla}", "-o", tmp / "cli" / "q.xlsx")
+    assert codigo == 0 and len(leer_xlsx(tmp / "cli" / "q.xlsx")) == FILAS + 1, texto
+    # Lo que no entra.
+    otro = crear_qvd(tmp / "corto.qvd", {"A": ("FIX", [1, 2])})
+    maximo = excel.MAX_ROWS
+    try:
+        excel.MAX_ROWS = 10
+        w.convert_page.set_selected("files")
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        w._refresh_plan()
+        assert not w.btn_convert.isEnabled() and "admite 10 filas" in w._convert_problem()[0], w._convert_problem()
+        w._add_input_paths([str(otro)])
+        w.tabs.setCurrentIndex(gui.CONVERT)
+        w._refresh_plan()
+        plan = w.convert_page.tbl_plan
+        notas = [plan.item(i, 4).text() for i in range(plan.rowCount())]
+        assert w.btn_convert.isEnabled() and notas[0] == "No entra en Excel: pasa las 10 filas", notas
+        assert "1 archivo de Excel" in w.lbl_stage.text(), w.lbl_stage.text()
+        convertir(w)
+        assert [r["status"] for r in w.results] == ["ERROR", "OK"] and "admite 10 filas" in w.results[0]["user_message"], w.results
+    finally:
+        excel.MAX_ROWS = maximo
+    # Diferencias entre dos versiones.
+    a = crear_qvd(tmp / "a.qvd", {"ID": ("FIX", [1, 2, 3]), "V": ("TXT", ["x", "y", "z"])})
+    b = crear_qvd(tmp / "b.qvd", {"ID": ("FIX", [1, 2, 4]), "V": ("TXT", ["x", "=2", "n"])})
+    res = comparador.compare(a, b, ["ID"])
+    for enteras in (False, True):
+        hecho = comparador.export(res, tmp / "dif.xlsx", enteras)
+        assert len(leer_xlsx(tmp / "dif.xlsx")) == hecho.rows + 1 == 4, hecho
+    try:
+        consultas.export(consultas.make_tables([a]), "SELECT [1, 2] AS L", tmp / "l.xlsx")
+    except consultas.QueryError as exc:
+        assert "Excel no admite listas" in str(exc), exc
+    else:
+        raise AssertionError("no admite listas")
+
+
+def test_zip_con_varios_archivos(tmp: Path, chico: Path, grande: Path) -> None:
+    """El compresor escribe varios archivos en un ZIP, con ZIP64 y sin él."""
+    import zipfile
+
+    datos = {"a.txt": b"hola", "b/vacio": b"", "c.bin": os.urandom(1000) * 3000}
+    for zip64 in (True, False):
+        z = cqvd.ParallelZipStream(tmp / "z.zip", "a.txt", threads=3, zip64=zip64)
+        for i, (nombre, contenido) in enumerate(datos.items()):
+            if i:
+                z.next_file(nombre)
+            z.write(contenido)
+        z.close()
+        with zipfile.ZipFile(tmp / "z.zip") as leido:
+            assert leido.testzip() is None and {n: leido.read(n) for n in leido.namelist()} == datos
+
+
 def test_opciones_del_csv(tmp: Path, chico: Path, grande: Path) -> None:
     """Decimales con coma y textos que parecen fórmulas, con la verificación completa y en la receta."""
     valores = [-1234.5, 0.1, None, 1e22]

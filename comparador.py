@@ -26,6 +26,7 @@ import analisis
 import consultas
 import conversor_qvd as cqvd
 import escritores
+import excel
 
 SAMPLE = 1000  # filas o cambios que se muestran; al exportar van todos
 BLOCK = 100_000
@@ -372,7 +373,7 @@ def export(
     progress, check = progress or (lambda _t: None), _checker(cancel)
     kind, csv_compression = consultas.output_kind(path)
     if kind == "duckdb":
-        raise CompareError("Las diferencias se guardan en Parquet o en CSV.")
+        raise CompareError("Las diferencias se guardan en Parquet, CSV o Excel.")
     tables = consultas.make_tables([res.old, res.new])
     if [t.rows for t in tables] != [res.old_rows, res.new_rows]:
         raise CompareError("Uno de los archivos cambió desde que se comparó. Volvé a comparar.")
@@ -381,8 +382,10 @@ def export(
         inner = path.name[: -len(".zip")] + ".csv" if csv_compression == "zip" else path.name
         writer = escritores.open_writer(partial, schema, kind, compression, inner, csv_sep, csv_compression, csv_quoting,
                                         zip_threads=cqvd.plan_parallelism().zip_threads, csv_extras=csv_extras)
-        rows, done, total = 0, 0, len(res.changed_new) + len(res.added) + len(res.removed)
-        try:
+        total = len(res.changed_new) + len(res.added) + len(res.removed)
+
+        def batches() -> Iterator[pa.RecordBatch]:
+            done = 0
             for state, old_rows, new_rows in ((CHANGED, res.changed_old, res.changed_new), (NEW, None, res.added), (REMOVED, res.removed, None)):
                 size = len(new_rows if old_rows is None else old_rows)
                 for at in range(0, size, BLOCK):
@@ -392,14 +395,13 @@ def export(
                                      for side, r in ((a, old_rows), (b, new_rows)))
                     marks = res.marks[part] if state == CHANGED else None
                     batch = (_whole if whole_rows else _listed)(res, state, before, after, marks, schema)
-                    for piece in batch.to_batches():
-                        writer.write_batch(piece)
-                    rows += batch.num_rows
+                    yield from batch.to_batches()
                     done += min(BLOCK, size - at)
                     progress(f"Guardando {path.name}: {cqvd.format_number(done)} de {cqvd.format_number(total)} filas con diferencias")
-        finally:
-            writer.close()
-    return consultas.Exported(path, rows, len(schema), path.stat().st_size, time.perf_counter() - start, [], [], [])
+
+        rows = consultas.write_batches(writer, batches())
+    notices = excel.describe_changes(writer.changes) if kind == "xlsx" else []
+    return consultas.Exported(path, rows, len(schema), path.stat().st_size, time.perf_counter() - start, notices, [], [])
 
 
 def _export_schema(res: Comparison, a: _Side, b: _Side, whole_rows: bool) -> pa.Schema:

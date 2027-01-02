@@ -3,7 +3,7 @@
 
 Permite seleccionar archivos o carpetas QVD (también por arrastrar y soltar),
 elegir por archivo qué columnas de texto generan una columna derivada `<COL>_LIMPIO`,
-exportar a Apache Parquet o CSV (con separador, comillas para saltos de línea y compresión),
+exportar a Apache Parquet, Excel o CSV (con separador, comillas para saltos de línea y compresión),
 seguir el progreso en vivo, cancelar de forma segura y revisar resultados sin recortes.
 """
 
@@ -113,6 +113,7 @@ import constancia  # noqa: E402
 import consultas  # noqa: E402
 import conversor_qvd as cqvd  # noqa: E402
 import escritores  # noqa: E402
+import excel  # noqa: E402
 import filas  # noqa: E402
 import filtros  # noqa: E402
 import limpieza  # noqa: E402
@@ -334,7 +335,7 @@ def _split_recommendation(rec: str, notes: str) -> tuple[str, str]:
         suggested, reason = reason[len("convertible a "):], "todos los valores son de tipo sí o no"
     elif reason.startswith("o "):
         reason = f"también {reason[2:]}"
-    elif reason in ("destino Parquet", "CSV UTF-8"):
+    elif reason in ("destino Parquet", "CSV UTF-8", "Excel"):
         reason = ""  # repite lo que ya dice el tipo de salida
     reason = reason.replace(" -> ", "; ")
     notes = re.sub(r"rango=\[([^\[\]]+?), ([^\[\]]+?)\]", r"rango \1 a \2", notes)
@@ -735,7 +736,7 @@ class HelpDialog(QDialog):
             """
             <h2 style="margin-top:0; color:%ACENTO%;">ConversorQVD %VERSION%</h2>
             <p>Convierte archivos binarios de QlikView (<b>.qvd</b>) directamente a
-            <b>Apache Parquet</b>, <b>CSV</b> o una base <b>DuckDB</b> en streaming, sin necesidad de instalar QlikView
+            <b>Apache Parquet</b>, <b>CSV</b>, <b>Excel</b> o una base <b>DuckDB</b> en streaming, sin necesidad de instalar QlikView
             y respetando los tipos reales almacenados en las tablas de símbolos.</p>
             <p>¿Primera vez? <b>Ayuda → Recorrido guiado</b> muestra cada paso con carteles, sobre archivos inventados que
             se borran al terminar.</p>
@@ -792,6 +793,8 @@ class HelpDialog(QDialog):
                   dobles automáticas (<i>En texto / saltos de línea</i>) para que los Enter dentro
                   de una nota larga <b>no rompan las filas</b>. Debajo de las opciones, la aplicación
                   avisa si el separador elegido aparece dentro de los textos y sugiere otro.</li>
+                  <li><b>Excel (.xlsx):</b> un libro por archivo, con números, fechas y textos como tales. Entran hasta 1.048.575
+                  filas: si hay más, ese archivo no se convierte y la aplicación lo avisa antes de empezar.</li>
                   <li><b>Base DuckDB (.duckdb):</b> una sola base con una tabla por cada elemento. Si uno falla, la
                   base no se guarda y la anterior queda como estaba.</li>
                   <li><b>Qué convertir:</b> se puede tildar una opción o varias. <b>Archivos procesados</b> son los
@@ -821,7 +824,7 @@ class HelpDialog(QDialog):
             consultar con SQL. <b>Ejemplos</b> escribe consultas frecuentes: contar por campo, buscar duplicados, cruzar dos
             archivos, unir varios con los mismos campos, convertir tipos o numerar y acumular filas. Si la consulta tiene un
             error, lo marca y, cuando sabe cómo se arregla, ofrece <b>Corregir</b>. Se muestran las primeras 1.000 filas; <b>Elegir formato y guardar…</b> lleva a
-            <i>Convertir</i> para guardarlas todas, en Parquet, CSV o una base DuckDB. Las consultas usan solo las filas que cumplen
+            <i>Convertir</i> para guardarlas todas, en Parquet, CSV, Excel o una base DuckDB. Las consultas usan solo las filas que cumplen
             los filtros de <i>Preparar salida</i>; para usar todas, elegí <b>Originales completos</b>. Las tablas con filtro tienen el ícono en naranja. Los campos y las
             limpiezas elegidos ahí no se aplican. Una
             consulta solo puede leer los archivos de la lista.</p>
@@ -3579,12 +3582,12 @@ class MainWindow(QMainWindow):
         elif self.tabs.currentIndex() == CONVERT:
             text = self._convert_problem(files=True)[0]
             if not text:
-                outputs = [o for o in self._planned_outputs() if not self._is_empty(o)]
+                outputs = [o for o in self._planned_outputs() if not self._is_left_out(o)]
                 verb = "Se va" if len(outputs) == 1 else "Se van"
                 if self.convert_page.is_base():
                     text = _plural(f"{verb} a guardar {{n}} tabla(s) en {outputs[0].path.name}.", len(outputs))
                 else:
-                    text = _plural(f"{verb} a escribir {{n}} archivo(s) {'CSV' if self._is_csv() else 'Parquet'}.", len(outputs))
+                    text = _plural(f"{verb} a escribir {{n}} archivo(s) {'de ' if self.convert_page.output_format() == 'xlsx' else ''}{cqvd.FORMAT_NAMES[self.convert_page.output_format()]}.", len(outputs))
                 note = self._convert_note()
         elif not included:
             text = "Marcá al menos un archivo para convertir."
@@ -3599,7 +3602,7 @@ class MainWindow(QMainWindow):
 
     def _convert_note(self) -> str:
         """Filas y tamaño estimado de lo que se va a escribir."""
-        outputs = [o for o in self._planned_outputs() if not self._is_empty(o)]
+        outputs = [o for o in self._planned_outputs() if not self._is_left_out(o)]
         counts = [self._output_rows(o) for o in outputs]
         note = "Hay filas sin contar" if None in counts else _plural("{n} fila(s)", sum(counts))
         sizes = [size for size, _free in self._estimated or ()]
@@ -4364,7 +4367,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No se pueden guardar las filas", problem)
             return
         path = self.query_panel._ask_path("Guardar las filas quitadas", f"{it.path.stem}_quitadas.csv", {
-            "CSV (*.csv)": ".csv", "Parquet (*.parquet)": ".parquet"})
+            "CSV (*.csv)": ".csv", "Excel (*.xlsx)": ".xlsx", "Parquet (*.parquet)": ".parquet"})
         if path is None:
             return
         rule = replace(it.query_filter, drop=replace(it.query_filter.drop, removed=True))
@@ -4808,7 +4811,8 @@ class MainWindow(QMainWindow):
 
         def done(saved: consultas.Exported) -> str:
             text = f"{saved.path.name}: {cqvd.format_number(saved.rows)} filas, {cqvd._format_size(saved.size)}."
-            panel.show_message(f"Se guardó {text}\nEstá en {saved.path.parent}", "ok")
+            notices = "".join(f"\n{n}" for n in saved.notices)
+            panel.show_message(f"Se guardó {text}\nEstá en {saved.path.parent}{notices}", "aviso" if notices else "ok")
             return text
 
         self._start_compare(f"Exportando a {path.name}", done, lambda error: panel.show_message(error, "error"),
@@ -5624,6 +5628,10 @@ class MainWindow(QMainWindow):
             problem = self._single_target()[1]
             if problem:
                 return problem, False
+        if page.output_format() == "xlsx":  # si alguno entra, se convierte ese y los demás se informan
+            problems = [self._excel_problem(o) for o in self._planned_outputs()]
+            if problems and all(problems):
+                return problems[0], "query" in kinds
         if "query" in kinds and not page.is_base():
             outputs = self._planned_outputs()
             query = next(o.path for o in outputs if o.kind == "query")
@@ -5632,8 +5640,7 @@ class MainWindow(QMainWindow):
         return "", False
 
     def _sync_convert_button(self) -> None:
-        fmt = self.convert_page.output_format()
-        self.btn_convert.setText({"csv": "Convertir a CSV", "duckdb": "Convertir a DuckDB"}.get(fmt, "Convertir a Parquet"))
+        self.btn_convert.setText(f"Convertir a {cqvd.FORMAT_NAMES[self.convert_page.output_format()]}")
         self.btn_convert.setToolTip("Convertir lo que está tildado arriba (Ctrl+Enter)")
         self.btn_convert.setEnabled(not self._convert_problem()[0] and not self._is_busy())
 
@@ -5670,9 +5677,24 @@ class MainWindow(QMainWindow):
             return it.header.no_of_records
         return None if it.matched is None else len(it.matched)
 
+    def _excel_problem(self, output: Output) -> str:
+        """Por qué esa salida no entra en un libro de Excel, o '' si entra o todavía no se sabe."""
+        rows = self._output_rows(output)
+        if output.kind == "query":
+            columns = (self._query_run or {}).get("columns", 0)
+        elif output.kind == "originals":
+            columns = len(output.item.header.fields)
+        else:
+            columns = 0 if output.item.selection_problem() else output.item.output_width
+        return excel.size_problem(rows or 0, columns)
+
     def _is_empty(self, output: Output) -> bool:
         """Si ya se sabe que el filtro no deja ninguna fila: ese archivo no se crea."""
         return output.kind == "files" and output.item.active_filter is not None and self._output_rows(output) == 0
+
+    def _is_left_out(self, output: Output) -> bool:
+        """Si ya se sabe que no se va a crear: sin filas, o demasiado grande para Excel."""
+        return self._is_empty(output) or (self.convert_page.output_format() == "xlsx" and bool(self._excel_problem(output)))
 
     def _show_cards(self) -> None:
         """Qué se exporta y cuántas filas tiene cada opción, esté tildada o no."""
@@ -5956,14 +5978,21 @@ class MainWindow(QMainWindow):
         if self.tabs.currentIndex() != CONVERT:
             return
         self._show_cards()
-        base = self.convert_page.is_base()
+        base, fmt = self.convert_page.is_base(), self.convert_page.output_format()
         problem, to_query = self._convert_problem(files=True)
         columns = {t.path: len(t.columns) for t in self._original_tables()} if self._chosen("originals") else {}
         rows = []
         in_base = "Reemplaza la base anterior" if self._existing is not None and self._existing[0][0] else "Tabla nueva"
         for i, o in enumerate(self._planned_outputs()):
             note, state = (in_base, "") if base else self._plan_note(i)
-            size = self._estimated[i][0] if self._estimated is not None and not base else None
+            too_big = self._excel_problem(o) if fmt == "xlsx" else ""
+            if too_big:
+                wide = "columnas" in too_big
+                note = f"No entra en Excel: pasa las {cqvd.format_number(excel.MAX_COLUMNS if wide else excel.MAX_ROWS)} {'columnas' if wide else 'filas'}"
+                state = "error"
+            elif fmt == "xlsx" and (self._output_rows(o) or 0) >= excel.HEAVY_ROWS:
+                note += " · Son muchas filas para Excel: puede tardar en abrirse"
+            size = self._estimated[i][0] if self._estimated is not None and not base and not self._is_left_out(o) else None
             name, count = o.stem if base else o.path.name, self._output_rows(o)
             if o.kind == "query":
                 run = self._query_run
@@ -6044,7 +6073,7 @@ class MainWindow(QMainWindow):
         settings = self._output_settings()
         duals = self._original_duals() if self._chosen("originals") else {}
         targets = [
-            (o.path, o.stem, None if o.kind == "query" else o.item.path,
+            (o.path, o.stem, None if o.kind == "query" else "" if self._is_left_out(o) else o.item.path,
              {"clean_cols": {}, "export_cols": None, "row_numbers": None, "dual_modes": duals[o.item.path]}
              if o.kind == "originals" else
              {"clean_cols": o.item.clean_specs, "export_cols": o.item.export_cols, "dual_modes": dict(o.item.duals),
@@ -6059,8 +6088,8 @@ class MainWindow(QMainWindow):
             # El disco también se consulta aquí: una carpeta de red caída trabaría la ventana.
             sizes = []
             for out, stem, path, selection in targets:
-                size = None  # el de una consulta se sabe recién al guardarla
-                if path is not None:
+                size = None if path is None else 0  # el de una consulta se sabe recién al guardarla
+                if path:
                     size = analisis.estimate_output_size(path, cancel_event=ev, **selection, **settings)
                     if size is None:
                         return None
@@ -7124,7 +7153,7 @@ class MainWindow(QMainWindow):
         job = self._worker.tasks[idx] if self._worker is not None else {}
         if job.get("kind") == "query":
             title = "Conversión"
-            sub = {"duckdb": "a DuckDB", "csv": "a CSV"}.get(opts.get("output_format"), "a Parquet")
+            sub = f"a {cqvd.FORMAT_NAMES[opts.get('output_format', 'parquet')]}"
             steps = [("query", "Consulta y escritura")]
             if opts.get("output_format") == "duckdb":
                 steps.append(("database", "Tabla en la base"))
@@ -7140,6 +7169,8 @@ class MainWindow(QMainWindow):
                 comp = opts.get("csv_compression", "none")
                 sub = "a CSV" + ("" if comp == "none" else f" en {comp.upper()}")
                 write = "Escritura del CSV" + ("" if comp == "none" else f" y compresión {comp.upper()}")
+            elif opts.get("output_format") == "xlsx":
+                sub, write = "a Excel", "Escritura del libro de Excel"
             else:
                 comp = opts.get("compression", "none")
                 sub, write = f"a Parquet ({comp})", "Escritura del Parquet"
@@ -7368,6 +7399,9 @@ class MainWindow(QMainWindow):
         if res.get("header_notices"):
             state = state or "aviso"
             parts += res["header_notices"]
+        if res.get("excel_changes"):
+            state = state or "aviso"
+            parts += excel.describe_changes(res["excel_changes"])
         if res.get("bad_dates"):
             state = state or "aviso"
             parts.append(cqvd.describe_bad_dates(res["bad_dates"]))
@@ -7396,7 +7430,7 @@ class MainWindow(QMainWindow):
         out_sz = res.get("output_size_bytes", res.get("parquet_size_bytes"))
         elapsed_f = float(res.get("elapsed_seconds", 0.0))
         clean_cols = res.get("clean_html_columns") or []
-        fmt = str(res.get("output_format", "parquet")).upper()
+        fmt = cqvd.FORMAT_NAMES.get(str(res.get("output_format", "parquet")), "Parquet")
         csv_opts = res.get("csv_options")
 
         self.kpi_rows.setText(cqvd.format_number(rows) if rows or res.get("status") == "OK" else "—")
@@ -7835,7 +7869,7 @@ def _result_name(res: dict[str, Any]) -> str:
 
 def _has_warning(res: dict[str, Any]) -> bool:
     """Se convirtió, pero hay algo para revisar."""
-    return any(res.get(k) for k in ("clean_html_skipped", "dual_text_columns", "dual_only_text", "clean_not_converted", "bad_dates", "header_notices", "receipt_error", "query_notices"))
+    return any(res.get(k) for k in ("clean_html_skipped", "dual_text_columns", "dual_only_text", "clean_not_converted", "bad_dates", "excel_changes", "header_notices", "receipt_error", "query_notices"))
 
 
 def _level(ver: dict[str, Any]) -> str:

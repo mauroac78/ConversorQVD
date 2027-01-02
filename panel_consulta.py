@@ -63,6 +63,7 @@ SAVE_FILTERS = {
     "Parquet (*.parquet)": ".parquet",
     "CSV (*.csv)": ".csv",
     "CSV comprimido en ZIP (*.zip)": ".zip",
+    "Excel (*.xlsx)": ".xlsx",
     "Base DuckDB (*.duckdb)": ".duckdb",
 }
 CHECK_DELAY_MS = 700  # pausa al escribir antes de revisar la consulta
