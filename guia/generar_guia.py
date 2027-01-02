@@ -21,6 +21,7 @@ def leyenda(*items: str) -> str:
     return f'<ol class="leyenda">{filas}</ol>'
 
 
+VERSION = re.search(r'__version__ = "([^"]+)"', (Path(__file__).resolve().parent.parent / "conversor_qvd.py").read_text(encoding="utf-8"))[1]
 CUERPO = f"""
 <section id="que-es">
   <h2>¿Qué es ConversorQVD?</h2>
@@ -31,7 +32,7 @@ CUERPO = f"""
   el formato que necesites.</p>
   <div class="tarjetas">
     <div><b>1. Elegís</b><span>los archivos .qvd que querés convertir.</span></div>
-    <div><b>2. Convertís</b><span>a Parquet, CSV o DuckDB, con un clic.</span></div>
+    <div><b>2. Convertís</b><span>a Parquet, CSV, Excel o DuckDB, con un clic.</span></div>
     <div><b>3. Revisás</b><span>que los datos hayan quedado iguales al original.</span></div>
   </div>
   <div class="nota ok"><b>Tus archivos originales nunca se modifican.</b> La aplicación solo los lee y guarda
@@ -416,7 +417,7 @@ CUERPO = f"""
   {leyenda(
       "<b>Qué convertir:</b> tildá una, dos o las tres opciones. Cada una dice qué se exporta y cuántas filas tiene. "
       "Abajo se explican.",
-      "<b>Formato:</b> Parquet, CSV o una base DuckDB. Mirá la tabla de abajo para decidir.",
+      "<b>Formato:</b> Parquet, CSV, Excel o una base DuckDB. Mirá la tabla de abajo para decidir.",
       "<b>Separador</b> (solo CSV): el carácter que separa las columnas. <b>Punto y coma</b> es el que usa Excel "
       "en español.",
       "<b>Compresión</b> (solo CSV): <b>ZIP</b> guarda el CSV dentro de un <code>.zip</code>, que ocupa mucho "
@@ -451,28 +452,49 @@ CUERPO = f"""
   </ul>
   <p>Si hay un filtro o una consulta larga, la cantidad de filas puede tardar un poco en aparecer. Podés convertir sin
   esperarla.</p>
-  <h3>¿Parquet, CSV o DuckDB?</h3>
+  <h3>¿Parquet, CSV, Excel o DuckDB?</h3>
   <table class="comparar">
-    <thead><tr><th></th><th>Parquet</th><th>CSV</th><th>DuckDB</th></tr></thead>
+    <thead><tr><th></th><th>Parquet</th><th>CSV</th><th>Excel</th><th>DuckDB</th></tr></thead>
     <tbody>
       <tr><th>Conviene para</th><td>Power BI, Python, R y otras herramientas de análisis</td>
-          <td>Excel (se abre con doble clic, con tildes y eñes bien), o sistemas que piden un archivo de texto</td>
+          <td>Sistemas que piden un archivo de texto. También se abre en Excel</td>
+          <td>Trabajar en Excel: se abre con doble clic, listo para filtrar y ordenar</td>
           <td>Consultar varias tablas con SQL desde DuckDB, DBeaver o Python</td></tr>
       <tr><th>Tamaño</th><td>Más chico: suele ocupar bastante menos que el QVD</td>
           <td>Más grande, salvo que lo comprimas en ZIP</td>
+          <td>Parecido al del QVD</td>
           <td>Intermedio: suele ocupar más que Parquet</td></tr>
       <tr><th>Fechas y números</th><td>Se conservan como fechas y números</td>
           <td>Todo queda como texto; el programa que lo abre los interpreta</td>
+          <td>Se conservan como fechas y números</td>
           <td>Se conservan como fechas y números</td></tr>
       <tr><th>Archivos grandes</th><td>Sin problema</td>
-          <td>Excel muestra como máximo 1.048.576 filas por hoja</td>
+          <td>Sin problema, pero Excel no abre más de 1.048.576 filas</td>
+          <td>Hasta 1.048.575 filas. Con más de 500.000 tarda en abrirse</td>
           <td>Sin problema</td></tr>
-      <tr><th>Qué se genera</th><td>Un archivo por cada elemento</td><td>Un archivo por cada elemento</td>
+      <tr><th>Qué se genera</th><td>Un archivo por cada elemento</td><td>Un archivo por cada elemento</td><td>Un libro por cada elemento</td>
           <td>Una sola base, con una tabla por cada elemento</td></tr>
     </tbody>
   </table>
-  <p><b>Si no estás seguro, elegí Parquet.</b> Elegí CSV cuando lo vayas a abrir en Excel o cuando te lo pidan
+  <p><b>Si no estás seguro, elegí Parquet.</b> Elegí Excel cuando lo vayas a abrir ahí, y CSV cuando te lo pidan
   así.</p>
+  <h3>Guardar en Excel</h3>
+  {img("32_excel", "La sección Convertir, con el formato Excel elegido.")}
+  {leyenda(
+      "<b>Formato:</b> elegí <b>Excel (.xlsx)</b>.",
+      "Un recordatorio de lo que entra en un libro.",
+      "<b>Qué va a pasar</b> avisa si un archivo no entra en Excel. Ese no se convierte; los demás, sí.",
+      "<b>Convertir a Excel</b> crea los libros.",
+  )}
+  <ul>
+    <li>Cada libro tiene una hoja, <b>Datos</b>, con los títulos fijos y los botones para filtrar.</li>
+    <li><b>Si hay más de 1.048.575 filas,</b> no entran en una hoja. Filtralas en <b>Preparar salida</b>, o elegí Parquet o CSV.</li>
+    <li><b>Los números de más de 15 cifras</b> van como texto, porque Excel les cambiaría las últimas. También las fechas
+    anteriores a marzo de 1900, que Excel no admite. <b>Resultados</b> dice en qué campos pasó y cuántas veces.</li>
+    <li><b>Un texto de más de 32.767 caracteres</b> no entra en una celda: el archivo no se convierte y se avisa en qué campo está.</li>
+    <li>Un texto como <code>=1+1</code> se ve tal cual: Excel no lo ejecuta.</li>
+    <li>Cerrá el libro en Excel antes de volver a convertirlo.</li>
+  </ul>
   <h3>Guardar todo en una base DuckDB</h3>
   <p>Con el formato <b>Base DuckDB</b>, todo lo que tildaste queda junto en un único archivo <code>.duckdb</code>:</p>
   {img("27_duckdb", "Dos archivos y una consulta, que van a quedar como tres tablas de la misma base.")}
@@ -781,7 +803,7 @@ CUERPO = f"""
       "<b>Tarjetas:</b> cuántas filas son nuevas, se eliminaron, cambiaron o siguen iguales. Un clic muestra cuáles.",
       "<b>Antes y después</b> de cada valor que cambió. Se ven hasta 1.000; al exportar van todos.",
       "<b>Campos que cambiaron:</b> un clic deja solo los cambios de ese campo, y otro clic muestra todos.",
-      "<b>Exportar diferencias…</b> las guarda en CSV o en Parquet.",
+      "<b>Exportar diferencias…</b> las guarda en CSV, Excel o Parquet.",
   )}
   <h3>Lo que conviene saber</h3>
   <ul>
@@ -942,6 +964,21 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.10.0</span><time>2 de enero de 2027</time></header>
+      <ul>
+        <li><b>Guardar en Excel:</b> un libro por archivo, con números y fechas, títulos fijos y filtro.</li>
+        <li><b>También desde Consultar y Comparar,</b> y en las recetas.</li>
+      </ul>
+    </article>
+    <article><header><span class="ver">1.9.0</span><time>1 de enero de 2027</time></header>
+      <ul>
+        <li><b>Más rápido</b> al convertir a Parquet y a CSV en GZIP, y con listas de muchos archivos.</li>
+        <li><b>No se pierde trabajo:</b> pregunta antes de cerrar si hay algo preparado sin guardar.</li>
+        <li><b>Sin valores de los datos</b> en el registro, el informe técnico y la constancia, salvo que lo elijas.</li>
+        <li><b>CSV para Excel:</b> decimales con coma y protección de fórmulas.</li>
+        <li><b>Botones en castellano</b> en todas las ventanas.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.8.1</span><time>1 de enero de 2027</time></header>
       <ul>
         <li><b>Cuánto tardó cada acción:</b> la barra de abajo lo dice al terminar.</li>
@@ -1321,14 +1358,14 @@ html = f"""<!DOCTYPE html>
 <body>
 <header class="portada"><div class="marco">
   <h1>Guía de uso de ConversorQVD</h1>
-  <p>Cómo convertir archivos de QlikView a Parquet, CSV o DuckDB, paso a paso.</p>
-  <span class="version">Versión 1.8.1</span>
+  <p>Cómo convertir archivos de QlikView a Parquet, CSV, Excel o DuckDB, paso a paso.</p>
+  <span class="version">Versión {VERSION}</span>
 </div></header>
 <div class="contenedor">
   <nav aria-label="Contenido"><b>Contenido</b>{indice}</nav>
   <main>{CUERPO}</main>
 </div>
-<footer>Guía de uso de ConversorQVD 1.8.1 · Las capturas usan archivos de ejemplo.</footer>
+<footer>Guía de uso de ConversorQVD {VERSION} · Las capturas usan archivos de ejemplo.</footer>
 <div class="visor" role="dialog" aria-label="Imagen ampliada"><img alt=""></div>
 <script>{JS}</script>
 </body>

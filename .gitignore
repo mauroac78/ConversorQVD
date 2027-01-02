@@ -2,6 +2,7 @@
 *.qvd
 *.parquet
 *.csv
+*.xlsx
 *.csv.gz
 *.csv.zst
 *.zip

@@ -3012,6 +3012,9 @@ def test_version_en_documentos(tmp: Path, chico: Path, grande: Path) -> None:
     assert f"**Versión {cqvd.__version__}**" in (raiz / "README.md").read_text(encoding="utf-8")
     cambios = re.findall(r"^## (\S+)", (raiz / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
     assert cambios[0] == cqvd.__version__, cambios[0]
+    guia = (raiz / "Guia_de_uso_ConversorQVD.html").read_text(encoding="utf-8")
+    for marca in (f"Versión {cqvd.__version__}<", f"ConversorQVD {cqvd.__version__} ·", f'class="ver">{cqvd.__version__}<'):
+        assert marca in guia, f"la guía no es de esta versión: falta {marca}"
 
 
 def raro(tmp: Path) -> Path:

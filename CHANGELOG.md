@@ -1,5 +1,16 @@
 # Cambios de ConversorQVD
 
+## 1.10.0 (02/01/2027)
+
+- **Guardar en Excel:** un formato nuevo en **Convertir**. Hace un libro `.xlsx` por archivo, con los títulos fijos y los botones para filtrar. Los números, las fechas y los verdadero o falso llegan como tales, y los ceros a la izquierda de un código se conservan. Un millón de filas lleva unos segundos, y se verifica contra el QVD como los demás formatos.
+- **También desde otras secciones:** el resultado de una consulta, las diferencias de **Comparar** y las filas quitadas se pueden guardar en Excel. En la línea de comandos, `--format xlsx`, o `-o resultado.xlsx` con `--query`.
+- **Si no entra, avisa antes:** una hoja de Excel admite 1.048.575 filas de datos. Si un archivo tiene más, **Qué se va a escribir** lo dice, y los demás se convierten igual.
+- **Nada cambia sin aviso:** los números de más de 15 cifras van como texto, porque Excel les cambiaría las últimas. Las fechas anteriores a marzo de 1900, que Excel no admite, también. **Resultados** dice en qué campos pasó.
+- **Textos que parecen fórmulas:** un `=1+1` se ve tal cual, sin que Excel lo ejecute.
+- **Libro abierto:** si está abierto en Excel, lo dice antes de empezar.
+- **Guía de uso:** la de la 1.9.0 decía ser de la 1.8.1 y le faltaban sus novedades.
+- **Recetas:** una que guarda en Excel se abre con la 1.10.0 o una posterior.
+
 ## 1.9.0 (01/01/2027)
 
 **Más rápido**

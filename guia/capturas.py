@@ -518,6 +518,16 @@ guardar(w, "20_consultar", [
     panel.btn_tables,
 ])
 
+# 32 · Convertir a Excel
+w.tabs.setCurrentIndex(gui.CONVERT)
+w.cmb_format.setCurrentIndex(w.cmb_format.findData("xlsx"))
+w.convert_page.set_selected("files")
+t.esperar(lambda: w._tally_worker is None and w._estimated is not None)
+real = ocultar_rutas(w)
+pausa()
+guardar(w, "32_excel", [w.cmb_format, w.convert_page.lbl_excel_info, w.tbl_plan, w.btn_convert])
+restaurar(w, real)
+
 # 27 · Convertir a una base DuckDB, con la consulta
 w.tabs.setCurrentIndex(gui.CONVERT)
 w.cmb_format.setCurrentIndex(w.cmb_format.findData("duckdb"))

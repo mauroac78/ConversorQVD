@@ -1,8 +1,8 @@
 # ConversorQVD
 
-**Versión 1.9.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.10.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
-Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** en Python, sin necesidad de instalar QlikView.
+Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** o **Excel (`.xlsx`)** en Python, sin necesidad de instalar QlikView.
 
 Está pensado para procesar archivos QVD grandes (de varios GB) con memoria acotada, respetando los tipos de datos reales almacenados en el archivo binario, verificando la integridad de la salida e informando recomendaciones sobre los campos.
 
@@ -18,10 +18,11 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 
 ## Características principales
 
-- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), elegir limpiezas por campo, alternar salida Parquet o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú **Ayuda**). Tiene seis secciones: **Archivos**, **Explorar**, **Preparar salida**, **Consultar**, **Convertir** y **Resultados**. Al abrirse, consulta el número de la última versión y avisa en la cabecera si hay una nueva (se desactiva desde **Ayuda**). **Ayuda → Buscar actualizaciones…** consulta los releases de GitHub y, si la persona acepta, descarga la versión nueva, comprueba su SHA-256 y reemplaza los archivos del programa, sin tocar los demás. La versión anterior queda al lado, en una carpeta terminada en `.anterior`, hasta la próxima actualización.
-- **Salida dual Parquet o CSV en streaming:**
+- **Aplicación portable de Windows (`ConversorQVD.exe`):** interfaz de escritorio moderna sin instalación; permite elegir archivos/carpetas (o arrastrarlos), elegir limpiezas por campo, elegir salida Parquet, Excel o CSV (con separador, comillas y compresión; avisa si el separador elegido aparece dentro de los textos y sugiere otro), seguir el progreso en tiempo real y consultar la tabla de campos (con menú **Ayuda**). Tiene seis secciones: **Archivos**, **Explorar**, **Preparar salida**, **Consultar**, **Convertir** y **Resultados**. Al abrirse, consulta el número de la última versión y avisa en la cabecera si hay una nueva (se desactiva desde **Ayuda**). **Ayuda → Buscar actualizaciones…** consulta los releases de GitHub y, si la persona acepta, descarga la versión nueva, comprueba su SHA-256 y reemplaza los archivos del programa, sin tocar los demás. La versión anterior queda al lado, en una carpeta terminada en `.anterior`, hasta la próxima actualización.
+- **Salida Parquet, CSV o Excel en streaming:**
   - **Parquet (`--format parquet`):** compresión `zstd`, `snappy`, `gzip` o sin compresión, respetando `int32`, `float64`, `date32`, `timestamp[us]` y `string`.
   - **CSV (`--format csv`):** permite elegir delimitador (`;`, `,`, `TAB`, `|` o personalizado), encierra texto entre comillas dobles RFC-4180 para que los saltos de línea o separadores dentro de un texto **no rompan filas ni columnas**, agrega la marca UTF-8 (BOM) para que Excel muestre bien tildes y eñes al abrirlo con doble clic, y soporta compresión directa a `.zip` (compatible con archivos > 4 GB vía Zip64), `.csv.gz` o `.csv.zst`.
+  - **Excel (`--format xlsx`):** un libro por archivo, con números, fechas y textos como tales, títulos fijos y filtro. Hasta 1.048.575 filas: lo que no entra se rechaza antes de escribir. Los números de más de 15 cifras y las fechas anteriores a marzo de 1900 van como texto, con aviso, para no cambiarlos.
 - **Tipos fieles a los datos reales (sin pérdida silenciosa):** inspecciona las tablas de símbolos binarias además del XML para evitar pérdidas cuando el XML dice `FIX` pero los datos son texto o mixtos.
 - **Limpieza opcional y optimizada de HTML (`--clean-html`):** permite elegir columnas globales (`DETALLE`), por archivo (`NOTAS:DETALLE`) o autodetectar (`auto`) para agregar `<COL>_LIMPIO` sin HTML ni entidades, preservando saltos de párrafo (`\n` / `\n\n`) y acelerando textos repetidos con caché por símbolo.
 - **Otras limpiezas (`--clean`), para textos, números y fechas:** quitar espacios, caracteres invisibles o tildes, dejar vacío lo que significa «sin dato», dejar solo los dígitos, y convertir a número (`$ 1.234,56`, `USD 1,234.56`, o las dos formas mezcladas en un campo), a fecha, a verdadero o falso o a texto; completar los vacíos con el promedio, la mediana, el más frecuente, el valor de la fila anterior o uno fijo; reemplazar valores con una tabla (`--replace CAMPO=TABLA.csv`); redondear, y vaciar o limitar los atípicos. Lo que se calcula usa todas las filas del archivo, aunque haya un filtro. Se agrega `<COL>_LIMPIO` con su tipo; el original no cambia. Lo que no se puede convertir queda vacío y se informa.
@@ -31,11 +32,11 @@ Desde GitHub, entrá al archivo, usá el botón **Download raw file** y abrí el
 - **Cambiar campos:** otro nombre en la salida (`--rename`) y, en los campos que guardan número y texto, exportar el texto, el número o los dos (`--dual`).
 - **Elegir qué convertir (en la aplicación):** los archivos procesados, el resultado de la última consulta, los originales completos, o varias cosas a la vez. Cada opción dice cuántas filas tiene, y todo queda en **Resultados**. Un archivo sin cambios sale una sola vez aunque se pidan procesados y originales.
 - **Base DuckDB (en la aplicación):** todo lo elegido en una sola base, con una tabla por cada elemento. La base anterior se reemplaza solo si nada falló.
-- **Consultar sin convertir:** SQL sobre uno o varios QVD (sección **Consultar** o `--query`), con consultas de ejemplo, cruces sugeridos y unión de archivos con los mismos campos. En la aplicación, cada tabla respeta los filtros de filas de **Preparar salida**, salvo que se elija **Originales completos**. El resultado se convierte desde **Convertir** a Parquet, CSV o una base DuckDB, y **Resultados** muestra la consulta y los filtros aplicados. Las consultas no tienen acceso a otros archivos.
+- **Consultar sin convertir:** SQL sobre uno o varios QVD (sección **Consultar** o `--query`), con consultas de ejemplo, cruces sugeridos y unión de archivos con los mismos campos. En la aplicación, cada tabla respeta los filtros de filas de **Preparar salida**, salvo que se elija **Originales completos**. El resultado se convierte desde **Convertir** a Parquet, CSV, Excel o una base DuckDB, y **Resultados** muestra la consulta y los filtros aplicados. Las consultas no tienen acceso a otros archivos.
 - **Recetas y automatización:** una receta (`.receta.json`) guarda los archivos, los campos, los filtros y las opciones de salida. Se repite desde la ventana o con `--recipe`, también desde una tarea programada. Si a un QVD le falta un campo de la receta, no se convierte y se avisa.
 - **Solo lo que cambió y constancia:** `--only-changed` omite los QVD que siguen iguales; `--receipt` deja una constancia por salida, con SHA-256, filas, filtros y nivel de verificación.
 - **Reglas de calidad:** qué tiene que cumplir cada campo (no está vacío, no se repite, está entre dos valores, está en una lista, es un CUIT o CUIL válido, tiene cierto largo…), con cuántas filas no cumplen, ejemplos e informe HTML. Distingue errores de avisos, y las reglas se guardan en la receta.
-- **Comparar dos versiones de un archivo (en la aplicación):** por una clave de uno o varios campos, dice qué filas son nuevas, cuáles se eliminaron y qué valores cambiaron, antes y después. Avisa si la clave se repite o si un campo cambió de tipo, y exporta todas las diferencias a CSV o Parquet.
+- **Comparar dos versiones de un archivo (en la aplicación):** por una clave de uno o varios campos, dice qué filas son nuevas, cuáles se eliminaron y qué valores cambiaron, antes y después. Avisa si la clave se repite o si un campo cambió de tipo, y exporta todas las diferencias a CSV, Excel o Parquet.
 - **Gráficos, comparación e información técnica:** distribución y valores más frecuentes de cada campo, diferencias de estadísticas entre dos archivos, y origen y peso de cada campo del QVD.
 - **Estadísticas y vista previa sin convertir:** distintos, nulos, mínimo, mediana, promedio, máximo, largo de los textos y valor más frecuente de cada campo, con exportación a CSV o HTML, y las primeras 100 filas del original o de la salida, con los campos, nombres y filtros elegidos. También estima el tamaño de la salida y avisa si puede no entrar en el disco.
 - **Registro de ejecución:** pasos, tiempos, avisos y errores de cada tarea, con avance en vivo; se puede copiar o guardar.
@@ -85,6 +86,7 @@ ConversorQVD/
 ├── consola.py                 # Entrada de ConversorQVD-consola.exe
 ├── lector.py                  # Lector de QVD por lotes
 ├── escritores.py              # Escritores de Parquet y CSV
+├── excel.py                   # Escritor y verificación de libros de Excel
 ├── analisis.py                # Estadísticas por campo, vista previa y tamaño estimado
 ├── registro.py                # Registro de ejecución: tareas, pasos, tiempos y errores
 ├── actualizacion.py           # Búsqueda e instalación de versiones nuevas desde GitHub
@@ -189,7 +191,7 @@ Las reglas se arman en **Explorar → Calidad** y se guardan con la receta. Si u
 
 `--filter` se aplica a todos los archivos indicados. Para un filtro distinto en cada uno, usá `--recipe`: toma los archivos y los filtros de la receta, pero no sus campos ni sus limpiezas.
 
-Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del nombre pasan a `_`, y si empieza con un número se le antepone `T_`: `VENTAS 2024.qvd` es `VENTAS_2024`. El formato sale de la extensión: `.parquet`, `.csv`, `.zip`, `.csv.gz`, `.csv.zst` o `.duckdb`. Las consultas usan la sintaxis de DuckDB. Solo se admite una consulta de lectura por vez, sin acceso a otros archivos.
+Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del nombre pasan a `_`, y si empieza con un número se le antepone `T_`: `VENTAS 2024.qvd` es `VENTAS_2024`. El formato sale de la extensión: `.parquet`, `.csv`, `.zip`, `.csv.gz`, `.csv.zst`, `.xlsx` o `.duckdb`. Las consultas usan la sintaxis de DuckDB. Solo se admite una consulta de lectura por vez, sin acceso a otros archivos.
 
 ### Opciones CLI principales
 
@@ -197,7 +199,7 @@ Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del no
 |---|---|---|
 | `inputs` | Carpeta(s), archivo `.qvd` o lista de `.qvd` (si se omite, pide por consola). | Interactivo |
 | `-o`, `--output-dir` | Carpeta destino para los archivos generados. Con `--format duckdb`, la base. | Misma carpeta de cada `.qvd` |
-| `--format` | Formato de salida: `parquet`, `csv` o `duckdb` (una sola base). | `parquet` |
+| `--format` | Formato de salida: `parquet`, `csv`, `xlsx` (Excel) o `duckdb` (una sola base). | `parquet` |
 | `--compression` | Compresión Parquet: `zstd`, `snappy`, `gzip`, `none`. | `zstd` |
 | `--csv-sep` | Separador CSV: un símbolo o `TAB`. No admite letras, números, espacios, comillas ni `.` `+` `-` `:`. | `;` |
 | `--csv-compression` | Compresión CSV: `none` (`.csv`), `zip` (`.zip`), `gzip` (`.csv.gz`), `zstd` (`.csv.zst`). | `none` |
