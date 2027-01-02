@@ -527,6 +527,10 @@ CUERPO = f"""
     SHA-256 de los dos archivos: si alguno se modifica, la huella cambia. Se abre con el Bloc de notas.</li>
     <li><b>Incluir valores de los datos en ellos:</b> la constancia y el informe técnico dicen qué campos se filtraron, pero
     no con qué valores, para que se puedan compartir. Tildá esta opción si los necesitás adentro.</li>
+    <li><b>Compresión</b> (solo Parquet): dejá <b>zstd</b>. Con <b>gzip</b> tarda unas cuatro veces más y ocupa casi lo mismo:
+    usala solo si te la piden.</li>
+    <li><b>Un solo campo en CSV:</b> cada valor vacío (nulo) queda como una línea en blanco, y algunos programas la saltean. La
+    aplicación lo avisa. Para evitarlo, agregá otro campo o elegí Parquet o Excel.</li>
     <li><b>Decimales con coma</b> (solo CSV): escribe <code>1234,5</code> en lugar de <code>1234.5</code>, como lo espera Excel
     en español. Usala con un separador que no sea la coma.</li>
     <li><b>Proteger fórmulas</b> (solo CSV): agrega un apóstrofo a los textos que empiezan con <code>=</code>, <code>+</code>,
@@ -964,6 +968,13 @@ CUERPO = f"""
   <p>El número de versión aparece arriba a la izquierda de la ventana, al lado del nombre. Cada versión nueva
   incluye todas las mejoras de las anteriores.</p>
   <div class="linea">
+    <article><header><span class="ver">1.10.1</span><time>2 de enero de 2027</time></header>
+      <ul>
+        <li><b>Archivo de salida en uso:</b> lo dice antes de empezar, y no después de escribir todo.</li>
+        <li><b>CSV de un solo campo:</b> avisa si tiene valores vacíos que otro programa podría saltear.</li>
+        <li><b>Línea de comandos:</b> muestra el avance, avisa si falta espacio y se detiene bien con Ctrl+C.</li>
+      </ul>
+    </article>
     <article><header><span class="ver">1.10.0</span><time>2 de enero de 2027</time></header>
       <ul>
         <li><b>Guardar en Excel:</b> un libro por archivo, con números y fechas, títulos fijos y filtro.</li>

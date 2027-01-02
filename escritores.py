@@ -45,10 +45,28 @@ def replace_file(source: Path, target: Path, wait: float = 3.0) -> None:
             time.sleep(0.1)
 
 
-def check_replaceable(target: Path) -> None:
-    """Falla ya, y no después de escribir todo, si el archivo está abierto en un programa que lo bloquea, como Excel."""
-    if target.exists():
-        target.open("r+b").close()
+def check_replaceable(target: Path, wait: float = 1.0) -> None:
+    """Falla ya, y no después de escribir todo, si el archivo es de solo lectura o lo bloquea otro programa, como Excel.
+
+    Abrirlo no alcanza: se puede abrir un archivo que no se deja reemplazar. Renombrarlo a su mismo nombre no cambia nada
+    y pide el mismo permiso. Espera un momento, por si lo está mirando un antivirus.
+    """
+    limit = time.monotonic() + wait
+    while target.exists():
+        try:
+            target.open("r+b").close()
+            os.rename(target, target)
+            return
+        except PermissionError:
+            if time.monotonic() >= limit:
+                raise
+            time.sleep(0.1)
+
+
+def blocked_text(target: Path) -> str:
+    """Por qué no se puede reemplazar un archivo que ya existe."""
+    program = "Excel" if target.suffix.lower() == ".xlsx" else "otro programa"
+    return f"No se puede reemplazar {target.name}: está en uso en {program} o es de solo lectura."
 
 
 class ProtectedFileError(OSError):

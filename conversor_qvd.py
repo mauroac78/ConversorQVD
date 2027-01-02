@@ -31,7 +31,7 @@ Características principales:
 
 from __future__ import annotations
 
-__version__ = "1.10.0"
+__version__ = "1.10.1"
 
 import argparse
 import csv
@@ -67,6 +67,7 @@ import constancia
 import escritores
 import excel
 import limpieza
+import terminal
 from escritores import (  # noqa: F401 - también se usan desde afuera como conversor_qvd.X
     UTF8_BOM, VALID_CSV_QUOTING, ParallelZipStream, normalize_csv_delimiter, open_writer,
 )
@@ -272,7 +273,7 @@ class HtmlCleanPool:
         parts = [values[i : i + step] for i in range(0, len(values), step)]
         try:
             if self._pool is None:
-                self._pool = ProcessPoolExecutor(self.processes)
+                self._pool = ProcessPoolExecutor(self.processes, initializer=terminal.ignore_ctrl_c)
             out = [v for part in self._pool.map(limpieza.clean_batch, parts, [ops] * len(parts)) for v in part]
             self.used = True
             return out
@@ -2232,6 +2233,28 @@ def describe_dual_text(names: list[str]) -> str:
     )
 
 
+def describe_blank_lines(name: str, count: int) -> str:
+    return (f"{name} tiene {format_number(count)} {'valor nulo' if count == 1 else 'valores nulos'}. En un CSV de un solo campo, cada "
+            "nulo es una línea vacía, y algunos programas la saltean. Agregá otro campo, o elegí Parquet o Excel.")
+
+
+def _space_warning(qvd_path: Path, folder: Path, factor: float, **options: Any) -> str:
+    """Aviso si la salida puede no entrar en el disco, o ''. No frena: el tamaño es una estimación."""
+    import analisis
+
+    found = analisis.free_space(folder)
+    if found is None or found[1] > 30 * factor * qvd_path.stat().st_size:  # sobra lugar: no hace falta estimar
+        return ""
+    try:
+        size = analisis.estimate_output_size(qvd_path, **options)
+    except (ValueError, OSError, pa.ArrowException):
+        return ""
+    if size is None or size * factor <= found[1]:
+        return ""
+    return (f"Puede no alcanzar el espacio en {found[0]}: harían falta unos {_format_size(int(size * factor))} "
+            f"y hay {_format_size(found[1])} libres.")
+
+
 def process_qvd_file(
     qvd_path: Path,
     output_dir: Optional[Path],
@@ -2263,6 +2286,7 @@ def process_qvd_file(
     verify_full: bool = False,
     csv_extras: Iterable[str] = (),
     include_values: bool = False,
+    space_needed: float = 0,
 ) -> dict[str, Any]:
     """Orquesta el flujo completo de un archivo QVD: cabecera, conversión (Parquet, CSV o Excel), verificación e informe.
 
@@ -2280,6 +2304,8 @@ def process_qvd_file(
 
     `csv_extras` son las opciones de `escritores.CSV_EXTRAS`. El reporte y la constancia que se guardan no llevan valores
     de los datos, salvo con `include_values`; lo que devuelve esta función los tiene siempre.
+
+    Con `space_needed`, avisa antes de escribir si en el disco no entraría la salida estimada, multiplicada por ese número.
 
     `renames` cambia nombres de campos ({original: nuevo}); el resto de los argumentos usa siempre los originales.
     `dual_modes` indica, para los campos que guardan número y texto, si exportar "texto", "numero" o "ambos".
@@ -2431,11 +2457,11 @@ def process_qvd_file(
         report["no_of_records"] = header.no_of_records
         if row_filter is None:  # con filtro, recién se sabe después de buscar las filas
             _check_size(header.no_of_records, 1)
-        if fmt == "xlsx" and not inspect_only:
-            try:  # Excel bloquea los libros abiertos: mejor saberlo ahora que después de escribir todo
+        if not inspect_only:
+            try:  # mejor saberlo ahora que después de escribir todo
                 escritores.check_replaceable(output_path)
             except PermissionError:
-                raise SelectionError(f"{output_path.name} está abierto en Excel o es de solo lectura. Cerralo y volvé a convertir.") from None
+                raise SelectionError(escritores.blocked_text(output_path)) from None
 
         fields = header.fields
         filter_only: set[str] = set()
@@ -2614,6 +2640,16 @@ def process_qvd_file(
                     report["mark_columns"] = {name: int(np.count_nonzero(mark)) for name, mark in marks.items()}
                     print("Columnas agregadas: " + ", ".join(f"{name} (verdadero en {format_number(n)} filas)" for name, n in report["mark_columns"].items()))
                 _check_size(out_rows, len(schema))
+                if space_needed:
+                    warning = _space_warning(
+                        qvd_path, out_base, space_needed, output_format=fmt, compression=compression, csv_sep=csv_sep,
+                        csv_compression=csv_compression, csv_quoting=csv_quoting, csv_extras=extras, export_cols=export_cols,
+                        clean_cols=dict(zip(source_names, active_ops)), row_numbers=rows, dual_modes=dual_modes, marks=len(marks),
+                        cancel_event=cancel_event,
+                    )
+                    if warning:
+                        report["space_warning"] = warning
+                        print(f"[AVISO] {warning}")
                 chunk_rows = choose_chunk_rows(cols, target_chunk_mb, clean_html_set=clean_set)
                 clean_msg = (
                     f" | +limpieza: {', '.join(f'{c}_LIMPIO' for c in active_clean_cols)}"
@@ -2726,6 +2762,11 @@ def process_qvd_file(
                 if any(bad_dates.values()):
                     report["bad_dates"] = {name: n for name, n in bad_dates.items() if n}
                     print(f"[AVISO] {describe_bad_dates(report['bad_dates'])}")
+
+                if fmt == "csv" and len(schema) == 1 and null_counts.get(schema.names[0]):
+                    text = describe_blank_lines(schema.names[0], null_counts[schema.names[0]])
+                    report.setdefault("header_notices", []).append(text)
+                    print(f"[AVISO] {text}")
 
                 if fmt == "xlsx" and writer.changes:
                     report["excel_changes"] = writer.changes
@@ -2866,7 +2907,10 @@ def process_qvd_file(
             raise SelectionError("El QVD cambió mientras se convertía. Esperá a que termine de copiarse y volvé a convertirlo.")
 
         # Renombrado atómico: la salida definitiva aparece solo si todas las etapas terminaron.
-        escritores.replace_file(tmp_output_path, output_path)
+        try:
+            escritores.replace_file(tmp_output_path, output_path)
+        except PermissionError:
+            raise SelectionError(escritores.blocked_text(output_path)) from None
         tmp_pending = False
         shown = report if include_values else _without_values(report, row_filter)
         if write_receipt:
@@ -3170,7 +3214,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--compression",
         choices=VALID_COMPRESSIONS,
         default="zstd",
-        help="Compresión Parquet (default: zstd).",
+        help="Compresión Parquet (default: zstd). gzip tarda unas cuatro veces más y ocupa casi lo mismo.",
     )
     parser.add_argument(
         "--csv-sep",
@@ -3392,11 +3436,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    """Punto de entrada de la línea de comandos. Devuelve 0 si todo salió bien, 1 si algo falló y 2 si no pudo empezar."""
+    """Punto de entrada de la línea de comandos.
+
+    Devuelve 0 si todo salió bien, 1 si algo falló, 2 si no pudo empezar y 130 si se detuvo con Ctrl+C.
+    """
     for stream in (sys.stdout, sys.stderr):
         # Un nombre de campo que la consola no puede mostrar no debe frenar la conversión.
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="replace")
+    with terminal.live():
+        return _main(argv)
+
+
+def _run_stoppable(args: argparse.Namespace) -> int:
+    with terminal.ctrl_c():
+        try:
+            code = _run_cli(args)
+        except BaseException:
+            if not terminal.stop.is_set():
+                raise
+        if terminal.stop.is_set():
+            print("\n[CANCELADO] Se detuvo con Ctrl+C. Lo que estaba en curso no se guardó; lo que ya había terminado, sí.", file=sys.stderr)
+            return terminal.CANCELLED_CODE
+        return code
+
+
+def _main(argv: Optional[list[str]]) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.recipe is not None:
@@ -3435,7 +3500,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.quality.suffix.lower() not in (".html", ".htm"):
             parser.error("el informe de --quality tiene que terminar en .html")
     if args.log is None:
-        return _run_cli(args)
+        return _run_stoppable(args)
     try:
         escritores.protect_qvd(args.log)
         args.log.parent.mkdir(parents=True, exist_ok=True)
@@ -3450,7 +3515,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         out, err = (_Tee(s, log, hides=not args.include_values) for s in (sys.stdout, sys.stderr))
         with redirect_stdout(out), redirect_stderr(err):
             try:
-                code = _run_cli(args)
+                code = _run_stoppable(args)
             except Exception as exc:
                 print(f"[ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
                 code = 1
@@ -3504,14 +3569,14 @@ def _build_database(path: Path, qvd_files: list[Path], convert: Callable[..., di
 
     options = {
         "output_format": "parquet", "compression": "snappy", "skip_existing": False, "only_changed": False,
-        "save_receipt": False, "save_report": False,
+        "save_receipt": False, "save_report": False, "space_needed": 2,  # el Parquet temporal y la base
     }
     results = base_duckdb.build(
         path, consultas.table_names(qvd_files),
         lambda i, folder: {
             **convert(qvd_files[i], qvd_files[i].stem, output_dir=folder, **options), "qvd_path": str(qvd_files[i]),
         },
-        lambda _i, _res: None, lambda: False,
+        lambda _i, _res: None, terminal.stop.is_set, lambda _i, _f, text: terminal.on_text(text),
     )
     for qvd_path, res in zip(qvd_files, results):
         res.setdefault("qvd_path", str(qvd_path))
@@ -3663,6 +3728,7 @@ def _run_cli(args: argparse.Namespace) -> int:
 
     def convert(qvd_path: Path, output_stem: str, **changes: Any) -> dict[str, Any]:
         """Convierte un archivo. Un error queda en el resultado (ej. un QVD bloqueado), para no abortar el resto del lote."""
+        terminal.check()
         file_auto = clean_html_auto or (qvd_path.stem.lower() in interactive_per_file_auto)
         file_explicit = get_explicit_clean_cols_for_file(
             qvd_path, clean_global_cols, clean_per_file_cols
@@ -3699,7 +3765,7 @@ def _run_cli(args: argparse.Namespace) -> int:
             options: dict[str, Any] = {
                 "output_dir": output_dir, "compression": args.compression, "output_format": output_format,
                 "skip_existing": args.skip_existing, "only_changed": args.only_changed, "save_receipt": args.receipt,
-                "save_report": args.save_report, **changes,
+                "save_report": args.save_report, "space_needed": 1, **changes,
             }
             return process_qvd_file(
                 qvd_path=qvd_path,
@@ -3718,6 +3784,8 @@ def _run_cli(args: argparse.Namespace) -> int:
                 output_stem=output_stem,
                 workers=args.workers,
                 recipe_name=recipe.name if recipe is not None else "",
+                progress_callback=terminal.on_event(),
+                cancel_event=terminal.stop,
                 **options,
                 **selection,
             )
@@ -3725,9 +3793,12 @@ def _run_cli(args: argparse.Namespace) -> int:
             print(f"\n[ERROR] {qvd_path.name}: {exc}", file=sys.stderr)
             return {"qvd_path": str(qvd_path), "status": "ERROR", "error": str(exc)}
         except PermissionError as exc:
-            print(f"\n[ERROR PERMISOS] No se puede leer {qvd_path.name}: {exc}", file=sys.stderr)
+            reading = exc.filename is None or os.path.normcase(os.path.abspath(exc.filename)) == os.path.normcase(os.path.abspath(qvd_path))
+            what = f"No se puede leer {qvd_path.name}" if reading else "No se puede escribir en la carpeta de salida"
+            print(f"\n[ERROR PERMISOS] {what}: {exc}", file=sys.stderr)
             return {"qvd_path": str(qvd_path), "status": "PERMISSION_ERROR", "error": str(exc)}
         except Exception as exc:
+            terminal.check()  # DuckDB puede convertir el Ctrl+C en un error propio
             print(f"\n[ERROR] Falló {qvd_path.name}: {type(exc).__name__}: {exc}", file=sys.stderr)
             return {"qvd_path": str(qvd_path), "status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}
 

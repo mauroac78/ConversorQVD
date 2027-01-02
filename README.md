@@ -1,6 +1,6 @@
 # ConversorQVD
 
-**Versión 1.10.0** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
+**Versión 1.10.1** · [Cambios](CHANGELOG.md) · [Guía de uso](#guía-de-uso)
 
 Conversor directo de archivos **QlikView (`.qvd`)** a **Apache Parquet (`.parquet`)** o **CSV (`.csv` / `.zip` / `.csv.gz` / `.csv.zst`)** o **Excel (`.xlsx`)** en Python, sin necesidad de instalar QlikView.
 
@@ -87,6 +87,7 @@ ConversorQVD/
 ├── lector.py                  # Lector de QVD por lotes
 ├── escritores.py              # Escritores de Parquet y CSV
 ├── excel.py                   # Escritor y verificación de libros de Excel
+├── terminal.py                # Avance y Ctrl+C en la línea de comandos
 ├── analisis.py                # Estadísticas por campo, vista previa y tamaño estimado
 ├── registro.py                # Registro de ejecución: tareas, pasos, tiempos y errores
 ├── actualizacion.py           # Búsqueda e instalación de versiones nuevas desde GitHub
@@ -200,7 +201,7 @@ Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del no
 | `inputs` | Carpeta(s), archivo `.qvd` o lista de `.qvd` (si se omite, pide por consola). | Interactivo |
 | `-o`, `--output-dir` | Carpeta destino para los archivos generados. Con `--format duckdb`, la base. | Misma carpeta de cada `.qvd` |
 | `--format` | Formato de salida: `parquet`, `csv`, `xlsx` (Excel) o `duckdb` (una sola base). | `parquet` |
-| `--compression` | Compresión Parquet: `zstd`, `snappy`, `gzip`, `none`. | `zstd` |
+| `--compression` | Compresión Parquet: `zstd`, `snappy`, `gzip`, `none`. `gzip` tarda unas cuatro veces más que `zstd` y ocupa casi lo mismo. | `zstd` |
 | `--csv-sep` | Separador CSV: un símbolo o `TAB`. No admite letras, números, espacios, comillas ni `.` `+` `-` `:`. | `;` |
 | `--csv-compression` | Compresión CSV: `none` (`.csv`), `zip` (`.zip`), `gzip` (`.csv.gz`), `zstd` (`.csv.zst`). | `none` |
 | `--csv-quoting` | Comillas CSV: `needed` (texto/saltos de línea) o `all_valid` (todos los valores). | `needed` |
@@ -238,6 +239,12 @@ Cada QVD es una tabla con el nombre del archivo. Los espacios y símbolos del no
 | `--skip-profile` | Omitir resumen/perfilado de campos. | Desactivado |
 | `--version` | Muestra la versión. | |
 | `--save-report` | Guardar `<nombre>.report.json` junto a cada salida. | Desactivado |
+
+**Códigos de salida:** 0 si todo salió bien; 1 si algún archivo falló; 2 si no pudo empezar, por ejemplo por una opción mal escrita; 130 si se detuvo con Ctrl+C. Al detenerlo, lo que estaba en curso no se guarda y los archivos ya terminados quedan.
+
+**Avance:** en una ventana de consola se ve cuántas filas lleva y cuánto falta. Si la salida se guarda en un archivo o es una tarea programada, no se muestra.
+
+**CSV de un solo campo:** cada valor nulo es una línea vacía, y algunos programas la saltean. Se avisa al convertir.
 
 **Nombres repetidos:** si varios `.qvd` con el mismo nombre van a la misma carpeta de salida, se agrega la carpeta de origen (`VENTAS__2024.parquet`, `VENTAS__2025.parquet`) para que no se reemplacen entre sí.
 

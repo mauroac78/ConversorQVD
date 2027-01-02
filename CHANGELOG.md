@@ -1,5 +1,14 @@
 # Cambios de ConversorQVD
 
+## 1.10.1 (02/01/2027)
+
+- **Archivo de salida en uso:** si otro programa lo tiene abierto, lo dice antes de empezar, en todos los formatos. Antes escribía todo, decía «Convertido» y recién después fallaba. En la consola, además, culpaba al QVD.
+- **Avance en la consola:** muestra cuántas filas lleva y cuánto falta. Si la salida va a un archivo o a una tarea programada, no aparece.
+- **Ctrl+C en la consola:** se detiene con un mensaje breve y el código de salida 130, sin seguir con los demás archivos. Antes mostraba un error interno.
+- **Espacio en el disco:** la consola avisa antes de escribir si la salida puede no entrar. La ventana ya lo hacía.
+- **CSV de un solo campo con valores nulos:** avisa que cada nulo es una línea vacía, porque algunos programas la saltean.
+- **Parquet con gzip:** la ayuda aclara que tarda unas cuatro veces más que zstd y ocupa casi lo mismo.
+
 ## 1.10.0 (02/01/2027)
 
 - **Guardar en Excel:** un formato nuevo en **Convertir**. Hace un libro `.xlsx` por archivo, con los títulos fijos y los botones para filtrar. Los números, las fechas y los verdadero o falso llegan como tales, y los ceros a la izquierda de un código se conservan. Un millón de filas lleva unos segundos, y se verifica contra el QVD como los demás formatos.

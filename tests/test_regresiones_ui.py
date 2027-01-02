@@ -8515,7 +8515,7 @@ def test_excel_limites(tmp: Path, chico: Path, grande: Path) -> None:
         try:
             procesar(q, tmp / "o", "xlsx", output_stem="l", row_filter=tres)
         except cqvd.SelectionError as exc:
-            assert "está abierto en Excel" in str(exc), exc
+            assert "está en uso en Excel" in str(exc), exc
         else:
             raise AssertionError("estaba abierto")
         finally:
@@ -8608,6 +8608,203 @@ def test_zip_con_varios_archivos(tmp: Path, chico: Path, grande: Path) -> None:
         z.close()
         with zipfile.ZipFile(tmp / "z.zip") as leido:
             assert leido.testzip() is None and {n: leido.read(n) for n in leido.namelist()} == datos
+
+
+def consola(*args, pantalla: bool = False) -> tuple[int, str]:
+    """La línea de comandos en este mismo proceso. Con `pantalla`, como si la salida se viera."""
+    from contextlib import redirect_stderr, redirect_stdout
+
+    class Salida(io.StringIO):
+        def isatty(self) -> bool:
+            return pantalla
+
+    todo = Salida()
+    with redirect_stdout(todo), redirect_stderr(todo):
+        codigo = cqvd.main([str(a) for a in args])
+    return codigo, todo.getvalue()
+
+
+def test_ctrl_c_en_la_consola(tmp: Path, chico: Path, grande: Path) -> None:
+    """Se detiene con un mensaje breve y código 130, sin temporales, sin tocar lo anterior y sin seguir con el lote."""
+    import signal
+
+    import consultas
+    import terminal
+
+    otro = crear_qvd(tmp / "otro.qvd", {"A": ("FIX", list(range(50)))})
+    veces = [0]
+    original = cqvd.escritores.open_writer
+
+    def con_ctrl_c(*a, **k):
+        escritor = original(*a, **k)
+        escribir = escritor.write_batch
+
+        class Corta:
+            def write_batch(self, lote):
+                escribir(lote)
+                veces[0] += 1
+                signal.raise_signal(signal.SIGINT)
+                time.sleep(0.01)
+
+            def close(self):
+                escritor.close()
+
+            def abort(self):
+                signal.raise_signal(signal.SIGINT)  # otro Ctrl+C no interrumpe la limpieza
+                getattr(escritor, "abort", escritor.close)()
+
+            def __getattr__(self, nombre):
+                return getattr(escritor, nombre)
+
+        return Corta()
+
+    antes = signal.getsignal(signal.SIGINT)
+    cqvd.open_writer = cqvd.escritores.open_writer = con_ctrl_c
+    try:
+        for nombre, salida, args in (
+            ("csv", "chico.csv", ("--format", "csv", "-o", "DIR")), ("parquet", "chico.parquet", ("-o", "DIR")),
+            ("xlsx", "chico.xlsx", ("--format", "xlsx", "-o", "DIR")),
+            ("base", "b.duckdb", ("--format", "duckdb", "-o", "DIR/b.duckdb")),
+            ("consulta", "c.csv", ("--query", "SELECT * FROM chico", "-o", "DIR/c.csv")),
+            ("registro", "chico.csv", ("--format", "csv", "-o", "DIR", "--log", tmp / "r.log")),
+        ):
+            carpeta = tmp / nombre
+            carpeta.mkdir()
+            (carpeta / salida).write_bytes(b"anterior")
+            veces[0] = 0
+            codigo, texto = consola(chico, otro, *(str(a).replace("DIR", str(carpeta)) for a in args))
+            assert codigo == 130 and "[CANCELADO] Se detuvo con Ctrl+C" in texto and "Traceback" not in texto, (nombre, codigo, texto)
+            assert veces[0] == 1 and "RESUMEN" not in texto, (nombre, "siguió con el lote", texto)
+            assert (carpeta / salida).read_bytes() == b"anterior" and len(list(carpeta.iterdir())) == 1, (nombre, list(carpeta.iterdir()))
+        assert "Código de salida: 130" in (tmp / "r.log").read_text(encoding="utf-8")
+    finally:
+        cqvd.open_writer = cqvd.escritores.open_writer = original
+    assert signal.getsignal(signal.SIGINT) is antes
+    # DuckDB convierte el Ctrl+C en un error propio: tampoco se toma como un archivo que falló.
+    perfil = cqvd.profile_parquet_types
+
+    def interrumpido(*_a, **_k):
+        try:
+            signal.raise_signal(signal.SIGINT)
+            time.sleep(0.01)
+        except KeyboardInterrupt:
+            raise RuntimeError("Query interrupted") from None
+
+    cqvd.profile_parquet_types = interrumpido
+    try:
+        codigo, texto = consola(chico, otro, "-o", tmp / "perfil")
+        assert codigo == 130 and "Falló" not in texto and not list((tmp / "perfil").iterdir()), texto
+    finally:
+        cqvd.profile_parquet_types = perfil
+    assert consola(chico, "-o", tmp / "perfil")[0] == 0 and not terminal.stop.is_set(), "el pedido anterior no queda"
+    assert consultas.terminal is terminal
+
+
+def test_salida_en_uso(tmp: Path, chico: Path, grande: Path) -> None:
+    """Si otro programa tiene tomada la salida, se avisa antes de escribir y se nombra a la salida, no al QVD."""
+    import ctypes
+
+    import consultas
+
+    abrir = ctypes.windll.kernel32.CreateFileW
+    abrir.restype = ctypes.c_void_p
+    original = cqvd.open_writer
+    cqvd.open_writer = cqvd.escritores.open_writer = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no tenía que empezar a escribir"))
+    try:
+        for fmt, compartir in (("csv", 3), ("parquet", 3), ("xlsx", 1), ("csv", 0)):  # 3: deja leer y escribir, pero no reemplazar
+            salida = tmp / f"chico.{fmt}"
+            salida.write_bytes(b"anterior")
+            manija = ctypes.c_void_p(abrir(str(salida), 0x80000000, compartir, None, 3, 0, None))
+            try:
+                codigo, texto = consola(chico, "--format", fmt, "-o", tmp)
+                assert codigo == 1 and f"No se puede reemplazar chico.{fmt}: está en uso en" in texto, texto
+                assert "Convertido" not in texto and "No se puede leer" not in texto, texto
+                try:
+                    consultas.export(consultas.make_tables([chico]), "SELECT 1 AS A", salida)
+                except consultas.QueryError as exc:
+                    assert "está en uso en" in str(exc), exc
+                else:
+                    raise AssertionError("estaba en uso")
+            finally:
+                ctypes.windll.kernel32.CloseHandle(manija)
+            assert salida.read_bytes() == b"anterior" and sorted(p.suffix for p in tmp.glob("chico.*tmp*")) == []
+            salida.unlink()
+    finally:
+        cqvd.open_writer = cqvd.escritores.open_writer = original
+    solo_lectura = tmp / "chico.csv"
+    solo_lectura.write_bytes(b"x")
+    solo_lectura.chmod(0o444)
+    try:
+        assert "de solo lectura" in consola(chico, "--format", "csv", "-o", tmp)[1]
+    finally:
+        solo_lectura.chmod(0o666)
+    assert consola(chico, "--format", "csv", "-o", tmp)[0] == 0
+
+
+def test_avance_en_la_consola(tmp: Path, chico: Path, grande: Path) -> None:
+    """Se ve solo en una pantalla, calcula lo que falta y no ensucia los demás mensajes ni el registro."""
+    import terminal
+
+    n = 300_000
+    q = crear_qvd(tmp / "g.qvd", {"ID": ("FIX", list(range(n)))})
+    quieto, cada = terminal.QUIET_SECONDS, terminal.REFRESH_SECONDS
+    terminal.QUIET_SECONDS = terminal.REFRESH_SECONDS = 0
+    try:
+        sin_pantalla = consola(q, "--format", "csv", "-o", tmp / "a", "--verify-full")[1]
+        assert "\r" not in sin_pantalla and " %" not in sin_pantalla, sin_pantalla
+        con_pantalla = consola(q, "--format", "csv", "-o", tmp / "a", "--verify-full", "--log", tmp / "r.log")[1]
+        assert "\r" not in con_pantalla
+        codigo, texto = consola(q, "--format", "csv", "-o", tmp / "a", "--verify-full", "--log", tmp / "r.log", pantalla=True)
+        assert codigo == 0 and "300.000/300.000 filas) · 100 %" in texto and "Verificando todas las filas" in texto, texto
+        # Lo que queda a la vista: cada renglón, desde su último retorno de carro.
+        visto = [linea.rsplit("\r", 1)[-1] for linea in texto.split("\n")]
+        assert any(x.startswith("Convertido en") for x in visto) and not any("Escribiendo CSV (lote" in x for x in visto), visto
+        assert "\r" not in (tmp / "r.log").read_text(encoding="utf-8") and "(lote 1/" not in (tmp / "r.log").read_text(encoding="utf-8")
+        for args in (("--format", "duckdb", "-o", tmp / "b.duckdb"), ("--query", "SELECT * FROM g", "-o", tmp / "q.csv")):
+            codigo, texto = consola(q, *args, pantalla=True)
+            assert codigo == 0 and "\rGuardando" in texto, texto
+    finally:
+        terminal.QUIET_SECONDS, terminal.REFRESH_SECONDS = quieto, cada
+    assert "\r" not in consola(chico, "-o", tmp / "a", "--skip-profile", "--skip-verify", pantalla=True)[1], "un archivo corto no muestra avance"
+    # Cuánto falta.
+    salida = io.StringIO()
+    linea, reloj = terminal.Live(salida), [100.0]
+    original = terminal.time.monotonic
+    terminal.time.monotonic = lambda: reloj[0]
+    try:
+        for reloj[0], hechas in ((100.0, 0), (110.0, 100), (120.0, 200)):
+            linea.event({"file": "a", "stage": "writing", "message": "Escribiendo", "rows_done": hechas, "total_rows": 1000})
+    finally:
+        terminal.time.monotonic = original
+    assert salida.getvalue().rstrip().endswith("Escribiendo · 20 % · faltan unos 80 s"), salida.getvalue()
+    assert [terminal.duration(s) for s in (0.2, 89, 600, 7500)] == ["1 s", "89 s", "10 min", "2 h 5 min"]
+
+
+def test_avisos_de_la_consola(tmp: Path, chico: Path, grande: Path) -> None:
+    """Espacio que puede no alcanzar, y nulos en un CSV de un solo campo."""
+    import analisis
+    import consultas
+
+    libre = analisis.free_space
+    try:
+        analisis.free_space = lambda _c: ("C:", 1000)
+        for args in (("--format", "csv", "-o", tmp / "a"), ("-o", tmp / "a"), ("--format", "duckdb", "-o", tmp / "b.duckdb")):
+            codigo, texto = consola(chico, *args)
+            assert codigo == 0 and texto.count("[AVISO] Puede no alcanzar el espacio en C:") == 1, texto
+        assert "espacio" not in consola(chico, "--format", "csv", "-o", tmp / "a", "--filter", "ID = 1", "--columns", "ID")[1], "con el filtro entra"
+        analisis.free_space = lambda _c: ("C:", 10**12)
+        assert "espacio" not in consola(chico, "-o", tmp / "a")[1]
+        analisis.free_space = lambda _c: None  # una carpeta de red que no lo dice
+        assert "espacio" not in consola(chico, "-o", tmp / "a")[1]
+    finally:
+        analisis.free_space = libre
+    q = crear_qvd(tmp / "u.qvd", {"P": ("TXT", ["a", None, "", "d"]), "Q": ("FIX", [1, 2, 3, 4])})
+    r = procesar(q, tmp / "u", "csv", export_cols=["P"], verify_full=True)
+    assert r["status"] == "OK" and "P tiene 1 valor nulo" in r["header_notices"][0], r
+    for fmt, campos in (("csv", None), ("csv", ["Q"]), ("parquet", ["P"])):
+        assert "header_notices" not in procesar(q, tmp / "u", fmt, export_cols=campos), (fmt, campos)
+    hecho = consultas.export(consultas.make_tables([q]), "SELECT P FROM u", tmp / "c.csv")
+    assert any("línea vacía" in n for n in hecho.notices), hecho
 
 
 def test_opciones_del_csv(tmp: Path, chico: Path, grande: Path) -> None:

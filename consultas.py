@@ -40,6 +40,7 @@ import escritores
 import excel
 import filtros
 import lector
+import terminal
 
 PREVIEW_ROWS = 1000
 CHUNK_MB = 32  # lotes más chicos que al convertir: DuckDB retiene varios a la vez
@@ -882,24 +883,21 @@ def _replacing(path: Path, tables: list[Table]) -> Iterator[Path]:
     if any(path.resolve() == t.path.resolve() for t in tables):
         raise QueryError("La salida no puede reemplazar a uno de los QVD.")
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.suffix.lower() == ".xlsx":
-        try:
-            escritores.check_replaceable(path)
-        except PermissionError:
-            raise QueryError(f"No se puede reemplazar {path.name}: está abierto en Excel o es de solo lectura.") from None
-    if path.suffix.lower() == ".duckdb" and path.exists():
-        # Se sabe ahora y no después de escribir todo. Un .wal ajeno se aplicaría sobre la base nueva y la dañaría.
-        if path.with_name(path.name + ".wal").exists():
-            raise QueryError(f"{path.name} tiene cambios sin terminar de guardar. Cerrala en el programa que la usa.")
-        try:
-            path.open("r+b").close()
-        except PermissionError:
-            raise QueryError(f"No se puede reemplazar {path.name}: está abierta en otro programa o es de solo lectura.") from None
+    if path.suffix.lower() == ".duckdb" and path.with_name(path.name + ".wal").exists() and path.exists():
+        # Un .wal ajeno se aplicaría sobre la base nueva y la dañaría.
+        raise QueryError(f"{path.name} tiene cambios sin terminar de guardar. Cerrala en el programa que la usa.")
+    try:  # se sabe ahora y no después de escribir todo
+        escritores.check_replaceable(path)
+    except PermissionError:
+        raise QueryError(escritores.blocked_text(path)) from None
     partial = escritores.temp_path(path, ".parcial")
     leftovers = (partial, partial.with_name(partial.name + ".wal"))
     try:
         yield partial
-        escritores.replace_file(partial, path)
+        try:
+            escritores.replace_file(partial, path)
+        except PermissionError:
+            raise QueryError(escritores.blocked_text(path)) from None
     finally:
         for p in leftovers:
             p.unlink(missing_ok=True)
@@ -947,6 +945,8 @@ def export(
                     zip_threads=cqvd.plan_parallelism().zip_threads, csv_extras=csv_extras,
                 )
                 rows = write_batches(writer, counted())
+                if kind == "csv" and columns == 1 and nulls[0]:
+                    notices = [*notices, cqvd.describe_blank_lines(schema.names[0], nulls[0])]
                 if kind == "xlsx":
                     notices = [*notices, *excel.describe_changes(writer.changes)]
                 if kind == "parquet" and pq.read_metadata(partial).num_rows != rows:
@@ -1228,10 +1228,10 @@ def run_cli(args: Any) -> int:
     try:
         if args.output_dir is not None:
             res = export(tables, sql, args.output_dir, compression=compression, csv_sep=csv_sep,
-                         csv_quoting=quoting, csv_extras=extras)
+                         csv_quoting=quoting, csv_extras=extras, cancel=terminal.stop, progress=terminal.on_text)
             print(f"{res.path}: {cqvd.format_number(res.rows)} filas, {cqvd._format_size(res.size)}, en {res.seconds:.1f} s.")
         else:
-            res = preview(tables, sql, limit=100)
+            res = preview(tables, sql, limit=100, cancel=terminal.stop, progress=terminal.on_text)
             cells = [res.names] + [["" if v is None else analisis.format_value(v, thousands=False) for v in r] for r in res.rows]
             cells = [[" ".join(c.split())[:60] for c in row] for row in cells]
             widths = [max(map(len, column)) for column in zip(*cells)]

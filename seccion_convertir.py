@@ -259,6 +259,7 @@ class ConvertPage(ColumnsPage):
         lbl_pq_comp = QLabel("Compresión:")
         self.cmb_compression = QComboBox()
         lbl_pq_comp.setBuddy(self.cmb_compression)
+        self.cmb_compression.setToolTip("zstd es la recomendada. gzip tarda unas cuatro veces más y ocupa casi lo mismo.")
         self.cmb_compression.addItems(list(cqvd.VALID_COMPRESSIONS))
         self.cmb_compression.setCurrentText("zstd")
         self.w_parquet_opts = QWidget()
